@@ -56,6 +56,8 @@ class VideoCanvas(QWidget):
         self._pd_output: Optional[PDOutput] = None
         self._is_tracking: bool = False
         self._is_manual_active: bool = False
+        self._manual_sticks: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._calibrating_side: Optional[str] = None
         self._latency_ms: float = 0.0
         self._critical_overlay_msg: str = ""
 
@@ -91,6 +93,14 @@ class VideoCanvas(QWidget):
 
     def set_manual_active(self, active: bool) -> None:
         self._is_manual_active = active
+        self.update()
+
+    def set_manual_sticks(self, lx: float, ly: float, rx: float, ry: float) -> None:
+        self._manual_sticks = (lx, ly, rx, ry)
+        self.update()
+
+    def set_calibrating_side(self, side: Optional[str]) -> None:
+        self._calibrating_side = side
         self.update()
 
     def set_critical_overlay(self, message: str) -> None:
@@ -414,59 +424,89 @@ class VideoCanvas(QWidget):
 
         scale = self._draw_rect.width() / float(self._frame_w)
 
-        # Ghost guides in Step 2 before calibration
-        if self._current_step == 2:
-            if (
-                self._flight_mode in ("CIRCLE", "MANUAL")
-                and self._left_joystick_center is None
-            ):
-                self._draw_ghost_ring(
-                    painter,
-                    self._frame_w * self.config.ghost_left_joystick_center_ratio[0],
-                    self._frame_h * self.config.ghost_left_joystick_center_ratio[1],
-                    self._left_radius_px * scale,
-                    "Sol Çubuk",
-                )
-            if self._joystick_center is None:
-                self._draw_ghost_ring(
-                    painter,
-                    self._frame_w * self.config.ghost_joystick_center_ratio[0],
-                    self._frame_h * self.config.ghost_joystick_center_ratio[1],
-                    self._right_radius_px * scale,
-                    "Sağ Çubuk",
-                )
+        # Ghost guides in Step 2 or when explicitly calibrating a side
+        show_left_ghost = (
+            self._calibrating_side == "LEFT"
+            or (self._current_step == 2 and self._left_joystick_center is None)
+        )
+        show_right_ghost = (
+            self._calibrating_side == "RIGHT"
+            or (self._current_step == 2 and self._joystick_center is None)
+        )
+        if show_left_ghost and self._left_joystick_center is None:
+            self._draw_ghost_ring(
+                painter,
+                self._frame_w * self.config.ghost_left_joystick_center_ratio[0],
+                self._frame_h * self.config.ghost_left_joystick_center_ratio[1],
+                self._left_radius_px * scale,
+                "Sol Çubuk",
+            )
+        if show_right_ghost and self._joystick_center is None:
+            self._draw_ghost_ring(
+                painter,
+                self._frame_w * self.config.ghost_joystick_center_ratio[0],
+                self._frame_h * self.config.ghost_joystick_center_ratio[1],
+                self._right_radius_px * scale,
+                "Sağ Çubuk",
+            )
+
+        lx, ly, rx, ry = self._manual_sticks
 
         if self._left_joystick_center is not None:
-            l_touch = (
-                (float(self._pd_output.left_touch_x), float(self._pd_output.left_touch_y))
-                if (
-                    self._is_tracking
-                    and self._pd_output is not None
-                    and self._pd_output.left_touch_x is not None
-                    and self._pd_output.left_touch_y is not None
+            if (
+                self._is_tracking
+                and self._pd_output is not None
+                and self._pd_output.left_touch_x is not None
+                and self._pd_output.left_touch_y is not None
+            ):
+                l_touch: Optional[Tuple[float, float]] = (
+                    float(self._pd_output.left_touch_x),
+                    float(self._pd_output.left_touch_y),
                 )
-                else None
-            )
+                l_color = QColor("#0A84FF")
+            elif not self._is_tracking and (lx != 0.0 or ly != 0.0):
+                l_touch = (
+                    self._left_joystick_center[0] + lx * self._left_radius_px,
+                    self._left_joystick_center[1] + ly * self._left_radius_px,
+                )
+                l_color = QColor("#FF453A")
+            else:
+                l_touch = None
+                l_color = QColor("#0A84FF")
+
             self._draw_gimbal_ring(
                 painter,
                 self._left_joystick_center[0],
                 self._left_joystick_center[1],
                 self._left_radius_px * scale,
                 l_touch,
+                l_color,
             )
 
         if self._joystick_center is not None:
-            r_touch = (
-                (float(self._pd_output.touch_x), float(self._pd_output.touch_y))
-                if (self._is_tracking and self._pd_output is not None)
-                else None
-            )
+            if self._is_tracking and self._pd_output is not None:
+                r_touch: Optional[Tuple[float, float]] = (
+                    float(self._pd_output.touch_x),
+                    float(self._pd_output.touch_y),
+                )
+                r_color = QColor("#0A84FF")
+            elif not self._is_tracking and (rx != 0.0 or ry != 0.0):
+                r_touch = (
+                    self._joystick_center[0] + rx * self._right_radius_px,
+                    self._joystick_center[1] + ry * self._right_radius_px,
+                )
+                r_color = QColor("#FF453A")
+            else:
+                r_touch = None
+                r_color = QColor("#0A84FF")
+
             self._draw_gimbal_ring(
                 painter,
                 self._joystick_center[0],
                 self._joystick_center[1],
                 self._right_radius_px * scale,
                 r_touch,
+                r_color,
             )
 
     def _draw_ghost_ring(
@@ -491,6 +531,7 @@ class VideoCanvas(QWidget):
         jcy: float,
         radius_w: float,
         touch_pt: Optional[Tuple[float, float]],
+        stick_color: Optional[QColor] = None,
     ) -> None:
         jp = self._frame_to_widget(jcx, jcy)
         painter.setPen(QPen(QColor(255, 255, 255, 64), 1.0))
@@ -509,10 +550,11 @@ class VideoCanvas(QWidget):
 
         # Live stick vector
         if touch_pt is not None:
+            sc = stick_color or QColor("#0A84FF")
             tp = self._frame_to_widget(touch_pt[0], touch_pt[1])
-            painter.setPen(QPen(QColor("#0A84FF"), 1.5))
+            painter.setPen(QPen(sc, 1.5))
             painter.drawLine(jp, tp)
-            painter.setBrush(QColor("#0A84FF"))
+            painter.setBrush(sc)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(tp, 4.5, 4.5)
 

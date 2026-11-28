@@ -281,6 +281,9 @@ class TestDualSenseManualPassthrough(unittest.TestCase):
         self.assertTrue(ov)
         self.assertTrue(active)
         self.assertEqual(axes, (0.0, -0.60, 0.40, 0.0))
+        self.assertTrue(guard.consume_override_event())
+        self.assertFalse(guard.consume_override_event())
+        self.assertEqual(guard.get_latest_sticks(), (0.0, -0.60, 0.40, 0.0, True))
 
 
 class TestCrossPlatformHelpers(unittest.TestCase):

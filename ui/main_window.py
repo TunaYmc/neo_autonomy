@@ -193,9 +193,6 @@ class HealthPollWorker:
 class MainWindow(QMainWindow):
     """Top-level Apple Pro / Linear Dark command center window."""
 
-    dualsense_override_signal = Signal()
-    manual_flight_signal = Signal(bool)
-
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         super().__init__()
         self.config = config or AppConfig()
@@ -212,7 +209,6 @@ class MainWindow(QMainWindow):
         self.pd = PDController(self.config)
         self.health = HealthGuard(self.config)
         self.dualsense = DualSenseGuard(
-            on_override_triggered=self.dualsense_override_signal.emit,
             on_manual_sticks=self._on_dualsense_manual_sticks,
             deadzone=self.config.dualsense_deadzone,
             poll_hz=self.config.dualsense_poll_hz,
@@ -221,6 +217,7 @@ class MainWindow(QMainWindow):
         self._step: int = 1
         self._flight_mode: str = "FOLLOW"
         self._is_tracking: bool = False
+        self._calibrating_side: Optional[str] = None
         self._joystick_center: Optional[Tuple[float, float]] = None
         self._left_joystick_center: Optional[Tuple[float, float]] = None
         self._left_radius_px: int = self.config.joystick_max_radius_px
@@ -315,6 +312,7 @@ class MainWindow(QMainWindow):
         self.canvas.canvas_clicked.connect(self._on_canvas_clicked)
         self.canvas.joystick_radius_changed.connect(self._on_joystick_radius_changed)
         self.wizard.joystick_radius_changed.connect(self._on_joystick_radius_changed)
+        self.wizard.calibrate_side_requested.connect(self._on_calibrate_side_requested)
         self.wizard.recalibrate_requested.connect(self._on_recalibrate)
         self.wizard.toggle_tracking_requested.connect(self._toggle_tracking)
         self.wizard.pd_params_changed.connect(self._on_pd_params_changed)
@@ -322,8 +320,6 @@ class MainWindow(QMainWindow):
         self.wizard.orbit_params_changed.connect(self._on_orbit_params_changed)
         self.wizard.flight_profile_changed.connect(self._on_flight_profile_changed)
         self.wizard.expo_changed.connect(self.pd.set_expo_factor)
-        self.dualsense_override_signal.connect(self._on_dualsense_override)
-        self.manual_flight_signal.connect(self._on_manual_flight_ui)
 
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_tracking)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.emergency_stop)
@@ -483,6 +479,16 @@ class MainWindow(QMainWindow):
             if freeze_alert is not None and self._is_tracking:
                 self._on_freeze_alert(freeze_alert)
 
+        # Poll DualSense override & live stick HUD on the main 33ms thread (zero cross-thread Qt signals)
+        if self.dualsense.consume_override_event():
+            self._on_dualsense_override()
+        lx, ly, rx, ry, ds_active = self.dualsense.get_latest_sticks()
+        self.canvas.set_manual_sticks(lx, ly, rx, ry)
+        self.canvas.set_manual_active(ds_active and not self._is_tracking)
+        self.wizard.set_dualsense_telemetry(lx, ly, rx, ry, ds_active)
+        if ds_active and not self._is_tracking:
+            self.wizard.set_manual_flight_active(True)
+
         # Sync latest 1 Hz health status without blocking
         self.health_worker.set_context(
             demo_mode, self._is_tracking, self._last_frame_w, self._last_frame_h
@@ -491,7 +497,8 @@ class MainWindow(QMainWindow):
             self.health_worker.get_latest()
         )
         self.wizard.set_status_dots(phone_ok, ds_ok, landscape_ok, compute_dev)
-        self.wizard.set_alert(alert)
+        if not (ds_active and not self._is_tracking):
+            self.wizard.set_alert(alert)
 
         if phone_ok and not self._scrcpy_started and not is_demo:
             self._scrcpy_started = True
@@ -522,26 +529,34 @@ class MainWindow(QMainWindow):
             if self._step == 1:
                 self._set_step(3 if self._joystick_center is not None else 2)
 
+    def _on_calibrate_side_requested(self, side: str) -> None:
+        self._calibrating_side = side or None
+        self.canvas.set_calibrating_side(self._calibrating_side)
+
     def _on_canvas_clicked(self, fx: float, fy: float, fw: int, fh: int) -> None:
         orient_alert = self.health.check_orientation(fw, fh)
         if orient_alert is not None:
             self.wizard.set_alert(orient_alert)
             return
 
-        if self._step == 2:
-            if self._flight_mode in ("CIRCLE", "MANUAL") and fx < (fw * 0.5):
-                click_alert = self.health.validate_left_joystick_click(fx, fy, fw, fh)
-                if click_alert is not None:
-                    self.wizard.set_alert(click_alert)
-                    return
-
-                self._left_joystick_center = (fx, fy)
-                self.canvas.set_left_joystick_center(self._left_joystick_center)
-                self._save_calibration_profile()
-                if self._joystick_center is not None:
-                    self._set_step(3)
+        # Explicit Left/Right Joystick button selection works in any mode/step
+        if self._calibrating_side == "LEFT" or (self._step == 2 and fx < (fw * 0.5)):
+            click_alert = self.health.validate_left_joystick_click(fx, fy, fw, fh)
+            if click_alert is not None:
+                self.wizard.set_alert(click_alert)
                 return
 
+            self._left_joystick_center = (fx, fy)
+            self.canvas.set_left_joystick_center(self._left_joystick_center)
+            self._calibrating_side = None
+            self.canvas.set_calibrating_side(None)
+            self.wizard.set_calibrating_side(None)
+            self._save_calibration_profile()
+            if self._step == 2 and self._joystick_center is not None:
+                self._set_step(3)
+            return
+
+        if self._calibrating_side == "RIGHT" or self._step == 2:
             click_alert = self.health.validate_joystick_click(fx, fy, fw, fh)
             if click_alert is not None:
                 self.wizard.set_alert(click_alert)
@@ -549,11 +564,17 @@ class MainWindow(QMainWindow):
 
             self._joystick_center = (fx, fy)
             self.canvas.set_joystick_center(self._joystick_center)
+            self._calibrating_side = None
+            self.canvas.set_calibrating_side(None)
+            self.wizard.set_calibrating_side(None)
             self._save_calibration_profile()
-            if self._flight_mode == "FOLLOW" or self._left_joystick_center is not None:
+            if self._step == 2 and (
+                self._flight_mode == "FOLLOW" or self._left_joystick_center is not None
+            ):
                 self._set_step(3)
+            return
 
-        elif self._step in (3, 4) and self._flight_mode != "MANUAL":
+        if self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_target_at(fx, fy)
             if chosen is not None:
                 self._set_step(4)
@@ -611,14 +632,9 @@ class MainWindow(QMainWindow):
             self.canvas.set_manual_active(False)
             self.canvas.set_critical_overlay("")
 
-    def _on_manual_flight_ui(self, active: bool) -> None:
-        self.wizard.set_manual_flight_active(active)
-        self.canvas.set_manual_active(active)
-
     def _on_dualsense_manual_sticks(
         self, lx: float, ly: float, rx: float, ry: float, is_active: bool
     ) -> None:
-        self.manual_flight_signal.emit(is_active)
         if self.scrcpy.is_demo_mode:
             return
         fw, fh = self._last_frame_w, self._last_frame_h

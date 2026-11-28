@@ -111,6 +111,7 @@ class WizardPanel(QWidget):
     flight_profile_changed = Signal(str)  # "CINEMATIC", "BALANCED", "DYNAMIC"
     expo_changed = Signal(float)
     joystick_radius_changed = Signal(str, int)  # "LEFT" or "RIGHT", radius_px
+    calibrate_side_requested = Signal(str)  # "LEFT", "RIGHT", or ""
 
     _STEP_TEXT = {
         1: "Nothing Phone 3 ve DualSense kontrolcüsünü bağlayın.",
@@ -158,6 +159,12 @@ class WizardPanel(QWidget):
         self.alert_line.setWordWrap(True)
         self.alert_line.setStyleSheet("font-size: 11px; color: #A1A1AA; border: none;")
         s_layout.addWidget(self.alert_line)
+
+        self.ds_telemetry_lbl = QLabel("DS4/DS5: L(0.00, 0.00) R(0.00, 0.00)")
+        self.ds_telemetry_lbl.setStyleSheet(
+            'font-family: Menlo, Consolas, "JetBrains Mono", monospace; font-size: 11px; color: #71717A; border: none;'
+        )
+        s_layout.addWidget(self.ds_telemetry_lbl)
         root.addWidget(status_card)
 
         # --- Card 2: Stepper Card (1 - 2 - 3 - 4) ---
@@ -280,6 +287,17 @@ class WizardPanel(QWidget):
         c_hdr = QLabel("Kalibrasyon ve Güvenlik")
         c_hdr.setStyleSheet("font-size: 11px; font-weight: 600; color: #A1A1AA; border: none;")
         c_layout.addWidget(c_hdr)
+
+        cal_btn_row = QHBoxLayout()
+        cal_btn_row.setSpacing(6)
+        self.cal_left_btn = QPushButton("Sol Joystick Merkezi Seç")
+        self.cal_right_btn = QPushButton("Sağ Joystick Merkezi Seç")
+        for btn, side in ((self.cal_left_btn, "LEFT"), (self.cal_right_btn, "RIGHT")):
+            btn.setCheckable(True)
+            btn.setObjectName("ActionBtn")
+            btn.clicked.connect(lambda _=False, s=side: self._toggle_cal_side(s))
+            cal_btn_row.addWidget(btn, stretch=1)
+        c_layout.addLayout(cal_btn_row)
 
         self.left_rad_lbl = self._add_radius_stepper(
             c_layout, "Sol Çubuk Çapı", "LEFT", self._left_radius_px
@@ -445,6 +463,27 @@ class WizardPanel(QWidget):
             self.alert_line.setStyleSheet("font-size: 11px; color: #FF9F0A; border: none;")
             self.alert_line.setText("MANUAL: DualSense kontrolü aktif.")
 
+    def set_dualsense_telemetry(
+        self, lx: float, ly: float, rx: float, ry: float, is_active: bool
+    ) -> None:
+        color = "#0A84FF" if is_active else "#71717A"
+        self.ds_telemetry_lbl.setStyleSheet(
+            f'font-family: Menlo, Consolas, "JetBrains Mono", monospace; font-size: 11px; color: {color}; border: none;'
+        )
+        self.ds_telemetry_lbl.setText(
+            f"DS4/DS5: L({lx:+.2f}, {ly:+.2f}) R({rx:+.2f}, {ry:+.2f})"
+        )
+
+    def set_calibrating_side(self, side: Optional[str]) -> None:
+        self.cal_left_btn.setChecked(side == "LEFT")
+        self.cal_right_btn.setChecked(side == "RIGHT")
+        active_css = (
+            "background: #0A84FF; color: #FFFFFF; border: none; border-radius: 7px; "
+            "padding: 6px 10px; font-size: 11.5px; font-weight: 600;"
+        )
+        self.cal_left_btn.setStyleSheet(active_css if side == "LEFT" else "")
+        self.cal_right_btn.setStyleSheet(active_css if side == "RIGHT" else "")
+
     def set_step(self, step: int) -> None:
         self._current_step = step
         for idx, pill in enumerate(self._step_pills, start=1):
@@ -491,6 +530,12 @@ class WizardPanel(QWidget):
     # ------------------------------------------------------------------
     # Internal Slots
     # ------------------------------------------------------------------
+    def _toggle_cal_side(self, side: str) -> None:
+        btn = self.cal_left_btn if side == "LEFT" else self.cal_right_btn
+        chosen = side if btn.isChecked() else ""
+        self.set_calibrating_side(chosen or None)
+        self.calibrate_side_requested.emit(chosen)
+
     def _step_radius(self, side: str, delta: int) -> None:
         cur = self._left_radius_px if side == "LEFT" else self._right_radius_px
         new_r = max(

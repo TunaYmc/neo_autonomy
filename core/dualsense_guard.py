@@ -38,8 +38,11 @@ class DualSenseGuard:
         self._joystick: Optional[pygame.joystick.JoystickType] = None
         self._connected: bool = False
         self._override_latched: bool = False
+        self._override_pending: bool = False
         self._autonomous_active: bool = False
         self._manual_was_active: bool = False
+        self._latest_axes: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._latest_manual_active: bool = False
         self._lock = threading.Lock()
 
     def set_override_callback(self, callback: Callable[[], None]) -> None:
@@ -59,6 +62,20 @@ class DualSenseGuard:
     def is_connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    def get_latest_sticks(self) -> Tuple[float, float, float, float, bool]:
+        """Return latest filtered (lx, ly, rx, ry, is_active) safely for UI HUD."""
+        with self._lock:
+            lx, ly, rx, ry = self._latest_axes
+            return (lx, ly, rx, ry, self._latest_manual_active)
+
+    def consume_override_event(self) -> bool:
+        """Return True once if an override occurred since last poll."""
+        with self._lock:
+            if self._override_pending:
+                self._override_pending = False
+                return True
+            return False
 
     @staticmethod
     def apply_manual_deadzone(value: float, deadzone: float = 0.10) -> float:
@@ -91,6 +108,11 @@ class DualSenseGuard:
             self.apply_manual_deadzone(v, self.manual_deadzone) for v in raw_axes
         )
         is_active_manual = any(v != 0.0 for v in (lx, ly, rx, ry))
+        with self._lock:
+            self._latest_axes = (lx, ly, rx, ry)
+            self._latest_manual_active = is_active_manual
+            if override_fired:
+                self._override_pending = True
         return (override_fired, (lx, ly, rx, ry), is_active_manual)
 
     def start(self) -> None:
