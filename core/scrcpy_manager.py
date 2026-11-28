@@ -125,8 +125,13 @@ class ScrcpyManager:
         self.stop_live_scrcpy()
         self.stop_demo_video()
 
-        cap = cv2.VideoCapture(video_path)
+        # Use FFmpeg backend on Windows to avoid Media Foundation COM/handle leaks
+        if sys.platform == "win32":
+            cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG)
+        else:
+            cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
+            cap.release()
             return False
 
         fps = cap.get(cv2.CAP_PROP_FPS)
@@ -231,17 +236,13 @@ class ScrcpyManager:
         if self._demo_cap is None:
             return (False, None)
 
-        now = time.perf_counter()
-        min_interval = 1.0 / min(self._demo_fps, 60.0)
-        elapsed = now - self._last_demo_frame_ts
-        if self._last_demo_frame_ts > 0 and elapsed < min_interval:
-            time.sleep(min_interval - elapsed)
-
         ok, frame = self._demo_cap.read()
         if not ok or frame is None:
+            # Rewind existing VideoCapture once; stop if still unreadable to prevent retry storms
             self._demo_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             ok, frame = self._demo_cap.read()
             if not ok or frame is None:
+                self.stop_demo_video()
                 return (False, None)
 
         self._last_demo_frame_ts = time.perf_counter()
