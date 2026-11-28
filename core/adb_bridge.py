@@ -361,6 +361,12 @@ class ADBBridge:
             right_raw = (int(round(right_xy[0])), int(round(right_xy[1])))
 
         with self._lock:
+            if self._touch_active:
+                self._write_cmd_locked(
+                    f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n"
+                )
+                self._touch_active = False
+
             is_initial = not self._dual_touch_active
             batch = self.build_dual_touch_commands(left_raw, right_raw, is_initial)
             ok = self._write_cmd_locked(batch)

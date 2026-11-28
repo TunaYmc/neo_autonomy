@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import types
 import unittest
 from pathlib import Path
 
@@ -26,10 +27,17 @@ adb_mod = _load_module("core_adb_bridge", "core/adb_bridge.py")
 health_mod = _load_module("core_health_guard", "core/health_guard.py")
 pd_mod = _load_module("core_pd_controller", "core/pd_controller.py")
 
+if "pygame" not in sys.modules:
+    fake_pygame = types.ModuleType("pygame")
+    fake_pygame.joystick = types.SimpleNamespace(JoystickType=object)
+    sys.modules["pygame"] = fake_pygame
+ds_mod = _load_module("core_dualsense_guard", "core/dualsense_guard.py")
+
 AppConfig = config_mod.AppConfig
 ADBBridge = adb_mod.ADBBridge
 HealthGuard = health_mod.HealthGuard
 PDController = pd_mod.PDController
+DualSenseGuard = ds_mod.DualSenseGuard
 
 
 class TestPDController(unittest.TestCase):
@@ -125,6 +133,25 @@ class TestPDController(unittest.TestCase):
         assert final.left_touch_x is not None
         self.assertLess(final.left_touch_x, 240)
 
+    def test_custom_joystick_radii_clamped_and_scaled(self) -> None:
+        self.pd.set_joystick_radii(10, 500)  # clamps to 40..220
+        self.assertEqual(self.pd.left_max_radius, 40)
+        self.assertEqual(self.pd.right_max_radius, 220)
+        out = None
+        for _ in range(50):
+            out = self.pd.compute(
+                target_cx=1280.0,
+                current_area=100.0,
+                target_area=10000.0,
+                frame_width=1280,
+                joy_cx=1000.0,
+                joy_cy=400.0,
+                dt=0.05,
+            )
+        assert out is not None
+        # 50% safe limit of 220px = 110px
+        self.assertAlmostEqual(out.roll_offset, 110.0)
+
 
 class TestADBBridgeScaling(unittest.TestCase):
     def test_portrait_wm_size_maps_to_landscape_frame(self) -> None:
@@ -212,6 +239,24 @@ class TestEMAFilterFormula(unittest.TestCase):
         smooth_area = alpha_area * raw_area + (1.0 - alpha_area) * prev_area
         self.assertAlmostEqual(smooth_cx, 650.0)
         self.assertAlmostEqual(smooth_area, 10240.0)
+
+
+class TestDualSenseManualPassthrough(unittest.TestCase):
+    def test_manual_deadzone_and_seamless_override(self) -> None:
+        guard = DualSenseGuard(deadzone=0.15, manual_deadzone=0.10)
+        guard.set_autonomous_active(True)
+
+        # Within 0.10 deadzone -> no override, sticks centered
+        ov, axes, active = guard.process_stick_sample((0.05, -0.08, 0.02, 0.0))
+        self.assertFalse(ov)
+        self.assertFalse(active)
+        self.assertEqual(axes, (0.0, 0.0, 0.0, 0.0))
+
+        # Stick pushed > 0.15 -> instant override AND immediate manual stick values
+        ov, axes, active = guard.process_stick_sample((0.0, -0.60, 0.40, 0.0))
+        self.assertTrue(ov)
+        self.assertTrue(active)
+        self.assertEqual(axes, (0.0, -0.60, 0.40, 0.0))
 
 
 if __name__ == "__main__":

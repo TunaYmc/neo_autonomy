@@ -1,13 +1,22 @@
-"""Interactive 60 FPS video canvas with ghost joystick guide, telemetry, and click mapping."""
+"""Minimal RED/DJI Transmission-style video HUD with interactive joystick radius calibration."""
 
 from __future__ import annotations
 
+import math
 from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import QWidget
 
 from config import AppConfig
@@ -16,31 +25,42 @@ from core.vision_tracker import Detection
 
 
 class VideoCanvas(QWidget):
-    """Displays live/demo video, vehicle boxes, ghost joystick guide, and telemetry."""
+    """Minimalist 60 FPS video monitor with corner reticles, gimbal rings, and radius handle."""
 
     canvas_clicked = Signal(float, float, int, int)  # frame_x, frame_y, frame_w, frame_h
+    joystick_radius_changed = Signal(str, int)  # "LEFT" or "RIGHT", radius_px
 
-    def __init__(self, config: Optional[AppConfig] = None, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self, config: Optional[AppConfig] = None, parent: Optional[QWidget] = None
+    ) -> None:
         super().__init__(parent)
         self.config = config or AppConfig()
         self.setMinimumSize(640, 420)
         self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setMouseTracking(True)
 
         self._qimage: Optional[QImage] = None
         self._frame_w: int = 0
         self._frame_h: int = 0
         self._draw_rect: QRectF = QRectF()
 
-        # Telemetry & FSM state for overlays
+        # Telemetry & FSM state
         self._current_step: int = 1
         self._flight_mode: str = "FOLLOW"
         self._detections: List[Detection] = []
         self._locked_target: Optional[Detection] = None
         self._joystick_center: Optional[Tuple[float, float]] = None
         self._left_joystick_center: Optional[Tuple[float, float]] = None
+        self._right_radius_px: int = self.config.joystick_max_radius_px
+        self._left_radius_px: int = self.config.joystick_max_radius_px
         self._pd_output: Optional[PDOutput] = None
         self._is_tracking: bool = False
+        self._is_manual_active: bool = False
+        self._latency_ms: float = 0.0
         self._critical_overlay_msg: str = ""
+
+        # Handle drag state for interactive radius resizing
+        self._dragging_radius_side: Optional[str] = None
 
     def set_step(self, step: int) -> None:
         self._current_step = step
@@ -58,10 +78,19 @@ class VideoCanvas(QWidget):
         self._left_joystick_center = center
         self.update()
 
+    def set_joystick_radii(self, left_radius: int, right_radius: int) -> None:
+        self._left_radius_px = left_radius
+        self._right_radius_px = right_radius
+        self.update()
+
     def set_tracking_active(self, active: bool) -> None:
         self._is_tracking = active
         if not active:
             self._pd_output = None
+        self.update()
+
+    def set_manual_active(self, active: bool) -> None:
+        self._is_manual_active = active
         self.update()
 
     def set_critical_overlay(self, message: str) -> None:
@@ -74,19 +103,18 @@ class VideoCanvas(QWidget):
         detections: List[Detection],
         locked_target: Optional[Detection],
         pd_output: Optional[PDOutput],
+        latency_ms: float = 0.0,
     ) -> None:
-        """Store latest frame and telemetry overlays and schedule repaint."""
         self._detections = detections
         self._locked_target = locked_target
         self._pd_output = pd_output
+        self._latency_ms = latency_ms
 
         if bgr_frame is not None and bgr_frame.size > 0:
             rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
             h, w, ch = rgb.shape
-            bytes_per_line = ch * w
-            # Copy buffer so numpy array can be safely garbage collected.
             self._qimage = QImage(
-                rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888
+                rgb.data, w, h, ch * w, QImage.Format.Format_RGB888
             ).copy()
             self._frame_w = w
             self._frame_h = h
@@ -102,28 +130,28 @@ class VideoCanvas(QWidget):
         self.update()
 
     # ------------------------------------------------------------------
-    # Coordinate Mapping (Widget <-> Frame Pixels)
+    # Coordinate Mapping
     # ------------------------------------------------------------------
     def _compute_draw_rect(self) -> QRectF:
         if self._frame_w <= 0 or self._frame_h <= 0:
             return QRectF(self.rect())
-
         widget_w = float(self.width())
         widget_h = float(self.height())
         scale = min(widget_w / self._frame_w, widget_h / self._frame_h)
         draw_w = self._frame_w * scale
         draw_h = self._frame_h * scale
-        left = (widget_w - draw_w) * 0.5
-        top = (widget_h - draw_h) * 0.5
-        return QRectF(left, top, draw_w, draw_h)
+        return QRectF(
+            (widget_w - draw_w) * 0.5, (widget_h - draw_h) * 0.5, draw_w, draw_h
+        )
 
     def _frame_to_widget(self, fx: float, fy: float) -> QPointF:
         if self._frame_w <= 0 or self._frame_h <= 0:
             return QPointF(fx, fy)
         r = self._draw_rect
-        wx = r.left() + (fx / self._frame_w) * r.width()
-        wy = r.top() + (fy / self._frame_h) * r.height()
-        return QPointF(wx, wy)
+        return QPointF(
+            r.left() + (fx / self._frame_w) * r.width(),
+            r.top() + (fy / self._frame_h) * r.height(),
+        )
 
     def _widget_to_frame(self, wx: float, wy: float) -> Optional[Tuple[float, float]]:
         if self._frame_w <= 0 or self._frame_h <= 0:
@@ -131,13 +159,54 @@ class VideoCanvas(QWidget):
         r = self._draw_rect
         if not r.contains(wx, wy):
             return None
-        fx = ((wx - r.left()) / r.width()) * self._frame_w
-        fy = ((wy - r.top()) / r.height()) * self._frame_h
-        return (fx, fy)
+        return (
+            ((wx - r.left()) / r.width()) * self._frame_w,
+            ((wy - r.top()) / r.height()) * self._frame_h,
+        )
 
+    def _hit_test_radius_handle(self, wx: float, wy: float) -> Optional[str]:
+        """Return 'LEFT' or 'RIGHT' if cursor is near the circumference resize handle."""
+        if self._frame_w <= 0:
+            return None
+        scale = self._draw_rect.width() / float(self._frame_w)
+        for side, center, rad in (
+            ("LEFT", self._left_joystick_center, self._left_radius_px),
+            ("RIGHT", self._joystick_center, self._right_radius_px),
+        ):
+            if center is None:
+                continue
+            hp = self._frame_to_widget(center[0] + rad, center[1])
+            dist = math.hypot(wx - hp.x(), wy - hp.y())
+            if dist <= max(12.0, 10.0 * scale):
+                return side
+        return None
+
+    def _nearest_calibrated_side(self, fx: float, fy: float) -> Optional[str]:
+        best_side: Optional[str] = None
+        best_dist = float("inf")
+        for side, center in (
+            ("LEFT", self._left_joystick_center),
+            ("RIGHT", self._joystick_center),
+        ):
+            if center is None:
+                continue
+            d = math.hypot(fx - center[0], fy - center[1])
+            if d < best_dist:
+                best_dist = d
+                best_side = side
+        return best_side
+
+    # ------------------------------------------------------------------
+    # Mouse & Wheel Events (Click + Drag Handle + Wheel Resize)
+    # ------------------------------------------------------------------
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._qimage is not None:
             pos = event.position()
+            handle_side = self._hit_test_radius_handle(pos.x(), pos.y())
+            if handle_side is not None:
+                self._dragging_radius_side = handle_side
+                return
+
             mapped = self._widget_to_frame(pos.x(), pos.y())
             if mapped is not None:
                 self.canvas_clicked.emit(
@@ -145,184 +214,229 @@ class VideoCanvas(QWidget):
                 )
         super().mousePressEvent(event)
 
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._dragging_radius_side is not None and self._qimage is not None:
+            mapped = self._widget_to_frame(event.position().x(), event.position().y())
+            if mapped is not None:
+                center = (
+                    self._left_joystick_center
+                    if self._dragging_radius_side == "LEFT"
+                    else self._joystick_center
+                )
+                if center is not None:
+                    new_r = int(round(math.hypot(mapped[0] - center[0], mapped[1] - center[1])))
+                    new_r = max(
+                        self.config.min_joystick_radius_px,
+                        min(self.config.max_joystick_radius_px_limit, new_r),
+                    )
+                    if self._dragging_radius_side == "LEFT":
+                        self._left_radius_px = new_r
+                    else:
+                        self._right_radius_px = new_r
+                    self.joystick_radius_changed.emit(self._dragging_radius_side, new_r)
+                    self.update()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._dragging_radius_side = None
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        """Adjust nearest calibrated joystick radius (40..220 px) via mouse wheel."""
+        if self._qimage is None:
+            return
+        mapped = self._widget_to_frame(event.position().x(), event.position().y())
+        if mapped is None:
+            return
+        side = self._nearest_calibrated_side(mapped[0], mapped[1])
+        if side is None:
+            return
+
+        delta = 4 if event.angleDelta().y() > 0 else -4
+        cur = self._left_radius_px if side == "LEFT" else self._right_radius_px
+        new_r = max(
+            self.config.min_joystick_radius_px,
+            min(self.config.max_joystick_radius_px_limit, cur + delta),
+        )
+        if new_r != cur:
+            if side == "LEFT":
+                self._left_radius_px = new_r
+            else:
+                self._right_radius_px = new_r
+            self.joystick_radius_changed.emit(side, new_r)
+            self.update()
+
     # ------------------------------------------------------------------
-    # Rendering
+    # Minimal HUD Rendering
     # ------------------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#0D0D0F"))
-
-        # Subtle Apple Pro-App viewport container
-        viewport = self.rect().adjusted(1, 1, -1, -1)
-        painter.setPen(QPen(QColor(255, 255, 255, 20), 1))
-        painter.setBrush(QColor("#121214"))
-        painter.drawRoundedRect(viewport, 14, 14)
+        painter.fillRect(self.rect(), QColor("#0D0E11"))
 
         if self._qimage is None:
             self._draw_quick_connect_card(painter)
-            if self._critical_overlay_msg:
-                self._draw_critical_overlay(painter)
-            return
+        else:
+            self._draw_rect = self._compute_draw_rect()
+            painter.drawImage(self._draw_rect, self._qimage)
+            self._draw_minimal_reticles(painter)
+            self._draw_gimbal_rings(painter)
+            self._draw_status_capsule(painter)
 
-        self._draw_rect = self._compute_draw_rect()
-        painter.drawImage(self._draw_rect, self._qimage)
-
-        self._draw_detections(painter)
-        self._draw_ghost_or_calibrated_joystick(painter)
+        # Outer 1.5px status border
+        if self._is_tracking:
+            border_pen = QPen(QColor("#0A84FF"), 1.5)
+        else:
+            border_pen = QPen(QColor(255, 255, 255, 31), 1.0)
+        painter.setPen(border_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 10, 10)
 
         if self._critical_overlay_msg:
             self._draw_critical_overlay(painter)
 
     def _draw_quick_connect_card(self, painter: QPainter) -> None:
-        """Draw Apple-styled 3-step onboarding sheet when no feed exists."""
-        card_w = min(520, self.width() - 48)
-        card_h = 300
+        card_w = min(500, self.width() - 48)
+        card_h = 220
         x = (self.width() - card_w) * 0.5
         y = (self.height() - card_h) * 0.5
         card = QRectF(x, y, card_w, card_h)
 
-        painter.setBrush(QColor("#1C1C1E"))
-        painter.setPen(QPen(QColor(255, 255, 255, 24), 1))
-        painter.drawRoundedRect(card, 18, 18)
+        painter.setBrush(QColor(24, 26, 31, 224))
+        painter.setPen(QPen(QColor(255, 255, 255, 20), 1))
+        painter.drawRoundedRect(card, 10, 10)
+
+        # 1.5px monochrome USB-link icon
+        painter.setPen(QPen(QColor("#0A84FF"), 1.5))
+        painter.drawRoundedRect(QRectF(x + 24, y + 24, 18, 12), 2, 2)
+        painter.drawLine(QPointF(x + 42, y + 30), QPointF(x + 50, y + 30))
 
         painter.setPen(QColor("#F5F5F7"))
-        painter.setFont(QFont("SF Pro Display", 17, QFont.Weight.DemiBold))
+        painter.setFont(QFont("SF Pro Text", 14, QFont.Weight.DemiBold))
         painter.drawText(
-            QRectF(x + 28, y + 24, card_w - 56, 32),
+            QRectF(x + 58, y + 18, card_w - 82, 24),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "Uçuşa Hazırlık",
-        )
-
-        painter.setPen(QColor("#98989D"))
-        painter.setFont(QFont("SF Pro Text", 12))
-        painter.drawText(
-            QRectF(x + 28, y + 54, card_w - 56, 22),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "Telefonu bağladığınızda canlı kamera görüntüsü burada açılır.",
+            "Bağlantı Bekleniyor",
         )
 
         steps = [
-            ("1", "Nothing Phone 3'ü USB-C ile MacBook'a takın."),
-            ("2", "Ekrandaki 'USB Hata Ayıklamaya İzin Ver' onayını verin."),
-            ("3", "Telefonu yatay çevirip DJI Fly uygulamasını açın."),
+            "1. Nothing Phone 3 cihazını USB-C kablosuyla bağlayın.",
+            "2. Telefon ekranında USB Hata Ayıklama iznini onaylayın.",
+            "3. Telefonu yatay çevirip DJI Fly uygulamasını açın.",
         ]
-        for idx, (num, line) in enumerate(steps):
-            row_y = y + 96 + idx * 48
-            badge_rect = QRectF(x + 28, row_y + 4, 24, 24)
-            painter.setBrush(QColor("#0A84FF"))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(badge_rect)
-
-            painter.setPen(QColor("#FFFFFF"))
-            painter.setFont(QFont("SF Pro Text", 11, QFont.Weight.Bold))
-            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, num)
-
-            painter.setPen(QColor("#E5E5EA"))
-            painter.setFont(QFont("SF Pro Text", 13))
+        painter.setPen(QColor("#A1A1AA"))
+        painter.setFont(QFont("SF Pro Text", 12, QFont.Weight.Medium))
+        for idx, line in enumerate(steps):
             painter.drawText(
-                QRectF(x + 64, row_y, card_w - 92, 32),
+                QRectF(x + 24, y + 66 + idx * 34, card_w - 48, 26),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 line,
             )
 
-        painter.setPen(QColor("#8E8E93"))
-        painter.setFont(QFont("SF Pro Text", 11.5))
+        painter.setPen(QColor("#71717A"))
+        painter.setFont(QFont("SF Pro Text", 11))
         painter.drawText(
-            QRectF(x + 28, y + card_h - 42, card_w - 56, 24),
+            QRectF(x + 24, y + card_h - 36, card_w - 48, 22),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "Test için üst çubuktan Demo Modu (Video / Görsel Aç) seçebilirsiniz.",
+            "Çevrimdışı test için üst çubuktan Demo Video (.mp4) açabilirsiniz.",
         )
 
-    def _draw_detections(self, painter: QPainter) -> None:
+    def _draw_status_capsule(self, painter: QPainter) -> None:
+        if self._is_tracking:
+            mode_str = self._flight_mode
+            dot_color = QColor("#0A84FF")
+        elif self._is_manual_active:
+            mode_str = "MANUAL"
+            dot_color = QColor("#FF9F0A")
+        else:
+            mode_str = "STANDBY"
+            dot_color = QColor("#30D158")
+
+        text = f"{mode_str}  •  {self._latency_ms:.0f} ms"
+        capsule = QRectF(
+            self._draw_rect.left() + 14, self._draw_rect.top() + 14, 176, 28
+        )
+        painter.setBrush(QColor(24, 26, 31, 215))
+        painter.setPen(QPen(QColor(255, 255, 255, 26), 1))
+        painter.drawRoundedRect(capsule, 6, 6)
+
+        painter.setBrush(dot_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QPointF(capsule.left() + 14, capsule.center().y()), 3.5, 3.5)
+
+        painter.setPen(QColor("#F5F5F7"))
+        painter.setFont(QFont("Menlo", 11, QFont.Weight.Medium))
+        painter.drawText(
+            capsule.adjusted(24, 0, -8, 0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            text,
+        )
+
+    def _draw_minimal_reticles(self, painter: QPainter) -> None:
         locked_id = self._locked_target.track_id if self._locked_target else None
 
         for det in self._detections:
             tl = self._frame_to_widget(det.x1, det.y1)
             br = self._frame_to_widget(det.x2, det.y2)
-            box = QRectF(tl, br)
+            r = QRectF(tl, br)
+            is_locked = locked_id is not None and det.track_id == locked_id
 
-            if locked_id is not None and det.track_id == locked_id:
-                # Apple Green precision corner brackets + subtle fill
-                green = QColor("#30D158")
-                painter.setBrush(QColor(48, 209, 88, 22))
-                painter.setPen(QPen(QColor(48, 209, 88, 120), 1.5))
-                painter.drawRoundedRect(box, 6, 6)
+            color = QColor("#0A84FF") if is_locked else QColor(255, 255, 255, 115)
+            width = 1.5 if is_locked else 1.0
+            corner = min(14.0, r.width() * 0.25, r.height() * 0.25)
 
-                corner = min(18.0, box.width() * 0.25, box.height() * 0.25)
-                painter.setPen(QPen(green, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                # Top-left, top-right, bottom-left, bottom-right brackets
-                for cx, cy, dx, dy in (
-                    (box.left(), box.top(), 1, 1),
-                    (box.right(), box.top(), -1, 1),
-                    (box.left(), box.bottom(), 1, -1),
-                    (box.right(), box.bottom(), -1, -1),
-                ):
-                    painter.drawLine(QPointF(cx, cy), QPointF(cx + dx * corner, cy))
-                    painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + dy * corner))
+            painter.setPen(QPen(color, width))
+            # Top-left, Top-right, Bottom-left, Bottom-right corner brackets
+            painter.drawLine(QPointF(r.left(), r.top()), QPointF(r.left() + corner, r.top()))
+            painter.drawLine(QPointF(r.left(), r.top()), QPointF(r.left(), r.top() + corner))
+            painter.drawLine(QPointF(r.right(), r.top()), QPointF(r.right() - corner, r.top()))
+            painter.drawLine(QPointF(r.right(), r.top()), QPointF(r.right(), r.top() + corner))
+            painter.drawLine(QPointF(r.left(), r.bottom()), QPointF(r.left() + corner, r.bottom()))
+            painter.drawLine(QPointF(r.left(), r.bottom()), QPointF(r.left(), r.bottom() - corner))
+            painter.drawLine(QPointF(r.right(), r.bottom()), QPointF(r.right() - corner, r.bottom()))
+            painter.drawLine(QPointF(r.right(), r.bottom()), QPointF(r.right(), r.bottom() - corner))
 
-                # Center reticle on locked target
+            if is_locked:
                 c = self._frame_to_widget(det.cx, det.cy)
-                painter.setPen(QPen(green, 2))
-                painter.drawLine(QPointF(c.x() - 10, c.y()), QPointF(c.x() + 10, c.y()))
-                painter.drawLine(QPointF(c.x(), c.y() - 10), QPointF(c.x(), c.y() + 10))
+                painter.drawLine(QPointF(c.x() - 7, c.y()), QPointF(c.x() + 7, c.y()))
+                painter.drawLine(QPointF(c.x(), c.y() - 7), QPointF(c.x(), c.y() + 7))
 
-                # Dynamic error vector line from frame center to locked target
-                frame_center = self._frame_to_widget(
-                    self._frame_w * 0.5, self._frame_h * 0.5
-                )
-                painter.setPen(QPen(QColor(48, 209, 88, 190), 1.8, Qt.PenStyle.DashLine))
-                painter.drawLine(frame_center, c)
-
-                # Pill tag above locked box
-                tag_rect = QRectF(box.left(), max(8.0, box.top() - 24), 132, 20)
-                painter.setBrush(QColor(28, 28, 30, 220))
-                painter.setPen(QPen(green, 1))
-                painter.drawRoundedRect(tag_rect, 6, 6)
-                painter.setPen(QColor("#FFFFFF"))
-                painter.setFont(QFont("SF Pro Text", 10, QFont.Weight.DemiBold))
+                painter.setFont(QFont("Menlo", 10, QFont.Weight.DemiBold))
                 painter.drawText(
-                    tag_rect,
-                    Qt.AlignmentFlag.AlignCenter,
-                    f"Kilitli #{det.track_id} · {det.label}",
-                )
-            else:
-                amber = QColor("#FFD60A")
-                painter.setPen(QPen(QColor(255, 214, 10, 170), 1.4))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRoundedRect(box, 4, 4)
-                painter.setPen(amber)
-                painter.setFont(QFont("SF Pro Text", 10))
-                painter.drawText(
-                    QPointF(box.left() + 2, max(14.0, box.top() - 5)),
-                    f"#{det.track_id} {det.label}",
+                    QPointF(r.left(), max(16.0, r.top() - 6)),
+                    f"ID {det.track_id:02d} • {int(round(det.conf * 100))}%",
                 )
 
-    def _draw_ghost_or_calibrated_joystick(self, painter: QPainter) -> None:
+    def _draw_gimbal_rings(self, painter: QPainter) -> None:
         if self._frame_w <= 0 or self._frame_h <= 0:
             return
 
         scale = self._draw_rect.width() / float(self._frame_w)
-        radius_w = self.config.joystick_max_radius_px * scale
 
-        # Step 2 Ghost Overlays before calibration
+        # Ghost guides in Step 2 before calibration
         if self._current_step == 2:
-            if self._flight_mode == "CIRCLE" and self._left_joystick_center is None:
-                lx = self._frame_w * self.config.ghost_left_joystick_center_ratio[0]
-                ly = self._frame_h * self.config.ghost_left_joystick_center_ratio[1]
+            if (
+                self._flight_mode in ("CIRCLE", "MANUAL")
+                and self._left_joystick_center is None
+            ):
                 self._draw_ghost_ring(
-                    painter, lx, ly, radius_w, "Sol Joystick genellikle buradadır", "#BF5AF2"
+                    painter,
+                    self._frame_w * self.config.ghost_left_joystick_center_ratio[0],
+                    self._frame_h * self.config.ghost_left_joystick_center_ratio[1],
+                    self._left_radius_px * scale,
+                    "Sol Çubuk",
                 )
             if self._joystick_center is None:
-                rx = self._frame_w * self.config.ghost_joystick_center_ratio[0]
-                ry = self._frame_h * self.config.ghost_joystick_center_ratio[1]
                 self._draw_ghost_ring(
-                    painter, rx, ry, radius_w, "Sağ Joystick genellikle buradadır", "#0A84FF"
+                    painter,
+                    self._frame_w * self.config.ghost_joystick_center_ratio[0],
+                    self._frame_h * self.config.ghost_joystick_center_ratio[1],
+                    self._right_radius_px * scale,
+                    "Sağ Çubuk",
                 )
 
-        # Calibrated Left Joystick (CIRCLE mode)
-        if self._flight_mode == "CIRCLE" and self._left_joystick_center is not None:
-            ljx, ljy = self._left_joystick_center
+        if self._left_joystick_center is not None:
             l_touch = (
                 (float(self._pd_output.left_touch_x), float(self._pd_output.left_touch_y))
                 if (
@@ -333,77 +447,81 @@ class VideoCanvas(QWidget):
                 )
                 else None
             )
-            self._draw_calibrated_stick(
-                painter, ljx, ljy, radius_w, l_touch, QColor(191, 90, 242, 200), QColor(191, 90, 242, 28)
+            self._draw_gimbal_ring(
+                painter,
+                self._left_joystick_center[0],
+                self._left_joystick_center[1],
+                self._left_radius_px * scale,
+                l_touch,
             )
 
-        # Calibrated Right Joystick
         if self._joystick_center is not None:
-            rjx, rjy = self._joystick_center
             r_touch = (
                 (float(self._pd_output.touch_x), float(self._pd_output.touch_y))
                 if (self._is_tracking and self._pd_output is not None)
                 else None
             )
-            self._draw_calibrated_stick(
-                painter, rjx, rjy, radius_w, r_touch, QColor(10, 132, 255, 200), QColor(10, 132, 255, 28)
+            self._draw_gimbal_ring(
+                painter,
+                self._joystick_center[0],
+                self._joystick_center[1],
+                self._right_radius_px * scale,
+                r_touch,
             )
 
     def _draw_ghost_ring(
-        self,
-        painter: QPainter,
-        fx: float,
-        fy: float,
-        radius_w: float,
-        label: str,
-        hex_color: str,
+        self, painter: QPainter, fx: float, fy: float, radius_w: float, label: str
     ) -> None:
         gp = self._frame_to_widget(fx, fy)
-        c = QColor(hex_color)
-        painter.setPen(QPen(c, 2.5, Qt.PenStyle.DashLine))
-        painter.setBrush(QColor(c.red(), c.green(), c.blue(), 35))
+        painter.setPen(QPen(QColor(255, 255, 255, 90), 1.0, Qt.PenStyle.DashLine))
+        painter.setBrush(QColor(255, 255, 255, 10))
         painter.drawEllipse(gp, radius_w, radius_w)
-
-        painter.setPen(QColor("#FFFFFF"))
-        painter.setFont(QFont("SF Pro Display", 11, QFont.Weight.Bold))
+        painter.setPen(QColor("#A1A1AA"))
+        painter.setFont(QFont("SF Pro Text", 10, QFont.Weight.Medium))
         painter.drawText(
-            QRectF(gp.x() - 130, gp.y() - radius_w - 34, 260, 28),
+            QRectF(gp.x() - 70, gp.y() - radius_w - 22, 140, 18),
             Qt.AlignmentFlag.AlignCenter,
             label,
         )
 
-    def _draw_calibrated_stick(
+    def _draw_gimbal_ring(
         self,
         painter: QPainter,
         jcx: float,
         jcy: float,
         radius_w: float,
         touch_pt: Optional[Tuple[float, float]],
-        border_color: QColor,
-        fill_color: QColor,
     ) -> None:
         jp = self._frame_to_widget(jcx, jcy)
-        painter.setPen(QPen(border_color, 2))
-        painter.setBrush(fill_color)
+        painter.setPen(QPen(QColor(255, 255, 255, 64), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(jp, radius_w, radius_w)
 
-        painter.drawLine(QPointF(jp.x() - 10, jp.y()), QPointF(jp.x() + 10, jp.y()))
-        painter.drawLine(QPointF(jp.x(), jp.y() - 10), QPointF(jp.x(), jp.y() + 10))
+        # Center + crosshair
+        painter.drawLine(QPointF(jp.x() - 6, jp.y()), QPointF(jp.x() + 6, jp.y()))
+        painter.drawLine(QPointF(jp.x(), jp.y() - 6), QPointF(jp.x(), jp.y() + 6))
 
+        # Circumference resize handle (right edge)
+        hp = QPointF(jp.x() + radius_w, jp.y())
+        painter.setBrush(QColor("#F5F5F7"))
+        painter.setPen(QPen(QColor("#0D0E11"), 1.0))
+        painter.drawEllipse(hp, 4.0, 4.0)
+
+        # Live stick vector
         if touch_pt is not None:
             tp = self._frame_to_widget(touch_pt[0], touch_pt[1])
-            painter.setPen(QPen(QColor("#FF3B30"), 3))
+            painter.setPen(QPen(QColor("#0A84FF"), 1.5))
             painter.drawLine(jp, tp)
-            painter.setBrush(QColor("#FF3B30"))
-            painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
-            painter.drawEllipse(tp, 8, 8)
+            painter.setBrush(QColor("#0A84FF"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(tp, 4.5, 4.5)
 
     def _draw_critical_overlay(self, painter: QPainter) -> None:
         painter.fillRect(self.rect(), QColor(255, 69, 58, 185))
         painter.setPen(QColor("#FFFFFF"))
-        painter.setFont(QFont("SF Pro Display", 17, QFont.Weight.DemiBold))
+        painter.setFont(QFont("SF Pro Text", 15, QFont.Weight.DemiBold))
         painter.drawText(
-            self.rect().adjusted(36, 36, -36, -36),
+            self.rect().adjusted(32, 32, -32, -32),
             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
             self._critical_overlay_msg,
         )

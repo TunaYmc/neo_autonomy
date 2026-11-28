@@ -1,11 +1,11 @@
-"""100 Hz Sony DualSense emergency override listener via pygame."""
+"""100 Hz Sony DualSense emergency override listener & 50 Hz Mode-2 manual passthrough."""
 
 from __future__ import annotations
 
 import os
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 # Avoid requiring a Cocoa/X11 window for pygame joystick polling in a worker thread.
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -14,7 +14,7 @@ import pygame  # noqa: E402
 
 
 class DualSenseGuard:
-    """Polls DualSense analog sticks at 100 Hz and triggers 0ms override on movement."""
+    """Polls DualSense at 100 Hz for 0ms override and 50 Hz for Mode-2 passthrough."""
 
     # Left stick (0, 1) and Right stick (2, 3) on DualSense / SDL2 mapping.
     _ANALOG_AXES = (0, 1, 2, 3)
@@ -22,11 +22,15 @@ class DualSenseGuard:
     def __init__(
         self,
         on_override_triggered: Optional[Callable[[], None]] = None,
+        on_manual_sticks: Optional[Callable[[float, float, float, float, bool], None]] = None,
         deadzone: float = 0.15,
+        manual_deadzone: float = 0.10,
         poll_hz: int = 100,
     ) -> None:
         self._on_override = on_override_triggered
+        self._on_manual_sticks = on_manual_sticks
         self.deadzone = deadzone
+        self.manual_deadzone = manual_deadzone
         self.poll_interval = 1.0 / max(1, poll_hz)
 
         self._stop_event = threading.Event()
@@ -34,14 +38,60 @@ class DualSenseGuard:
         self._joystick: Optional[pygame.joystick.JoystickType] = None
         self._connected: bool = False
         self._override_latched: bool = False
+        self._autonomous_active: bool = False
+        self._manual_was_active: bool = False
         self._lock = threading.Lock()
 
     def set_override_callback(self, callback: Callable[[], None]) -> None:
         self._on_override = callback
 
+    def set_manual_sticks_callback(
+        self, callback: Callable[[float, float, float, float, bool], None]
+    ) -> None:
+        self._on_manual_sticks = callback
+
+    def set_autonomous_active(self, active: bool) -> None:
+        with self._lock:
+            self._autonomous_active = active
+            if active:
+                self._manual_was_active = False
+
     def is_connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    @staticmethod
+    def apply_manual_deadzone(value: float, deadzone: float = 0.10) -> float:
+        """Return 0.0 inside deadzone, otherwise pass normalized [-1.0, 1.0] value."""
+        if abs(value) <= deadzone:
+            return 0.0
+        return max(-1.0, min(1.0, value))
+
+    def process_stick_sample(
+        self, raw_axes: Tuple[float, float, float, float]
+    ) -> Tuple[bool, Tuple[float, float, float, float], bool]:
+        """Pure logic for override detection + Mode-2 manual deadzone filtering.
+
+        Returns `(override_fired, (lx, ly, rx, ry), is_active_manual)`.
+        """
+        override_fired = False
+        with self._lock:
+            auto_active = self._autonomous_active
+
+        if auto_active and any(abs(v) > self.deadzone for v in raw_axes):
+            if not self._override_latched:
+                self._override_latched = True
+                override_fired = True
+                with self._lock:
+                    self._autonomous_active = False
+        elif not any(abs(v) > self.deadzone for v in raw_axes):
+            self._override_latched = False
+
+        lx, ly, rx, ry = (
+            self.apply_manual_deadzone(v, self.manual_deadzone) for v in raw_axes
+        )
+        is_active_manual = any(v != 0.0 for v in (lx, ly, rx, ry))
+        return (override_fired, (lx, ly, rx, ry), is_active_manual)
 
     def start(self) -> None:
         """Start the 100 Hz background DualSense polling thread."""
@@ -94,8 +144,10 @@ class DualSenseGuard:
             return
 
         last_scan = 0.0
+        tick = 0
         while not self._stop_event.is_set():
             now = time.perf_counter()
+            tick += 1
             try:
                 pygame.event.pump()
                 if (now - last_scan) >= 0.5:
@@ -104,20 +156,30 @@ class DualSenseGuard:
 
                 if self._joystick is not None and self._joystick.get_init():
                     num_axes = self._joystick.get_numaxes()
-                    moved = False
-                    for axis_idx in self._ANALOG_AXES:
-                        if axis_idx < num_axes:
-                            val = abs(self._joystick.get_axis(axis_idx))
-                            if val > self.deadzone:
-                                moved = True
-                                break
+                    raw = tuple(
+                        self._joystick.get_axis(idx) if idx < num_axes else 0.0
+                        for idx in self._ANALOG_AXES
+                    )
+                    override_fired, (lx, ly, rx, ry), is_manual = self.process_stick_sample(
+                        (raw[0], raw[1], raw[2], raw[3])
+                    )
 
-                    if moved and not self._override_latched:
-                        self._override_latched = True
-                        if self._on_override is not None:
-                            self._on_override()
-                    elif not moved:
-                        self._override_latched = False
+                    if override_fired and self._on_override is not None:
+                        self._on_override()
+
+                    # Passthrough at ~50 Hz (every 2nd tick of 100 Hz loop) or immediately on override
+                    with self._lock:
+                        auto_now = self._autonomous_active
+
+                    if not auto_now and (override_fired or tick % 2 == 0):
+                        if is_manual:
+                            self._manual_was_active = True
+                            if self._on_manual_sticks is not None:
+                                self._on_manual_sticks(lx, ly, rx, ry, True)
+                        elif self._manual_was_active:
+                            self._manual_was_active = False
+                            if self._on_manual_sticks is not None:
+                                self._on_manual_sticks(0.0, 0.0, 0.0, 0.0, False)
             except Exception:
                 with self._lock:
                     self._connected = False

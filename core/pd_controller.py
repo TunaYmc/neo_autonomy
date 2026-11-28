@@ -47,6 +47,8 @@ class PDController:
         self.expo_factor: float = self.config.expo_factor
         self.max_stick_speed_pct_per_sec: float = self.config.max_stick_speed_pct_per_sec
         self.max_radius: int = self.config.joystick_max_radius_px
+        self.left_max_radius: int = self.config.joystick_max_radius_px
+        self.right_max_radius: int = self.config.joystick_max_radius_px
 
         default_limit = (
             self.config.safe_mode_speed_limit
@@ -105,6 +107,14 @@ class PDController:
     def set_slew_rate(self, pct_per_sec: float) -> None:
         self.max_stick_speed_pct_per_sec = max(0.10, min(3.0, float(pct_per_sec)))
 
+    def set_joystick_radii(self, left_radius: int, right_radius: int) -> None:
+        """Update calibrated pixel radii (40..220 px) for left and right sticks."""
+        lo = self.config.min_joystick_radius_px
+        hi = self.config.max_joystick_radius_px_limit
+        self.left_max_radius = max(lo, min(hi, int(left_radius)))
+        self.right_max_radius = max(lo, min(hi, int(right_radius)))
+        self.max_radius = self.right_max_radius
+
     def begin_circle_soft_stop(self) -> None:
         """Trigger 0.8s smooth deceleration to center in Circle mode."""
         if self.mode == "CIRCLE":
@@ -124,9 +134,12 @@ class PDController:
         expo_norm = ((1.0 - e) * norm) + (e * (norm ** 3))
         return expo_norm * max_offset
 
-    def _apply_slew_limit(self, target: float, prev: float, dt: float) -> float:
+    def _apply_slew_limit(
+        self, target: float, prev: float, dt: float, radius: Optional[int] = None
+    ) -> float:
         """Limit stick position change per frame to prevent jerky jumps."""
-        max_delta = self.max_radius * self.max_stick_speed_pct_per_sec * dt
+        eff_radius = self.right_max_radius if radius is None else radius
+        max_delta = eff_radius * self.max_stick_speed_pct_per_sec * dt
         delta = target - prev
         if abs(delta) <= max_delta:
             return target
@@ -159,7 +172,8 @@ class PDController:
     ) -> PDOutput:
         """Compute cinematic expo + slew-limited virtual stick coordinates."""
         safe_dt = max(dt, 1e-4)
-        max_offset = self.max_radius * self.speed_limit_pct
+        right_max_offset = self.right_max_radius * self.speed_limit_pct
+        left_max_offset = self.left_max_radius * self.speed_limit_pct
 
         # --- Horizontal Error (err_x) ---
         raw_err_x = target_cx - (frame_width / 2.0)
@@ -192,34 +206,44 @@ class PDController:
             else self.kp_pitch
         )
         pitch_raw = (kp_pitch_eff * norm_area_err) + (self.kd_pitch * d_norm_area_err)
-        pitch_expo = self._apply_expo(pitch_raw, max_offset)
-        pitch_offset = self._apply_slew_limit(pitch_expo, self._prev_pitch_offset, safe_dt)
+        pitch_expo = self._apply_expo(pitch_raw, right_max_offset)
+        pitch_offset = self._apply_slew_limit(
+            pitch_expo, self._prev_pitch_offset, safe_dt, self.right_max_radius
+        )
         self._prev_pitch_offset = pitch_offset
 
         if self.mode == "CIRCLE" and left_joy_cx is not None and left_joy_cy is not None:
             ramp = self._circle_ramp_factor(safe_dt)
             roll_target = (
-                self.orbit_direction * (self.max_radius * self.orbit_speed_pct) * ramp
+                self.orbit_direction * (self.right_max_radius * self.orbit_speed_pct) * ramp
             )
-            roll_clamped = self._clamp(roll_target, max_offset)
-            roll_offset = self._apply_slew_limit(roll_clamped, self._prev_roll_offset, safe_dt)
+            roll_clamped = self._clamp(roll_target, right_max_offset)
+            roll_offset = self._apply_slew_limit(
+                roll_clamped, self._prev_roll_offset, safe_dt, self.right_max_radius
+            )
             self._prev_roll_offset = roll_offset
 
             # Feedforward Yaw proportional & opposite to lateral roll + PD fine correction
-            yaw_ff = -self.config.circle_feedforward_yaw_gain * roll_offset
+            yaw_ff = -self.config.circle_feedforward_yaw_gain * (
+                roll_offset / max(1.0, float(self.right_max_radius))
+            ) * float(self.left_max_radius)
             yaw_pd = self._apply_expo(
-                (self.kp_yaw * err_x) + (self.kd_yaw * d_err_x), max_offset
+                (self.kp_yaw * err_x) + (self.kd_yaw * d_err_x), left_max_offset
             )
-            yaw_target = self._clamp(yaw_ff + yaw_pd, max_offset)
-            yaw_offset = self._apply_slew_limit(yaw_target, self._prev_yaw_offset, safe_dt)
+            yaw_target = self._clamp(yaw_ff + yaw_pd, left_max_offset)
+            yaw_offset = self._apply_slew_limit(
+                yaw_target, self._prev_yaw_offset, safe_dt, self.left_max_radius
+            )
             self._prev_yaw_offset = yaw_offset
 
             left_touch_x = int(round(left_joy_cx + yaw_offset))
             left_touch_y = int(round(left_joy_cy))
         else:
             roll_raw = (self.kp_roll * err_x) + (self.kd_roll * d_err_x)
-            roll_expo = self._apply_expo(roll_raw, max_offset)
-            roll_offset = self._apply_slew_limit(roll_expo, self._prev_roll_offset, safe_dt)
+            roll_expo = self._apply_expo(roll_raw, right_max_offset)
+            roll_offset = self._apply_slew_limit(
+                roll_expo, self._prev_roll_offset, safe_dt, self.right_max_radius
+            )
             self._prev_roll_offset = roll_offset
             yaw_offset = 0.0
             self._prev_yaw_offset = 0.0
