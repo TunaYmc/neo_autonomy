@@ -66,6 +66,7 @@ class ScrcpyManager:
         self._sct: Optional[mss.mss] = None
 
         self._demo_mode: bool = False
+        self.is_running: bool = False
         self._demo_cap: Optional[cv2.VideoCapture] = None
         self._demo_path: Optional[str] = None
         self._demo_fps: float = 30.0
@@ -139,11 +140,13 @@ class ScrcpyManager:
         self._demo_cap = cap
         self._demo_path = video_path
         self._demo_mode = True
+        self.is_running = True
         self._last_demo_frame_ts = 0.0
         return True
 
     def stop_demo_video(self) -> None:
         self._demo_mode = False
+        self.is_running = False
         self._demo_path = None
         if self._demo_cap is not None:
             self._demo_cap.release()
@@ -233,17 +236,19 @@ class ScrcpyManager:
         return self._read_scrcpy_frame()
 
     def _read_demo_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self._demo_cap is None:
+        if self._demo_cap is None or not self.is_running:
             return (False, None)
 
         ok, frame = self._demo_cap.read()
         if not ok or frame is None:
-            # Rewind existing VideoCapture once; stop if still unreadable to prevent retry storms
+            # Rewind existing VideoCapture once; never recreate VideoCapture or start QTimer
             self._demo_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             ok, frame = self._demo_cap.read()
             if not ok or frame is None:
+                self.is_running = False
                 self.stop_demo_video()
                 return (False, None)
+            print("[DEMO-LOOP] Video basa sarildi")
 
         self._last_demo_frame_ts = time.perf_counter()
         return (True, frame)

@@ -508,6 +508,9 @@ class MainWindow(QMainWindow):
             )
             self.fps_lbl.setText(f"{self._fps_smooth:.1f} FPS")
             self.latency_lbl.setText(f"{inf_ms:.1f} ms")
+        elif demo_mode:
+            # Never trigger reconnect/restart/timer creation if a demo frame is None
+            return
         else:
             freeze_alert = self.health.check_frame_freeze(is_flying=self._is_tracking)
             if freeze_alert is not None and self._is_tracking:
