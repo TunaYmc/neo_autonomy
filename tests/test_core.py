@@ -29,7 +29,16 @@ pd_mod = _load_module("core_pd_controller", "core/pd_controller.py")
 
 if "pygame" not in sys.modules:
     fake_pygame = types.ModuleType("pygame")
-    fake_pygame.joystick = types.SimpleNamespace(JoystickType=object)
+    fake_pygame.get_init = lambda: True
+    fake_pygame.init = lambda: None
+    fake_pygame.event = types.SimpleNamespace(pump=lambda: None)
+    fake_pygame.joystick = types.SimpleNamespace(
+        JoystickType=object,
+        get_init=lambda: True,
+        init=lambda: None,
+        quit=lambda: None,
+        get_count=lambda: 0,
+    )
     sys.modules["pygame"] = fake_pygame
 ds_mod = _load_module("core_dualsense_guard", "core/dualsense_guard.py")
 
@@ -304,6 +313,32 @@ class TestDualSenseManualPassthrough(unittest.TestCase):
         self.assertTrue(guard.consume_override_event())
         self.assertFalse(guard.consume_override_event())
         self.assertEqual(guard.get_latest_sticks(), (0.0, -0.60, 0.40, 0.0, True))
+
+    def test_main_thread_poll_reads_joystick_axes(self) -> None:
+        class _FakeJS:
+            def init(self) -> None:
+                pass
+
+            def get_init(self) -> bool:
+                return True
+
+            def get_numaxes(self) -> int:
+                return 4
+
+            def get_axis(self, idx: int) -> float:
+                return (0.35, -0.50, 0.05, 0.0)[idx]
+
+        guard = DualSenseGuard(deadzone=0.12, manual_deadzone=0.10)
+        guard.joystick = _FakeJS()  # type: ignore[assignment]
+        orig_count = sys.modules["pygame"].joystick.get_count
+        try:
+            sys.modules["pygame"].joystick.get_count = lambda: 1
+            lx, ly, rx, ry, active = guard.poll()
+        finally:
+            sys.modules["pygame"].joystick.get_count = orig_count
+
+        self.assertTrue(active)
+        self.assertEqual((lx, ly, rx, ry), (0.35, -0.50, 0.0, 0.0))
 
 
 class TestCrossPlatformHelpers(unittest.TestCase):

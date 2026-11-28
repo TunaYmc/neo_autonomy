@@ -427,10 +427,10 @@ class MainWindow(QMainWindow):
         dt = max(1e-4, now - self._last_tick_ts)
         self._last_tick_ts = now
 
-        # Poll DualSense override & live sticks before PD compute for cooperative Trim/Throttle
+        # Poll DualSense on Main Thread (SDL2 requirement on Windows)
+        lx, ly, rx, ry, ds_active = self.dualsense.poll()
         if self.dualsense.consume_override_event():
             self._on_dualsense_override()
-        lx, ly, rx, ry, ds_active = self.dualsense.get_latest_sticks()
 
         demo_mode = self.scrcpy.is_demo_mode
         ok, frame = self.scrcpy.read_frame()
