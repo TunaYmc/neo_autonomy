@@ -104,12 +104,18 @@ class ScrcpyManager:
 
     def _spawn_scrcpy(self, cmd: list[str]) -> bool:
         try:
-            # Do NOT pass CREATE_NO_WINDOW to scrcpy itself: on Windows it can interfere with SDL2/GUI
+            # Strip SDL_VIDEODRIVER=dummy (set for pygame in dualsense_guard) so scrcpy
+            # creates a real OS window instead of rendering to SDL's dummy/offscreen driver.
+            env = os.environ.copy()
+            env.pop("SDL_VIDEODRIVER", None)
+            env.pop("SDL_RENDER_DRIVER", None)
+            # Do NOT pass CREATE_NO_WINDOW to scrcpy itself: on Windows it can interfere with SDL/GUI
             self._scrcpy_proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=env,
             )
             print(f"[SCRCPY-STEP 1] Surec baslatildi (PID: {self._scrcpy_proc.pid})")
             threading.Thread(
