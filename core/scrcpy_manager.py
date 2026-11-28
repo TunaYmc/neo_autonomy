@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import shutil
 import subprocess
 import sys
@@ -71,6 +72,8 @@ class ScrcpyManager:
         self._logged_step2: bool = False
         self._logged_step3: bool = False
         self._logged_err: bool = False
+        self._logged_win_err: bool = False
+        self._logged_mss_err: bool = False
         self._tried_minimal_fallback: bool = False
         self._last_hwnd: Optional[int] = None
 
@@ -271,7 +274,7 @@ class ScrcpyManager:
         return None
 
     def _find_bounds_windows(self) -> Optional[Dict[str, int]]:
-        """Locate scrcpy HWND by PID OR window title via EnumWindows."""
+        """Locate scrcpy HWND via FindWindowW fast-path, then EnumWindows (wintypes-safe)."""
         if self._scrcpy_proc is not None and self._scrcpy_proc.poll() is not None:
             if not self._tried_minimal_fallback:
                 self._tried_minimal_fallback = True
@@ -285,44 +288,59 @@ class ScrcpyManager:
 
         try:
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-            target_pid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else -1
-            found_hwnd: Optional[int] = None
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            user32.GetClientRect.restype = wintypes.BOOL
+            user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+            user32.ClientToScreen.restype = wintypes.BOOL
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
 
-            class _RECT(ctypes.Structure):
-                _fields_ = [
-                    ("left", ctypes.c_long),
-                    ("top", ctypes.c_long),
-                    ("right", ctypes.c_long),
-                    ("bottom", ctypes.c_long),
-                ]
+            # 1. Fast-path: direct FindWindowW by exact window title
+            hwnd = user32.FindWindowW(None, self.window_title)
 
-            class _POINT(ctypes.Structure):
-                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+            # 2. Fallback: EnumWindows by PID or substring title (handles WinGet child PID)
+            if not hwnd:
+                target_pid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else -1
+                found_hwnd: Optional[int] = None
+                WNDENUMPROC = ctypes.WINFUNCTYPE(
+                    wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+                )
+                title_buf = ctypes.create_unicode_buffer(256)
 
-            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-            title_buf = ctypes.create_unicode_buffer(256)
-
-            def _enum_cb(hwnd_val, _lparam):
-                nonlocal found_hwnd
-                if not user32.IsWindowVisible(hwnd_val):
+                def _enum_cb(hwnd_val, _lparam):
+                    nonlocal found_hwnd
+                    if not user32.IsWindowVisible(hwnd_val):
+                        return True
+                    pid_c = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
+                    user32.GetWindowTextW(hwnd_val, title_buf, 256)
+                    win_title = title_buf.value or ""
+                    if pid_c.value == target_pid or self.window_title in win_title:
+                        r = wintypes.RECT()
+                        if (
+                            user32.GetClientRect(hwnd_val, ctypes.byref(r))
+                            and (r.right - r.left) > 100
+                            and (r.bottom - r.top) > 100
+                        ):
+                            found_hwnd = int(hwnd_val)
+                            return False
                     return True
-                pid_c = ctypes.c_ulong(0)
-                user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
-                user32.GetWindowTextW(hwnd_val, title_buf, 256)
-                win_title = title_buf.value or ""
-                if pid_c.value == target_pid or self.window_title in win_title:
-                    r = _RECT()
-                    if (
-                        user32.GetClientRect(hwnd_val, ctypes.byref(r))
-                        and (r.right - r.left) > 100
-                        and (r.bottom - r.top) > 100
-                    ):
-                        found_hwnd = int(hwnd_val)
-                        return False
-                return True
 
-            user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
-            hwnd = found_hwnd
+                user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+                hwnd = found_hwnd
+
             if not hwnd:
                 return None
 
@@ -333,7 +351,7 @@ class ScrcpyManager:
             # Keep window on-screen (so DWM keeps rendering) but behind main app
             if self._last_hwnd != hwnd:
                 self._last_hwnd = hwnd
-                HWND_BOTTOM = 1
+                HWND_BOTTOM = wintypes.HWND(1)
                 SWP_NOSIZE = 0x0001
                 SWP_NOMOVE = 0x0002
                 SWP_NOACTIVATE = 0x0010
@@ -341,18 +359,21 @@ class ScrcpyManager:
                     hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
                 )
 
-            rect = _RECT()
+            rect = wintypes.RECT()
             if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
                 return None
 
-            pt = _POINT(0, 0)
+            pt = wintypes.POINT(0, 0)
             if not user32.ClientToScreen(hwnd, ctypes.byref(pt)):
                 return None
 
             return compute_client_bounds(
                 rect.left, rect.top, rect.right, rect.bottom, pt.x, pt.y
             )
-        except Exception:
+        except Exception as exc:
+            if not self._logged_win_err:
+                self._logged_win_err = True
+                print(f"[SCRCPY-WIN-ERR] {exc}")
             return None
 
     # ------------------------------------------------------------------
@@ -420,7 +441,10 @@ class ScrcpyManager:
                 self._logged_step3 = True
                 print(f"[SCRCPY-STEP 3] Ilk kare alindi: {bgr.shape[1]}x{bgr.shape[0]}")
             return (True, bgr)
-        except Exception:
+        except Exception as exc:
+            if not self._logged_mss_err:
+                self._logged_mss_err = True
+                print(f"[SCRCPY-MSS-ERR] {exc}")
             return (False, None)
 
     def close(self) -> None:
