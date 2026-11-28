@@ -1,4 +1,4 @@
-"""Apple Pro / Linear Dark 4-card Bento control panel (no scrollbar, zero emojis)."""
+"""Apple Pro / Linear Dark 4-card Bento control panel (simplified Flight Feel + 2 sliders)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -54,7 +53,7 @@ QPushButton#ActionBtn {
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 7px;
     padding: 6px 10px;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 500;
 }
 QPushButton#ActionBtn:hover { background: #282C35; }
@@ -100,16 +99,15 @@ QSlider::sub-page:horizontal {
 
 
 class WizardPanel(QWidget):
-    """Compact 4-card Bento control panel with stepper, segmented modes, and radius tuning."""
+    """4-card Bento control panel with 3 Flight Feel presets and 2 core sliders."""
 
     recalibrate_requested = Signal()
     toggle_tracking_requested = Signal()
-    safe_mode_changed = Signal(bool)
-    pd_params_changed = Signal(float, float, float, float)
     flight_mode_changed = Signal(str)  # "FOLLOW", "CIRCLE", "MANUAL"
     orbit_params_changed = Signal(int, float)
     flight_profile_changed = Signal(str)  # "CINEMATIC", "BALANCED", "DYNAMIC"
-    expo_changed = Signal(float)
+    follow_distance_changed = Signal(int)  # 5 .. 30 (%)
+    max_speed_changed = Signal(int)  # 20 .. 100 (%)
     joystick_radius_changed = Signal(str, int)  # "LEFT" or "RIGHT", radius_px
     calibrate_side_requested = Signal(str)  # "LEFT", "RIGHT", or ""
 
@@ -118,6 +116,12 @@ class WizardPanel(QWidget):
         2: "Video üzerinde çubuk merkezine tıklayın ve tekerlekle çapı eşleyin.",
         3: "Dronu 3-4 m kaldırın ve ekrandaki aracın üzerine tıklayın.",
         4: "Takibi başlatmak için SPACE, devralmak için çubuğa dokunun.",
+    }
+
+    _PROFILE_DESC = {
+        "CINEMATIC": "Akıcı, sarsıntısız ve yumuşak kamera takibi.",
+        "BALANCED": "Günlük takip ve sabit hızlı araçlar için dengeli tepki.",
+        "DYNAMIC": "Keskin viraj ve ani manevralar için hızlı tepki.",
     }
 
     def __init__(
@@ -139,12 +143,12 @@ class WizardPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
 
-        # --- Card 1: Status Card (Dot Indicators + Health Line) ---
+        # --- Card 1: Status Card ---
         status_card = QFrame()
         status_card.setObjectName("BentoCard")
         s_layout = QVBoxLayout(status_card)
         s_layout.setContentsMargins(12, 10, 12, 10)
-        s_layout.setSpacing(6)
+        s_layout.setSpacing(5)
 
         dots_row = QHBoxLayout()
         dots_row.setSpacing(10)
@@ -167,7 +171,7 @@ class WizardPanel(QWidget):
         s_layout.addWidget(self.ds_telemetry_lbl)
         root.addWidget(status_card)
 
-        # --- Card 2: Stepper Card (1 - 2 - 3 - 4) ---
+        # --- Card 2: Stepper Card ---
         step_card = QFrame()
         step_card.setObjectName("BentoCard")
         st_layout = QVBoxLayout(step_card)
@@ -203,16 +207,12 @@ class WizardPanel(QWidget):
         st_layout.addLayout(btn_row)
         root.addWidget(step_card)
 
-        # --- Card 3: Mode & Flight Feel Card ---
+        # --- Card 3: Flight Mode, Flight Feel & 2 Core Sliders ---
         mode_card = QFrame()
         mode_card.setObjectName("BentoCard")
         m_layout = QVBoxLayout(mode_card)
         m_layout.setContentsMargins(12, 10, 12, 10)
         m_layout.setSpacing(8)
-
-        m_hdr = QLabel("Uçuş Modu ve Karakteri")
-        m_hdr.setStyleSheet("font-size: 11px; font-weight: 600; color: #A1A1AA; border: none;")
-        m_layout.addWidget(m_hdr)
 
         mode_seg = QFrame()
         mode_seg.setObjectName("SegmentedBar")
@@ -230,7 +230,7 @@ class WizardPanel(QWidget):
         ms_l.addWidget(self.manual_mode_btn, stretch=1)
         m_layout.addWidget(mode_seg)
 
-        # Circle sub-row (Direction + Speed)
+        # Circle sub-row
         self.orbit_controls = QWidget()
         self.orbit_controls.setVisible(False)
         oc_l = QHBoxLayout(self.orbit_controls)
@@ -260,13 +260,17 @@ class WizardPanel(QWidget):
         oc_l.addWidget(self.orbit_speed_lbl)
         m_layout.addWidget(self.orbit_controls)
 
+        feel_hdr = QLabel("Uçuş Karakteri")
+        feel_hdr.setStyleSheet("font-size: 11px; font-weight: 600; color: #A1A1AA; border: none;")
+        m_layout.addWidget(feel_hdr)
+
         prof_seg = QFrame()
         prof_seg.setObjectName("SegmentedBar")
         ps_l = QHBoxLayout(prof_seg)
         ps_l.setContentsMargins(3, 3, 3, 3)
         ps_l.setSpacing(2)
-        self.prof_cinematic_btn = self._make_seg_btn("Ultra Sinematik", True)
-        self.prof_balanced_btn = self._make_seg_btn("Dengeli", False)
+        self.prof_cinematic_btn = self._make_seg_btn("Sinematik", False)
+        self.prof_balanced_btn = self._make_seg_btn("Dengeli", True)
         self.prof_dynamic_btn = self._make_seg_btn("Dinamik", False)
         self.prof_cinematic_btn.clicked.connect(lambda: self._select_flight_profile("CINEMATIC"))
         self.prof_balanced_btn.clicked.connect(lambda: self._select_flight_profile("BALANCED"))
@@ -275,16 +279,42 @@ class WizardPanel(QWidget):
         ps_l.addWidget(self.prof_balanced_btn, stretch=1)
         ps_l.addWidget(self.prof_dynamic_btn, stretch=1)
         m_layout.addWidget(prof_seg)
+
+        self.profile_desc_lbl = QLabel(self._PROFILE_DESC["BALANCED"])
+        self.profile_desc_lbl.setStyleSheet("font-size: 11px; color: #71717A; border: none;")
+        m_layout.addWidget(self.profile_desc_lbl)
+
+        # 2 Core Sliders: Takip Mesafesi (5..30%) & Maksimum Hız (20..100%)
+        self.distance_slider, self.distance_lbl = self._add_slider(
+            m_layout,
+            "Takip Mesafesi",
+            5,
+            30,
+            self.config.follow_distance_pct_default,
+            self._format_distance_label(self.config.follow_distance_pct_default),
+        )
+        self.distance_slider.valueChanged.connect(self._on_distance_changed)
+
+        init_speed = int(self.config.safe_mode_speed_limit * 100)
+        self.speed_slider, self.speed_lbl = self._add_slider(
+            m_layout,
+            "Maksimum Hız",
+            20,
+            100,
+            init_speed,
+            f"%{init_speed}",
+        )
+        self.speed_slider.valueChanged.connect(self._on_speed_changed)
         root.addWidget(mode_card)
 
-        # --- Card 4: Calibration & Safety Card ---
+        # --- Card 4: Joystick Calibration Card ---
         cal_card = QFrame()
         cal_card.setObjectName("BentoCard")
         c_layout = QVBoxLayout(cal_card)
         c_layout.setContentsMargins(12, 10, 12, 10)
         c_layout.setSpacing(7)
 
-        c_hdr = QLabel("Kalibrasyon ve Güvenlik")
+        c_hdr = QLabel("Joystick Kalibrasyonu")
         c_hdr.setStyleSheet("font-size: 11px; font-weight: 600; color: #A1A1AA; border: none;")
         c_layout.addWidget(c_hdr)
 
@@ -306,49 +336,16 @@ class WizardPanel(QWidget):
             c_layout, "Sağ Çubuk Çapı", "RIGHT", self._right_radius_px
         )
 
-        self.safe_mode_cb = QCheckBox("%50 Hız Limiti (Güvenli Mod)")
-        self.safe_mode_cb.setChecked(self.config.safe_mode_enabled_default)
-        self.safe_mode_cb.setStyleSheet("font-size: 11.5px; color: #E4E4E7;")
-        self.safe_mode_cb.toggled.connect(self._on_safe_mode_toggled)
-        c_layout.addWidget(self.safe_mode_cb)
-
-        self.tuning_toggle_btn = QPushButton("+ Gelişmiş PD Ayarları")
-        self.tuning_toggle_btn.setCheckable(True)
-        self.tuning_toggle_btn.setStyleSheet(
-            "QPushButton { text-align: left; background: transparent; color: #A1A1AA; "
-            "border: none; font-size: 11px; font-weight: 500; padding: 2px 0; }"
-            "QPushButton:hover { color: #F5F5F7; }"
-        )
-        self.tuning_toggle_btn.toggled.connect(self._on_tuning_toggled)
-        c_layout.addWidget(self.tuning_toggle_btn)
-
-        self.tuning_container = QWidget()
-        self.tuning_container.setVisible(False)
-        t_layout = QVBoxLayout(self.tuning_container)
-        t_layout.setContentsMargins(0, 2, 0, 0)
-        t_layout.setSpacing(4)
-
-        self.kp_roll_slider, self.kp_roll_lbl = self._add_slider(
-            t_layout, "Kp Roll", 10, 100, int(self.config.kp_roll * 100)
-        )
-        self.kp_pitch_slider, self.kp_pitch_lbl = self._add_slider(
-            t_layout, "Kp Pitch", 50, 450, int(self.config.kp_pitch)
-        )
-        self.kd_slider, self.kd_lbl = self._add_slider(
-            t_layout, "Kd", 0, 200, 100, suffix="%"
-        )
-        self.speed_slider, self.speed_lbl = self._add_slider(
-            t_layout, "Hız Limiti", 20, 100, int(self.config.safe_mode_speed_limit * 100), suffix="%"
-        )
-        self.speed_slider.setEnabled(not self.config.safe_mode_enabled_default)
-        self.expo_slider, self.expo_lbl = self._add_slider(
-            t_layout, "Expo", 0, 90, int(self.config.expo_factor * 100), suffix="%"
-        )
-        self.expo_slider.valueChanged.connect(self._on_expo_slider_changed)
-        c_layout.addWidget(self.tuning_container)
-
         root.addWidget(cal_card)
         root.addStretch(1)
+
+    @staticmethod
+    def _format_distance_label(pct: int) -> str:
+        if pct <= 10:
+            return f"Uzak (%{pct})"
+        if pct <= 19:
+            return f"Orta (%{pct})"
+        return f"Yakın (%{pct})"
 
     @staticmethod
     def _make_seg_btn(label: str, checked: bool) -> QPushButton:
@@ -405,12 +402,12 @@ class WizardPanel(QWidget):
         return val_lbl
 
     def _add_slider(
-        self, layout: QVBoxLayout, name: str, min_v: int, max_v: int, init_v: int, suffix: str = ""
+        self, layout: QVBoxLayout, name: str, min_v: int, max_v: int, init_v: int, init_text: str
     ) -> tuple[QSlider, QLabel]:
         row = QHBoxLayout()
         title = QLabel(name)
-        title.setStyleSheet("font-size: 11px; color: #A1A1AA; border: none;")
-        val = QLabel(f"{init_v}{suffix}")
+        title.setStyleSheet("font-size: 11.5px; color: #E4E4E7; border: none;")
+        val = QLabel(init_text)
         val.setStyleSheet(
             'font-family: Menlo, Consolas, "JetBrains Mono", monospace; font-size: 11px; color: #F5F5F7; border: none;'
         )
@@ -422,7 +419,6 @@ class WizardPanel(QWidget):
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setRange(min_v, max_v)
         slider.setValue(init_v)
-        slider.valueChanged.connect(self._emit_pd_params)
         layout.addWidget(slider)
         return slider, val
 
@@ -532,6 +528,14 @@ class WizardPanel(QWidget):
         self.left_rad_lbl.setText(f"{left_radius} px")
         self.right_rad_lbl.setText(f"{right_radius} px")
 
+    def apply_saved_flight_settings(
+        self, profile: str, distance_pct: int, max_speed_pct: int
+    ) -> None:
+        """Restore persisted Flight Feel, Takip Mesafesi, and Maksimum Hız."""
+        self.distance_slider.setValue(max(5, min(30, int(distance_pct))))
+        self.speed_slider.setValue(max(20, min(100, int(max_speed_pct))))
+        self._select_flight_profile(profile if profile in self._PROFILE_DESC else "BALANCED")
+
     # ------------------------------------------------------------------
     # Internal Slots
     # ------------------------------------------------------------------
@@ -579,35 +583,13 @@ class WizardPanel(QWidget):
         self.prof_cinematic_btn.setChecked(profile == "CINEMATIC")
         self.prof_balanced_btn.setChecked(profile == "BALANCED")
         self.prof_dynamic_btn.setChecked(profile == "DYNAMIC")
-        expo_map = {"CINEMATIC": 55, "BALANCED": 45, "DYNAMIC": 20}
-        self.expo_slider.setValue(expo_map.get(profile, 55))
+        self.profile_desc_lbl.setText(self._PROFILE_DESC.get(profile, ""))
         self.flight_profile_changed.emit(profile)
 
-    def _on_tuning_toggled(self, checked: bool) -> None:
-        self.tuning_container.setVisible(checked)
-        self.tuning_toggle_btn.setText(
-            "- Gelişmiş PD Ayarları" if checked else "+ Gelişmiş PD Ayarları"
-        )
+    def _on_distance_changed(self, value: int) -> None:
+        self.distance_lbl.setText(self._format_distance_label(value))
+        self.follow_distance_changed.emit(value)
 
-    def _on_safe_mode_toggled(self, checked: bool) -> None:
-        if checked:
-            self.speed_slider.setValue(int(self.config.safe_mode_speed_limit * 100))
-        self.speed_slider.setEnabled(not checked)
-        self.safe_mode_changed.emit(checked)
-        self._emit_pd_params()
-
-    def _on_expo_slider_changed(self, value: int) -> None:
-        self.expo_lbl.setText(f"{value}%")
-        self.expo_changed.emit(value / 100.0)
-
-    def _emit_pd_params(self) -> None:
-        kp_roll = self.kp_roll_slider.value() / 100.0
-        kp_pitch = float(self.kp_pitch_slider.value())
-        kd_scale = self.kd_slider.value() / 100.0
-        speed_pct = self.speed_slider.value() / 100.0
-
-        self.kp_roll_lbl.setText(f"{kp_roll:.2f}")
-        self.kp_pitch_lbl.setText(f"{int(kp_pitch)}")
-        self.kd_lbl.setText(f"{self.kd_slider.value()}%")
-        self.speed_lbl.setText(f"{self.speed_slider.value()}%")
-        self.pd_params_changed.emit(kp_roll, kp_pitch, kd_scale, speed_pct)
+    def _on_speed_changed(self, value: int) -> None:
+        self.speed_lbl.setText(f"%{value}")
+        self.max_speed_changed.emit(value)

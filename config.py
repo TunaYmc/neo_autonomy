@@ -23,8 +23,8 @@ class AppConfig:
     ema_alpha_pos: float = 0.25
     ema_alpha_area: float = 0.12
 
-    # --- PD Controller & Cinematic Smoothing Defaults ---
-    kp_roll: float = 0.35
+    # --- PD Controller & Cinematic Smoothing Defaults (Balanced / Dengeli) ---
+    kp_roll: float = 0.36
     kd_roll: float = 0.08
     kp_pitch: float = 220.0
     kd_pitch: float = 48.0
@@ -34,7 +34,8 @@ class AppConfig:
     deadzone_area_ratio: float = 0.15
     backward_pitch_gain_scale: float = 0.65
     expo_factor: float = 0.55
-    max_stick_speed_pct_per_sec: float = 0.65
+    max_stick_speed_pct_per_sec: float = 0.80
+    follow_distance_pct_default: int = 14
     joystick_max_radius_px: int = 140
     min_joystick_radius_px: int = 40
     max_joystick_radius_px_limit: int = 220

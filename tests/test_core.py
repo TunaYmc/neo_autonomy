@@ -319,6 +319,15 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         # Small frame <= 640px should not be scaled
         self.assertEqual(compute_inference_scale(640, 360, max_width=640), (640, 360, 1.0, 1.0))
 
+    def test_follow_distance_ratio_updates_target_area(self) -> None:
+        vt = VisionTracker(AppConfig(), load_model=False)
+        det = vision_mod.Detection(
+            track_id=4, cls_id=2, label="Arac", conf=0.9, x1=500, y1=300, x2=700, y2=450
+        )
+        vt.select_target_at(600, 375, [det])
+        vt.set_target_area_ratio(1000, 500, 24)
+        self.assertAlmostEqual(vt.target_area or 0.0, 120000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

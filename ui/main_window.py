@@ -222,6 +222,9 @@ class MainWindow(QMainWindow):
         self._left_joystick_center: Optional[Tuple[float, float]] = None
         self._left_radius_px: int = self.config.joystick_max_radius_px
         self._right_radius_px: int = self.config.joystick_max_radius_px
+        self._flight_profile: str = "BALANCED"
+        self._follow_distance_pct: int = self.config.follow_distance_pct_default
+        self._max_speed_pct: int = int(self.config.safe_mode_speed_limit * 100)
         self._last_frame_w: int = 0
         self._last_frame_h: int = 0
         self._scrcpy_started: bool = False
@@ -320,11 +323,11 @@ class MainWindow(QMainWindow):
         self.wizard.calibrate_side_requested.connect(self._on_calibrate_side_requested)
         self.wizard.recalibrate_requested.connect(self._on_recalibrate)
         self.wizard.toggle_tracking_requested.connect(self._toggle_tracking)
-        self.wizard.pd_params_changed.connect(self._on_pd_params_changed)
         self.wizard.flight_mode_changed.connect(self._on_flight_mode_changed)
         self.wizard.orbit_params_changed.connect(self._on_orbit_params_changed)
         self.wizard.flight_profile_changed.connect(self._on_flight_profile_changed)
-        self.wizard.expo_changed.connect(self.pd.set_expo_factor)
+        self.wizard.follow_distance_changed.connect(self._on_follow_distance_changed)
+        self.wizard.max_speed_changed.connect(self._on_max_speed_changed)
 
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_tracking)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.emergency_stop)
@@ -357,6 +360,16 @@ class MainWindow(QMainWindow):
             self._joystick_center = (float(rc[0]), float(rc[1]))
             self.canvas.set_joystick_center(self._joystick_center)
 
+        profile = str(data.get("flight_profile", "BALANCED"))
+        dist_pct = int(data.get("follow_distance_pct", self.config.follow_distance_pct_default))
+        speed_pct = int(data.get("max_speed_pct", int(self.config.safe_mode_speed_limit * 100)))
+        self._flight_profile = profile
+        self._follow_distance_pct = dist_pct
+        self._max_speed_pct = speed_pct
+        self.wizard.apply_saved_flight_settings(profile, dist_pct, speed_pct)
+        self._on_flight_profile_changed(profile, save=False)
+        self.pd.set_speed_limit(speed_pct / 100.0)
+
     def _save_calibration_profile(self) -> None:
         payload = {
             "left_center": list(self._left_joystick_center)
@@ -367,6 +380,9 @@ class MainWindow(QMainWindow):
             else None,
             "left_radius": self._left_radius_px,
             "right_radius": self._right_radius_px,
+            "flight_profile": self._flight_profile,
+            "follow_distance_pct": self._follow_distance_pct,
+            "max_speed_pct": self._max_speed_pct,
         }
         try:
             self._profile_path().write_text(
@@ -619,16 +635,38 @@ class MainWindow(QMainWindow):
         self.pd.set_orbit_direction(direction)
         self.pd.set_orbit_speed(speed_pct)
 
-    def _on_flight_profile_changed(self, profile: str) -> None:
+    def _on_flight_profile_changed(self, profile: str, save: bool = True) -> None:
+        # (kp_roll, expo, kd_scale, kp_pitch, alpha_pos, alpha_area, slew_rate)
         presets = {
-            "CINEMATIC": (0.20, 0.10, 0.55, 0.65),
-            "BALANCED": (0.25, 0.12, 0.45, 0.80),
-            "DYNAMIC": (0.45, 0.25, 0.20, 1.40),
+            "CINEMATIC": (0.24, 0.70, 1.15, 180.0, 0.20, 0.10, 0.65),
+            "BALANCED": (0.36, 0.55, 1.00, 220.0, 0.25, 0.12, 0.80),
+            "DYNAMIC": (0.52, 0.25, 0.85, 270.0, 0.45, 0.25, 1.40),
         }
-        a_pos, a_area, expo, slew = presets.get(profile, presets["CINEMATIC"])
-        self.tracker.set_ema_alphas(a_pos, a_area)
+        kp_r, expo, kd_s, kp_p, a_pos, a_area, slew = presets.get(
+            profile, presets["BALANCED"]
+        )
+        self._flight_profile = profile
+        self.pd.kp_roll = kp_r
+        self.pd.kp_pitch = kp_p
+        self.pd.kd_roll = self.config.kd_roll * kd_s
+        self.pd.kd_pitch = self.config.kd_pitch * kd_s
         self.pd.set_expo_factor(expo)
         self.pd.set_slew_rate(slew)
+        self.tracker.set_ema_alphas(a_pos, a_area)
+        if save:
+            self._save_calibration_profile()
+
+    def _on_follow_distance_changed(self, pct: int) -> None:
+        self._follow_distance_pct = pct
+        self.tracker.set_target_area_ratio(
+            self._last_frame_w, self._last_frame_h, pct
+        )
+        self._save_calibration_profile()
+
+    def _on_max_speed_changed(self, pct: int) -> None:
+        self._max_speed_pct = pct
+        self.pd.set_speed_limit(pct / 100.0)
+        self._save_calibration_profile()
 
     def _toggle_tracking(self) -> None:
         if self._step != 4 or self._flight_mode == "MANUAL":
@@ -704,15 +742,6 @@ class MainWindow(QMainWindow):
         self._set_tracking(False)
         self.canvas.set_critical_overlay(alert.instruction)
         self.wizard.set_alert(alert)
-
-    def _on_pd_params_changed(
-        self, kp_roll: float, kp_pitch: float, kd_scale: float, speed_pct: float
-    ) -> None:
-        self.pd.kp_roll = kp_roll
-        self.pd.kp_pitch = kp_pitch
-        self.pd.kd_roll = self.config.kd_roll * kd_scale
-        self.pd.kd_pitch = self.config.kd_pitch * kd_scale
-        self.pd.set_speed_limit(speed_pct)
 
     def emergency_stop(self) -> None:
         self._set_tracking(False)

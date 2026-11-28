@@ -125,6 +125,12 @@ class VisionTracker:
         self.alpha_pos = max(0.02, min(1.0, float(alpha_pos)))
         self.alpha_area = max(0.02, min(1.0, float(alpha_area)))
 
+    def set_target_area_ratio(self, frame_w: int, frame_h: int, ratio_pct: int) -> None:
+        """Update reference target_area as percentage (5..30%) of total frame area."""
+        if frame_w > 0 and frame_h > 0 and self.locked_track_id is not None:
+            clamped = max(5, min(30, int(ratio_pct)))
+            self.target_area = (frame_w * frame_h) * (clamped / 100.0)
+
     def clear_target(self) -> None:
         """Reset locked target ID, EMA state, and failsafe timer."""
         self.locked_track_id = None
