@@ -451,7 +451,10 @@ class ScrcpyManager:
             #    then large (>=200x200) SDL* window (excluding own Python PID)
             enum_visited = 0
             diag_candidates: list[str] = []
+            diag_large_windows: list[str] = []
             matched_info = ""
+            scrcpy_pids: set[int] = set()
+            exe_map: Dict[int, str] = {}
             if not hwnd:
                 target_pid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else -1
                 own_pid = os.getpid()
@@ -482,13 +485,16 @@ class ScrcpyManager:
                             or (self.window_title in win_title)
                         )
                         is_sdl_cls = cls_name.startswith("SDL")
+                        r = wintypes.RECT()
+                        ok_rect = bool(user32.GetClientRect(hwnd_val, ctypes.byref(r)))
+                        cw = (r.right - r.left) if ok_rect else 0
+                        ch = (r.bottom - r.top) if ok_rect else 0
                         if is_scrcpy_match or is_sdl_cls:
                             if user32.IsIconic(hwnd_val):
                                 user32.ShowWindow(hwnd_val, 4)  # SW_SHOWNOACTIVATE
-                            r = wintypes.RECT()
-                            ok_rect = bool(user32.GetClientRect(hwnd_val, ctypes.byref(r)))
-                            cw = (r.right - r.left) if ok_rect else 0
-                            ch = (r.bottom - r.top) if ok_rect else 0
+                                ok_rect = bool(user32.GetClientRect(hwnd_val, ctypes.byref(r)))
+                                cw = (r.right - r.left) if ok_rect else 0
+                                ch = (r.bottom - r.top) if ok_rect else 0
                             info = (
                                 f"hwnd={hwnd_val} pid={pid} exe={proc_name or '?'} "
                                 f"cls={cls_name or '?'} title={win_title!r} "
@@ -508,6 +514,11 @@ class ScrcpyManager:
                             ):
                                 sdl_fallback_hwnd = int(hwnd_val)
                                 sdl_fallback_info = info
+                        elif ok_rect and cw > 100 and ch > 100 and len(diag_large_windows) < 12:
+                            diag_large_windows.append(
+                                f"hwnd={hwnd_val} pid={pid} exe={proc_name or '?'} "
+                                f"cls={cls_name or '?'} title={win_title!r} rect={cw}x{ch}"
+                            )
                     except Exception as cb_exc:
                         if not self._logged_win_err:
                             self._logged_win_err = True
@@ -529,10 +540,13 @@ class ScrcpyManager:
                     self._last_diag_ts = now_mono
                     tpid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else None
                     tpoll = self._scrcpy_proc.poll() if self._scrcpy_proc is not None else None
+                    texe = exe_map.get(tpid, "?") if tpid else "?"
                     cand_str = "; ".join(diag_candidates[:5]) if diag_candidates else "none"
+                    large_str = "; ".join(diag_large_windows) if diag_large_windows else "none"
                     print(
-                        f"[SCRCPY-DIAG] target_pid={tpid} poll={tpoll} "
-                        f"visited={enum_visited} candidates=[{cand_str}]"
+                        f"[SCRCPY-DIAG] target_pid={tpid}({texe}) scrcpy_pids={sorted(scrcpy_pids)} "
+                        f"poll={tpoll} visited={enum_visited} candidates=[{cand_str}] "
+                        f"large=[{large_str}]"
                     )
                 return None
 
