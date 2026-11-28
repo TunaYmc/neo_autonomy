@@ -69,6 +69,7 @@ class ScrcpyManager:
         self._sct: Optional[mss.mss] = None
         self._logged_step2: bool = False
         self._logged_step3: bool = False
+        self._logged_err: bool = False
         self._last_hwnd: Optional[int] = None
 
         self._demo_mode: bool = False
@@ -101,6 +102,7 @@ class ScrcpyManager:
 
         self._logged_step2 = False
         self._logged_step3 = False
+        self._logged_err = False
         self._last_hwnd = None
 
         cmd = [
@@ -119,7 +121,7 @@ class ScrcpyManager:
             self._scrcpy_proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 creationflags=_win_no_window_flags(),
             )
             print(f"[SCRCPY-STEP 1] Surec baslatildi (PID: {self._scrcpy_proc.pid})")
@@ -230,10 +232,55 @@ class ScrcpyManager:
         return None
 
     def _find_bounds_windows(self) -> Optional[Dict[str, int]]:
-        """Use user32 FindWindowW + GetClientRect + ClientToScreen (excludes titlebar)."""
+        """Locate scrcpy HWND by process PID via EnumWindows + GetClientRect/ClientToScreen."""
+        if self._scrcpy_proc is None:
+            return None
+
+        if self._scrcpy_proc.poll() is not None:
+            if not self._logged_err:
+                self._logged_err = True
+                err_txt = ""
+                if self._scrcpy_proc.stderr is not None:
+                    try:
+                        err_txt = self._scrcpy_proc.stderr.read().decode(
+                            "utf-8", errors="replace"
+                        ).strip()
+                    except Exception:
+                        pass
+                print(f"[SCRCPY-ERR] {err_txt or 'scrcpy sureci kapandi'}")
+            return None
+
         try:
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-            hwnd = user32.FindWindowW(None, self.window_title)
+            target_pid = self._scrcpy_proc.pid
+            found_hwnd: Optional[int] = None
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            class _POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _enum_cb(hwnd_val, _lparam):
+                nonlocal found_hwnd
+                pid_c = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
+                if pid_c.value == target_pid and user32.IsWindowVisible(hwnd_val):
+                    r = _RECT()
+                    if user32.GetClientRect(hwnd_val, ctypes.byref(r)) and (r.right - r.left) > 100:
+                        found_hwnd = int(hwnd_val)
+                        return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+            hwnd = found_hwnd
             if not hwnd:
                 return None
 
@@ -251,17 +298,6 @@ class ScrcpyManager:
                 user32.SetWindowPos(
                     hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
                 )
-
-            class _RECT(ctypes.Structure):
-                _fields_ = [
-                    ("left", ctypes.c_long),
-                    ("top", ctypes.c_long),
-                    ("right", ctypes.c_long),
-                    ("bottom", ctypes.c_long),
-                ]
-
-            class _POINT(ctypes.Structure):
-                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
             rect = _RECT()
             if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
