@@ -277,6 +277,20 @@ class TestADBBridgeScaling(unittest.TestCase):
         self.assertFalse(adb._touch_active)
         self.assertFalse(adb._dual_touch_active)
 
+    def test_nothing_phone_3_normalized_joystick_centers(self) -> None:
+        left, right = ADBBridge.get_normalized_joystick_centers(1000, 500)
+        self.assertEqual(left, (252.0, 375.0))
+        self.assertEqual(right, (793.0, 375.0))
+
+        adb = ADBBridge()
+        adb.set_physical_screen_size(1260, 2800)
+        dev_centers = adb.get_default_device_joystick_centers()
+        self.assertEqual(dev_centers, ((706, 945), (2220, 945)))
+
+        cfg = AppConfig()
+        self.assertAlmostEqual(cfg.joystick_outer_ring_height_ratio, 0.185)
+        self.assertAlmostEqual(cfg.joystick_max_drag_height_ratio, 0.165)
+
 
 class TestHealthGuard(unittest.TestCase):
     def setUp(self) -> None:

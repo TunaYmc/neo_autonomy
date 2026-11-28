@@ -75,8 +75,10 @@ class AppConfig:
     inference_max_width_px: int = 640
     yolo_imgsz: int = 480
     ghost_joystick_center_ratio: Tuple[float, float] = field(
-        default_factory=lambda: (0.82, 0.72)
+        default_factory=lambda: (0.793, 0.750)
     )
     ghost_left_joystick_center_ratio: Tuple[float, float] = field(
-        default_factory=lambda: (0.18, 0.72)
+        default_factory=lambda: (0.252, 0.750)
     )
+    joystick_outer_ring_height_ratio: float = 0.185
+    joystick_max_drag_height_ratio: float = 0.165

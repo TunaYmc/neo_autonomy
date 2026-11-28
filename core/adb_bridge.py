@@ -225,6 +225,27 @@ class ADBBridge:
     def touch_device(self) -> Optional[str]:
         return self._touch_device
 
+    @staticmethod
+    def get_normalized_joystick_centers(
+        frame_w: int, frame_h: int
+    ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+        """Return Nothing Phone 3 DJI Fly (left_center, right_center) in frame pixels."""
+        return (
+            (frame_w * 0.252, frame_h * 0.750),
+            (frame_w * 0.793, frame_h * 0.750),
+        )
+
+    def get_default_device_joystick_centers(
+        self,
+    ) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
+        """Return (left_xy, right_xy) in physical landscape Android pixels from `wm size`."""
+        if self._phys_long is None or self._phys_short is None:
+            return None
+        return (
+            (int(round(self._phys_long * 0.252)), int(round(self._phys_short * 0.750))),
+            (int(round(self._phys_long * 0.793)), int(round(self._phys_short * 0.750))),
+        )
+
     def map_frame_to_device(
         self, frame_x: float, frame_y: float, frame_w: int, frame_h: int
     ) -> Tuple[int, int]:

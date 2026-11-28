@@ -527,6 +527,7 @@ class VideoCanvas(QWidget):
             )
 
         lx, ly, rx, ry = self._manual_sticks
+        outer_ring_w = (self._frame_h * self.config.joystick_outer_ring_height_ratio) * scale
 
         if self._left_joystick_center is not None:
             if (
@@ -557,6 +558,7 @@ class VideoCanvas(QWidget):
                 self._left_radius_px * scale,
                 l_touch,
                 l_color,
+                outer_radius_w=outer_ring_w,
             )
 
         if self._joystick_center is not None:
@@ -583,6 +585,7 @@ class VideoCanvas(QWidget):
                 self._right_radius_px * scale,
                 r_touch,
                 r_color,
+                outer_radius_w=outer_ring_w,
             )
 
     def _draw_ghost_ring(
@@ -608,9 +611,15 @@ class VideoCanvas(QWidget):
         radius_w: float,
         touch_pt: Optional[Tuple[float, float]],
         stick_color: Optional[QColor] = None,
+        outer_radius_w: Optional[float] = None,
     ) -> None:
         jp = self._frame_to_widget(jcx, jcy)
-        painter.setPen(QPen(QColor(255, 255, 255, 64), 1.0))
+        if outer_radius_w is not None and outer_radius_w > 0:
+            painter.setPen(QPen(QColor(255, 255, 255, 45), 1.0, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(jp, outer_radius_w, outer_radius_w)
+
+        painter.setPen(QPen(QColor(255, 255, 255, 85), 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(jp, radius_w, radius_w)
 

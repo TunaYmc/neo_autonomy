@@ -228,6 +228,7 @@ class MainWindow(QMainWindow):
         self._left_joystick_center: Optional[Tuple[float, float]] = None
         self._left_radius_px: int = self.config.joystick_max_radius_px
         self._right_radius_px: int = self.config.joystick_max_radius_px
+        self._has_custom_radii: bool = False
         self._flight_profile: str = "BALANCED"
         self._follow_distance_pct: int = self.config.follow_distance_pct_default
         self._max_speed_pct: int = int(self.config.safe_mode_speed_limit * 100)
@@ -367,6 +368,8 @@ class MainWindow(QMainWindow):
 
         left_rad = int(data.get("left_radius", self.config.joystick_max_radius_px))
         right_rad = int(data.get("right_radius", self.config.joystick_max_radius_px))
+        if "left_radius" in data or "right_radius" in data:
+            self._has_custom_radii = True
         self._apply_radii(left_rad, right_rad, save=False)
 
         lc = data.get("left_center")
@@ -419,10 +422,33 @@ class MainWindow(QMainWindow):
             self._save_calibration_profile()
 
     def _on_joystick_radius_changed(self, side: str, new_radius: int) -> None:
+        self._has_custom_radii = True
         if side == "LEFT":
             self._apply_radii(new_radius, self._right_radius_px, save=True)
         else:
             self._apply_radii(self._left_radius_px, new_radius, save=True)
+
+    def _sync_default_joystick_geometry(self, fw: int, fh: int) -> None:
+        """Auto-align Left/Right joystick rings to Nothing Phone 3 DJI Fly ratios."""
+        if fw <= 0 or fh <= 0 or fh > fw:
+            return
+        left_def, right_def = ADBBridge.get_normalized_joystick_centers(fw, fh)
+        if self._left_joystick_center is None:
+            self._left_joystick_center = left_def
+            self.canvas.set_left_joystick_center(left_def)
+        if self._joystick_center is None:
+            self._joystick_center = right_def
+            self.canvas.set_joystick_center(right_def)
+        if not self._has_custom_radii:
+            drag_r = max(
+                self.config.min_joystick_radius_px,
+                min(
+                    self.config.max_joystick_radius_px_limit,
+                    int(round(fh * self.config.joystick_max_drag_height_ratio)),
+                ),
+            )
+            if drag_r != self._left_radius_px or drag_r != self._right_radius_px:
+                self._apply_radii(drag_r, drag_r, save=False)
 
     # ------------------------------------------------------------------
     # 33ms (~30 FPS) Main Loop Tick
@@ -451,6 +477,7 @@ class MainWindow(QMainWindow):
 
             fh, fw = frame.shape[:2]
             self._last_frame_h, self._last_frame_w = fh, fw
+            self._sync_default_joystick_geometry(fw, fh)
 
             # Non-blocking submit: overwrites older unprocessed frame
             self.inference_worker.submit_frame(frame)
