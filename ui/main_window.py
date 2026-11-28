@@ -129,9 +129,19 @@ class AutonomyWorker(QThread):
                             if self._left_joystick_center is not None
                             else (None, None)
                         )
+                        target_cx = (
+                            track_res.smooth_cx
+                            if track_res.smooth_cx is not None
+                            else track_res.locked_target.cx
+                        )
+                        target_area_now = (
+                            track_res.smooth_area
+                            if track_res.smooth_area is not None
+                            else track_res.locked_target.area
+                        )
                         pd_out = self.pd.compute(
-                            target_cx=track_res.locked_target.cx,
-                            current_area=track_res.locked_target.area,
+                            target_cx=target_cx,
+                            current_area=target_area_now,
                             target_area=self.tracker.target_area,
                             frame_width=fw,
                             joy_cx=jcx,
@@ -335,6 +345,8 @@ class MainWindow(QMainWindow):
         self.wizard.pd_params_changed.connect(self._on_pd_params_changed)
         self.wizard.flight_mode_changed.connect(self._on_flight_mode_changed)
         self.wizard.orbit_params_changed.connect(self._on_orbit_params_changed)
+        self.wizard.flight_profile_changed.connect(self._on_flight_profile_changed)
+        self.wizard.expo_changed.connect(self.pd.set_expo_factor)
         self.dualsense_override_signal.connect(self._on_dualsense_override)
 
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_tracking)
@@ -463,6 +475,17 @@ class MainWindow(QMainWindow):
     def _on_orbit_params_changed(self, direction: int, speed_pct: float) -> None:
         self.pd.set_orbit_direction(direction)
         self.pd.set_orbit_speed(speed_pct)
+
+    def _on_flight_profile_changed(self, profile: str) -> None:
+        presets = {
+            "CINEMATIC": (0.20, 0.10, 0.55, 0.65),
+            "BALANCED": (0.25, 0.12, 0.45, 0.80),
+            "DYNAMIC": (0.45, 0.25, 0.20, 1.40),
+        }
+        a_pos, a_area, expo, slew = presets.get(profile, presets["CINEMATIC"])
+        self.tracker.set_ema_alphas(a_pos, a_area)
+        self.pd.set_expo_factor(expo)
+        self.pd.set_slew_rate(slew)
 
     def _toggle_tracking(self) -> None:
         if self._step != 4:

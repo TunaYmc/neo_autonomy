@@ -53,6 +53,8 @@ class WizardPanel(QWidget):
     pd_params_changed = Signal(float, float, float, float)  # kp_roll, kp_pitch, kd_scale, speed_pct
     flight_mode_changed = Signal(str)  # "FOLLOW" or "CIRCLE"
     orbit_params_changed = Signal(int, float)  # direction (+1/-1), speed_pct (0.15..0.60)
+    flight_profile_changed = Signal(str)  # "CINEMATIC", "BALANCED", "DYNAMIC"
+    expo_changed = Signal(float)  # 0.0 .. 0.90
 
     def __init__(self, config: Optional[AppConfig] = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -250,6 +252,27 @@ class WizardPanel(QWidget):
         self.safe_mode_cb.toggled.connect(self._on_safe_mode_toggled)
         safe_layout.addWidget(self.safe_mode_cb)
 
+        # Flight Feel (Sinematik Profil Seçici)
+        feel_lbl = QLabel("Uçuş Karakteri (Flight Feel)")
+        feel_lbl.setStyleSheet("font-size: 11.5px; font-weight: bold; color: #38BDF8; border: none;")
+        safe_layout.addWidget(feel_lbl)
+
+        feel_row = QHBoxLayout()
+        self.prof_cinematic_btn = QPushButton("Ultra Sinematik")
+        self.prof_balanced_btn = QPushButton("Dengeli")
+        self.prof_dynamic_btn = QPushButton("Dinamik")
+        for btn, key in (
+            (self.prof_cinematic_btn, "CINEMATIC"),
+            (self.prof_balanced_btn, "BALANCED"),
+            (self.prof_dynamic_btn, "DYNAMIC"),
+        ):
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False, k=key: self._select_flight_profile(k))
+            feel_row.addWidget(btn)
+        self.prof_cinematic_btn.setChecked(True)
+        safe_layout.addLayout(feel_row)
+        self._update_profile_button_styles("CINEMATIC")
+
         self.tuning_toggle_btn = QPushButton("▸ Gelişmiş PD ayarları")
         self.tuning_toggle_btn.setCheckable(True)
         self.tuning_toggle_btn.setStyleSheet(
@@ -284,6 +307,16 @@ class WizardPanel(QWidget):
             suffix="%",
         )
         self.speed_slider.setEnabled(not self.config.safe_mode_enabled_default)
+
+        self.expo_slider, self.expo_lbl = self._add_slider(
+            t_layout,
+            "Yumuşatma (Smoothing / Expo)",
+            0,
+            90,
+            int(self.config.expo_factor * 100),
+            suffix="%",
+        )
+        self.expo_slider.valueChanged.connect(self._on_expo_slider_changed)
 
         safe_layout.addWidget(self.tuning_container)
         root.addWidget(safe_box)
@@ -515,6 +548,32 @@ class WizardPanel(QWidget):
         self.circle_mode_btn.setStyleSheet(active_css if mode == "CIRCLE" else idle_css)
         self.orbit_left_btn.setStyleSheet(active_css if direction < 0 else idle_css)
         self.orbit_right_btn.setStyleSheet(active_css if direction >= 0 else idle_css)
+
+    def _select_flight_profile(self, profile: str) -> None:
+        self.prof_cinematic_btn.setChecked(profile == "CINEMATIC")
+        self.prof_balanced_btn.setChecked(profile == "BALANCED")
+        self.prof_dynamic_btn.setChecked(profile == "DYNAMIC")
+        self._update_profile_button_styles(profile)
+        expo_map = {"CINEMATIC": 55, "BALANCED": 45, "DYNAMIC": 20}
+        self.expo_slider.setValue(expo_map.get(profile, 55))
+        self.flight_profile_changed.emit(profile)
+
+    def _update_profile_button_styles(self, profile: str) -> None:
+        active_css = (
+            "QPushButton { background: #0284C7; color: #FFFFFF; font-weight: bold; "
+            "border-radius: 5px; padding: 5px; font-size: 11px; }"
+        )
+        idle_css = (
+            "QPushButton { background: #1E293B; color: #94A3B8; font-weight: bold; "
+            "border: 1px solid #334155; border-radius: 5px; padding: 5px; font-size: 11px; }"
+        )
+        self.prof_cinematic_btn.setStyleSheet(active_css if profile == "CINEMATIC" else idle_css)
+        self.prof_balanced_btn.setStyleSheet(active_css if profile == "BALANCED" else idle_css)
+        self.prof_dynamic_btn.setStyleSheet(active_css if profile == "DYNAMIC" else idle_css)
+
+    def _on_expo_slider_changed(self, value: int) -> None:
+        self.expo_lbl.setText(f"Yumuşatma (Smoothing / Expo %): %{value}")
+        self.expo_changed.emit(value / 100.0)
 
     def _emit_pd_params(self) -> None:
         kp_roll = self.kp_roll_slider.value() / 100.0

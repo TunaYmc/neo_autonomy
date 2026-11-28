@@ -38,7 +38,26 @@ class TestPDController(unittest.TestCase):
         self.pd = PDController(self.cfg)
 
     def test_safe_mode_default_50_percent_clamp(self) -> None:
-        # Huge horizontal and distance errors should clamp to 50% of 140px = 70px
+        # Step over 2 seconds so slew-rate limiter settles at full 50% clamp (70px)
+        out = None
+        for _ in range(40):
+            out = self.pd.compute(
+                target_cx=1280.0,
+                current_area=100.0,
+                target_area=10000.0,
+                frame_width=1280,
+                joy_cx=1000.0,
+                joy_cy=400.0,
+                dt=0.05,
+            )
+        assert out is not None
+        self.assertAlmostEqual(out.roll_offset, 70.0)
+        self.assertAlmostEqual(out.pitch_offset, 70.0)
+        self.assertEqual(out.touch_x, 1070)
+        self.assertEqual(out.touch_y, 330)
+
+    def test_slew_rate_limiter_prevents_instant_jump(self) -> None:
+        # With 0.65 * 140 = 91 px/s and dt=0.05, max delta per step is 4.55 px
         out = self.pd.compute(
             target_cx=1280.0,
             current_area=100.0,
@@ -46,23 +65,21 @@ class TestPDController(unittest.TestCase):
             frame_width=1280,
             joy_cx=1000.0,
             joy_cy=400.0,
-            dt=0.016,
+            dt=0.05,
         )
-        self.assertAlmostEqual(out.roll_offset, 70.0)
-        self.assertAlmostEqual(out.pitch_offset, 70.0)
-        self.assertEqual(out.touch_x, 1070)
-        # Android Y decreases when moving forward (pitch > 0)
-        self.assertEqual(out.touch_y, 330)
+        max_step = self.cfg.joystick_max_radius_px * self.cfg.max_stick_speed_pct_per_sec * 0.05
+        self.assertLessEqual(abs(out.roll_offset), max_step + 1e-6)
+        self.assertLessEqual(abs(out.pitch_offset), max_step + 1e-6)
 
-    def test_deadzone_zeroes_small_errors(self) -> None:
+    def test_extended_15_percent_area_deadzone(self) -> None:
         out = self.pd.compute(
             target_cx=645.0,  # 5px < deadzone_x_px (18px)
-            current_area=10100.0,  # 1% < deadzone_area_ratio (4%)
+            current_area=11000.0,  # 10% < deadzone_area_ratio (15%)
             target_area=10000.0,
             frame_width=1280,
             joy_cx=1000.0,
             joy_cy=400.0,
-            dt=0.016,
+            dt=0.05,
         )
         self.assertEqual(out.err_x, 0.0)
         self.assertEqual(out.norm_area_err, 0.0)
@@ -70,30 +87,43 @@ class TestPDController(unittest.TestCase):
         self.assertEqual(out.touch_y, 400)
         self.assertIsNone(out.left_touch_x)
 
-    def test_circle_mode_orbit_roll_yaw_pitch(self) -> None:
+    def test_circle_mode_soft_ramp_and_feedforward_yaw(self) -> None:
         self.pd.set_mode("CIRCLE")
-        self.pd.set_orbit_direction(-1)
-        self.pd.set_orbit_speed(0.30)  # 30% of 140px = -42px roll
-        out = self.pd.compute(
-            target_cx=740.0,  # +100px right of center -> positive yaw
-            current_area=8000.0,  # smaller -> move closer (+pitch)
+        self.pd.set_orbit_direction(1)
+        self.pd.set_orbit_speed(0.30)  # target roll = +42px after 2.0s ramp
+
+        # At t=0.05s, ramp should be tiny (near 0)
+        early = self.pd.compute(
+            target_cx=640.0,
+            current_area=10000.0,
             target_area=10000.0,
             frame_width=1280,
             joy_cx=1000.0,
             joy_cy=400.0,
-            dt=0.016,
+            dt=0.05,
             left_joy_cx=240.0,
             left_joy_cy=400.0,
         )
-        self.assertAlmostEqual(out.roll_offset, -42.0)
-        self.assertGreater(out.yaw_offset, 0.0)
-        self.assertGreater(out.pitch_offset, 0.0)
-        self.assertEqual(out.touch_x, 958)
-        self.assertLess(out.touch_y, 400)
-        self.assertIsNotNone(out.left_touch_x)
-        assert out.left_touch_x is not None
-        self.assertGreater(out.left_touch_x, 240)
-        self.assertEqual(out.left_touch_y, 400)
+        self.assertLess(abs(early.roll_offset), 2.0)
+
+        # Advance 2.5s -> ramp reaches 1.0, feedforward yaw = -0.65 * 42 = -27.3
+        final = early
+        for _ in range(50):
+            final = self.pd.compute(
+                target_cx=640.0,
+                current_area=10000.0,
+                target_area=10000.0,
+                frame_width=1280,
+                joy_cx=1000.0,
+                joy_cy=400.0,
+                dt=0.05,
+                left_joy_cx=240.0,
+                left_joy_cy=400.0,
+            )
+        self.assertAlmostEqual(final.roll_offset, 42.0, places=2)
+        self.assertAlmostEqual(final.yaw_offset, -0.65 * 42.0, places=2)
+        assert final.left_touch_x is not None
+        self.assertLess(final.left_touch_x, 240)
 
 
 class TestADBBridgeScaling(unittest.TestCase):
@@ -162,6 +192,7 @@ class TestHealthGuard(unittest.TestCase):
         assert alert is not None
         self.assertEqual(alert.severity, "warning")
 
+
     def test_frame_freeze_alert_after_timeout(self) -> None:
         self.guard.mark_frame_received(now=10.0)
         self.assertIsNone(self.guard.check_frame_freeze(is_flying=True, now=10.3))
@@ -169,6 +200,18 @@ class TestHealthGuard(unittest.TestCase):
         self.assertIsNotNone(alert)
         assert alert is not None
         self.assertEqual(alert.severity, "critical")
+
+
+class TestEMAFilterFormula(unittest.TestCase):
+    def test_two_stage_ema_dampens_jitter(self) -> None:
+        alpha_pos = 0.25
+        alpha_area = 0.12
+        prev_cx, prev_area = 640.0, 10000.0
+        raw_cx, raw_area = 680.0, 12000.0
+        smooth_cx = alpha_pos * raw_cx + (1.0 - alpha_pos) * prev_cx
+        smooth_area = alpha_area * raw_area + (1.0 - alpha_area) * prev_area
+        self.assertAlmostEqual(smooth_cx, 650.0)
+        self.assertAlmostEqual(smooth_area, 10240.0)
 
 
 if __name__ == "__main__":

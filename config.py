@@ -13,29 +13,37 @@ class AppConfig:
     scrcpy_max_size: int = 1280
     scrcpy_bitrate: str = "4M"
 
-    # --- Vision / YOLOv8n + ByteTrack ---
+    # --- Vision / YOLOv8n + ByteTrack & EMA Filtering ---
     yolo_model_path: str = "yolov8n.pt"
     yolo_tracker: str = "bytetrack.yaml"
     # COCO classes: 2 = car, 3 = motorcycle, 7 = truck
     yolo_classes: Tuple[int, ...] = (2, 3, 7)
     yolo_conf_threshold: float = 0.25
     target_lost_timeout_sec: float = 0.40
+    ema_alpha_pos: float = 0.25
+    ema_alpha_area: float = 0.12
 
-    # --- PD Controller Defaults ---
+    # --- PD Controller & Cinematic Smoothing Defaults ---
     kp_roll: float = 0.35
     kd_roll: float = 0.08
     kp_pitch: float = 220.0
-    kd_pitch: float = 35.0
+    kd_pitch: float = 48.0
     kp_yaw: float = 0.35
     kd_yaw: float = 0.08
     deadzone_x_px: float = 18.0
-    deadzone_area_ratio: float = 0.04
+    deadzone_area_ratio: float = 0.15
+    backward_pitch_gain_scale: float = 0.65
+    expo_factor: float = 0.55
+    max_stick_speed_pct_per_sec: float = 0.65
     joystick_max_radius_px: int = 140
 
     # --- Circle (Orbit) Mode Defaults ---
     orbit_speed_pct_default: float = 0.25
     orbit_min_speed_pct: float = 0.15
     orbit_max_speed_pct: float = 0.60
+    circle_ramp_up_sec: float = 2.0
+    circle_ramp_down_sec: float = 0.8
+    circle_feedforward_yaw_gain: float = 0.65
 
     # --- Beginner Safe Mode ---
     safe_mode_enabled_default: bool = True

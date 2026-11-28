@@ -53,12 +53,15 @@ class Detection:
 
 @dataclass
 class TrackResult:
-    """Frame tracking output including locked target and failsafe state."""
+    """Frame tracking output including locked target, EMA-smoothed coords, and failsafe."""
 
     detections: List[Detection]
     locked_target: Optional[Detection]
     target_lost: bool
     missing_duration_sec: float
+    smooth_cx: Optional[float] = None
+    smooth_cy: Optional[float] = None
+    smooth_area: Optional[float] = None
 
 
 class VisionTracker:
@@ -76,6 +79,13 @@ class VisionTracker:
         self._last_seen_ts: Optional[float] = None
         self._last_detections: List[Detection] = []
 
+        # Two-stage EMA smoothing state
+        self.alpha_pos: float = self.config.ema_alpha_pos
+        self.alpha_area: float = self.config.ema_alpha_area
+        self._smooth_cx: Optional[float] = None
+        self._smooth_cy: Optional[float] = None
+        self._smooth_area: Optional[float] = None
+
         if load_model:
             self.load_model()
 
@@ -91,11 +101,19 @@ class VisionTracker:
         if self._model is None:
             self._model = YOLO(self.config.yolo_model_path)
 
+    def set_ema_alphas(self, alpha_pos: float, alpha_area: float) -> None:
+        """Update EMA smoothing factors (lower = smoother, higher = snappier)."""
+        self.alpha_pos = max(0.02, min(1.0, float(alpha_pos)))
+        self.alpha_area = max(0.02, min(1.0, float(alpha_area)))
+
     def clear_target(self) -> None:
-        """Reset locked target ID and failsafe timer."""
+        """Reset locked target ID, EMA state, and failsafe timer."""
         self.locked_track_id = None
         self.target_area = None
         self._last_seen_ts = None
+        self._smooth_cx = None
+        self._smooth_cy = None
+        self._smooth_area = None
 
     def select_target_at(
         self, x: float, y: float, detections: Optional[List[Detection]] = None
@@ -114,6 +132,9 @@ class VisionTracker:
         chosen = min(hits, key=lambda d: d.area)
         self.locked_track_id = chosen.track_id
         self.target_area = chosen.area
+        self._smooth_cx = chosen.cx
+        self._smooth_cy = chosen.cy
+        self._smooth_area = chosen.area
         self._last_seen_ts = time.monotonic()
         return chosen
 
@@ -187,11 +208,25 @@ class VisionTracker:
 
         if locked_target is not None:
             self._last_seen_ts = current_ts
+            if self._smooth_cx is None or self._smooth_cy is None or self._smooth_area is None:
+                self._smooth_cx = locked_target.cx
+                self._smooth_cy = locked_target.cy
+                self._smooth_area = locked_target.area
+            else:
+                ap = self.alpha_pos
+                aa = self.alpha_area
+                self._smooth_cx = ap * locked_target.cx + (1.0 - ap) * self._smooth_cx
+                self._smooth_cy = ap * locked_target.cy + (1.0 - ap) * self._smooth_cy
+                self._smooth_area = aa * locked_target.area + (1.0 - aa) * self._smooth_area
+
             return TrackResult(
                 detections=detections,
                 locked_target=locked_target,
                 target_lost=False,
                 missing_duration_sec=0.0,
+                smooth_cx=self._smooth_cx,
+                smooth_cy=self._smooth_cy,
+                smooth_area=self._smooth_area,
             )
 
         if self._last_seen_ts is None:

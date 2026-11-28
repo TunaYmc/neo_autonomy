@@ -1,7 +1,8 @@
-"""Closed-loop PD controller supporting FOLLOW (1-stick) and CIRCLE (2-stick) modes."""
+"""Cinematic PD controller with Cubic Expo, Slew-Rate Limiter, and Circle Soft Ramp."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -24,13 +25,13 @@ class PDOutput:
 
 
 class PDController:
-    """Computes Roll/Pitch (Right Stick) and Yaw (Left Stick in CIRCLE mode)."""
+    """Smooth human-like closed-loop controller for FOLLOW and CIRCLE modes."""
 
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         self.config = config or AppConfig()
 
         self.mode: str = "FOLLOW"  # "FOLLOW" or "CIRCLE"
-        self.orbit_direction: int = 1  # +1 = Clockwise (Right), -1 = Counter-Clockwise (Left)
+        self.orbit_direction: int = 1  # +1 = Clockwise, -1 = Counter-Clockwise
         self.orbit_speed_pct: float = self.config.orbit_speed_pct_default
 
         self.kp_roll: float = self.config.kp_roll
@@ -42,6 +43,9 @@ class PDController:
 
         self.deadzone_x_px: float = self.config.deadzone_x_px
         self.deadzone_area_ratio: float = self.config.deadzone_area_ratio
+        self.backward_pitch_gain_scale: float = self.config.backward_pitch_gain_scale
+        self.expo_factor: float = self.config.expo_factor
+        self.max_stick_speed_pct_per_sec: float = self.config.max_stick_speed_pct_per_sec
         self.max_radius: int = self.config.joystick_max_radius_px
 
         default_limit = (
@@ -54,10 +58,26 @@ class PDController:
         self._prev_err_x: Optional[float] = None
         self._prev_norm_area_err: Optional[float] = None
 
+        # Slew-rate limiter state (previous frame stick offsets)
+        self._prev_roll_offset: float = 0.0
+        self._prev_pitch_offset: float = 0.0
+        self._prev_yaw_offset: float = 0.0
+
+        # Circle soft-ramp state (2.0s ramp-up, 0.8s ramp-down)
+        self._circle_elapsed_sec: float = 0.0
+        self._ramping_down: bool = False
+        self._ramp_down_elapsed_sec: float = 0.0
+
     def reset(self) -> None:
-        """Reset derivative memory before starting a new tracking session."""
+        """Reset derivative, slew-rate, and soft-ramp state."""
         self._prev_err_x = None
         self._prev_norm_area_err = None
+        self._prev_roll_offset = 0.0
+        self._prev_pitch_offset = 0.0
+        self._prev_yaw_offset = 0.0
+        self._circle_elapsed_sec = 0.0
+        self._ramping_down = False
+        self._ramp_down_elapsed_sec = 0.0
 
     def set_mode(self, mode: str) -> None:
         if mode in ("FOLLOW", "CIRCLE"):
@@ -74,15 +94,56 @@ class PDController:
         )
 
     def set_speed_limit(self, pct: float) -> None:
-        """Clamp and update speed limit percentage (0.20 .. 1.00)."""
         self.speed_limit_pct = max(
             self.config.min_speed_limit,
             min(self.config.max_speed_limit, float(pct)),
         )
 
+    def set_expo_factor(self, expo: float) -> None:
+        self.expo_factor = max(0.0, min(0.95, float(expo)))
+
+    def set_slew_rate(self, pct_per_sec: float) -> None:
+        self.max_stick_speed_pct_per_sec = max(0.10, min(3.0, float(pct_per_sec)))
+
+    def begin_circle_soft_stop(self) -> None:
+        """Trigger 0.8s smooth deceleration to center in Circle mode."""
+        if self.mode == "CIRCLE":
+            self._ramping_down = True
+            self._ramp_down_elapsed_sec = 0.0
+
     @staticmethod
     def _clamp(value: float, limit: float) -> float:
         return max(-limit, min(limit, value))
+
+    def _apply_expo(self, raw_offset: float, max_offset: float) -> float:
+        """Apply cubic cinematic expo curve on normalized [-1, 1] stick output."""
+        if max_offset <= 0.0:
+            return 0.0
+        norm = max(-1.0, min(1.0, raw_offset / max_offset))
+        e = self.expo_factor
+        expo_norm = ((1.0 - e) * norm) + (e * (norm ** 3))
+        return expo_norm * max_offset
+
+    def _apply_slew_limit(self, target: float, prev: float, dt: float) -> float:
+        """Limit stick position change per frame to prevent jerky jumps."""
+        max_delta = self.max_radius * self.max_stick_speed_pct_per_sec * dt
+        delta = target - prev
+        if abs(delta) <= max_delta:
+            return target
+        return prev + math.copysign(max_delta, delta)
+
+    def _circle_ramp_factor(self, dt: float) -> float:
+        """Compute smooth sinusoidal ramp factor (2.0s up, 0.8s down)."""
+        if self._ramping_down:
+            self._ramp_down_elapsed_sec += dt
+            dur = max(0.05, self.config.circle_ramp_down_sec)
+            p = min(1.0, self._ramp_down_elapsed_sec / dur)
+            return 0.5 * (1.0 + math.cos(math.pi * p))
+
+        self._circle_elapsed_sec += dt
+        dur = max(0.05, self.config.circle_ramp_up_sec)
+        p = min(1.0, self._circle_elapsed_sec / dur)
+        return 0.5 * (1.0 - math.cos(math.pi * p))
 
     def compute(
         self,
@@ -96,8 +157,9 @@ class PDController:
         left_joy_cx: Optional[float] = None,
         left_joy_cy: Optional[float] = None,
     ) -> PDOutput:
-        """Compute virtual stick coordinates for FOLLOW or CIRCLE mode."""
+        """Compute cinematic expo + slew-limited virtual stick coordinates."""
         safe_dt = max(dt, 1e-4)
+        max_offset = self.max_radius * self.speed_limit_pct
 
         # --- Horizontal Error (err_x) ---
         raw_err_x = target_cx - (frame_width / 2.0)
@@ -105,7 +167,7 @@ class PDController:
         d_err_x = 0.0 if self._prev_err_x is None else (err_x - self._prev_err_x) / safe_dt
         self._prev_err_x = err_x
 
-        # --- Distance / Radius Error (norm_area_err -> Pitch) ---
+        # --- Asymmetric Distance / Radius Error (norm_area_err -> Pitch) ---
         if target_area > 0.0:
             raw_norm_area_err = (target_area - current_area) / target_area
         else:
@@ -123,27 +185,44 @@ class PDController:
         )
         self._prev_norm_area_err = norm_area_err
 
-        pitch_raw = (self.kp_pitch * norm_area_err) + (
-            self.kd_pitch * d_norm_area_err
+        # Scale backward gain by 0.65x so slight approach glides smoothly instead of jerking back
+        kp_pitch_eff = (
+            self.kp_pitch * self.backward_pitch_gain_scale
+            if norm_area_err < 0.0
+            else self.kp_pitch
         )
-        max_offset = self.max_radius * self.speed_limit_pct
-        pitch_offset = self._clamp(pitch_raw, max_offset)
+        pitch_raw = (kp_pitch_eff * norm_area_err) + (self.kd_pitch * d_norm_area_err)
+        pitch_expo = self._apply_expo(pitch_raw, max_offset)
+        pitch_offset = self._apply_slew_limit(pitch_expo, self._prev_pitch_offset, safe_dt)
+        self._prev_pitch_offset = pitch_offset
 
         if self.mode == "CIRCLE" and left_joy_cx is not None and left_joy_cy is not None:
-            # Constant lateral roll speed for orbit + PD Yaw to keep nose on target
-            roll_raw = self.orbit_direction * (self.max_radius * self.orbit_speed_pct)
-            roll_offset = self._clamp(roll_raw, max_offset)
+            ramp = self._circle_ramp_factor(safe_dt)
+            roll_target = (
+                self.orbit_direction * (self.max_radius * self.orbit_speed_pct) * ramp
+            )
+            roll_clamped = self._clamp(roll_target, max_offset)
+            roll_offset = self._apply_slew_limit(roll_clamped, self._prev_roll_offset, safe_dt)
+            self._prev_roll_offset = roll_offset
 
-            yaw_raw = (self.kp_yaw * err_x) + (self.kd_yaw * d_err_x)
-            yaw_offset = self._clamp(yaw_raw, max_offset)
+            # Feedforward Yaw proportional & opposite to lateral roll + PD fine correction
+            yaw_ff = -self.config.circle_feedforward_yaw_gain * roll_offset
+            yaw_pd = self._apply_expo(
+                (self.kp_yaw * err_x) + (self.kd_yaw * d_err_x), max_offset
+            )
+            yaw_target = self._clamp(yaw_ff + yaw_pd, max_offset)
+            yaw_offset = self._apply_slew_limit(yaw_target, self._prev_yaw_offset, safe_dt)
+            self._prev_yaw_offset = yaw_offset
 
             left_touch_x = int(round(left_joy_cx + yaw_offset))
             left_touch_y = int(round(left_joy_cy))
         else:
-            # FOLLOW mode: Right stick X centers horizontally, Left stick unused
             roll_raw = (self.kp_roll * err_x) + (self.kd_roll * d_err_x)
-            roll_offset = self._clamp(roll_raw, max_offset)
+            roll_expo = self._apply_expo(roll_raw, max_offset)
+            roll_offset = self._apply_slew_limit(roll_expo, self._prev_roll_offset, safe_dt)
+            self._prev_roll_offset = roll_offset
             yaw_offset = 0.0
+            self._prev_yaw_offset = 0.0
             left_touch_x = None
             left_touch_y = None
 
