@@ -275,7 +275,7 @@ class ScrcpyManager:
         return None
 
     def _find_bounds_windows(self) -> Optional[Dict[str, int]]:
-        """Locate scrcpy HWND via FindWindowW fast-path, then EnumWindows (wintypes-safe)."""
+        """Locate scrcpy HWND via FindWindowW fast-path, then EnumWindows by scrcpy.exe PID/title."""
         if self._scrcpy_proc is not None and self._scrcpy_proc.poll() is not None:
             if not self._tried_minimal_fallback:
                 self._tried_minimal_fallback = True
@@ -289,12 +289,26 @@ class ScrcpyManager:
 
         try:
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+            WNDENUMPROC = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+            )
             user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
             user32.FindWindowW.restype = wintypes.HWND
-            user32.IsWindowVisible.argtypes = [wintypes.HWND]
-            user32.IsWindowVisible.restype = wintypes.BOOL
-            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-            user32.GetClassNameW.restype = ctypes.c_int
+            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.GetWindowTextW.argtypes = [
+                wintypes.HWND,
+                wintypes.LPWSTR,
+                ctypes.c_int,
+            ]
+            user32.GetWindowTextW.restype = ctypes.c_int
             user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
             user32.GetClientRect.restype = wintypes.BOOL
             user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
@@ -310,32 +324,67 @@ class ScrcpyManager:
             ]
             user32.SetWindowPos.restype = wintypes.BOOL
 
+            kernel32.OpenProcess.argtypes = [
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+            ]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPWSTR,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            img_buf = ctypes.create_unicode_buffer(512)
+
+            def _get_proc_basename(pid: int) -> str:
+                h_proc = kernel32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+                )
+                if not h_proc:
+                    return ""
+                try:
+                    size = wintypes.DWORD(512)
+                    if kernel32.QueryFullProcessImageNameW(
+                        h_proc, 0, img_buf, ctypes.byref(size)
+                    ):
+                        return os.path.basename(img_buf.value).lower()
+                finally:
+                    kernel32.CloseHandle(h_proc)
+                return ""
+
             # 1. Fast-path: direct FindWindowW by exact window title
             hwnd = user32.FindWindowW(None, self.window_title)
 
-            # 2. Fallback: EnumWindows by PID, title, or SDL_app class (excluding own Python PID)
+            # 2. Fallback: EnumWindows by scrcpy.exe process name, target PID, or title
+            #    (no IsWindowVisible or SDL_app class restriction; excludes own Python PID)
             if not hwnd:
                 target_pid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else -1
                 own_pid = os.getpid()
                 found_hwnd: Optional[int] = None
-                WNDENUMPROC = ctypes.WINFUNCTYPE(
-                    wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
-                )
                 title_buf = ctypes.create_unicode_buffer(256)
-                class_buf = ctypes.create_unicode_buffer(128)
 
                 def _enum_cb(hwnd_val, _lparam):
                     nonlocal found_hwnd
-                    if not user32.IsWindowVisible(hwnd_val):
-                        return True
                     pid_c = wintypes.DWORD(0)
                     user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
+                    pid = int(pid_c.value)
+                    if pid == 0 or pid == own_pid:
+                        return True
                     user32.GetWindowTextW(hwnd_val, title_buf, 256)
-                    user32.GetClassNameW(hwnd_val, class_buf, 128)
                     win_title = title_buf.value or ""
-                    cls_name = class_buf.value or ""
-                    is_scrcpy_sdl = cls_name == "SDL_app" and pid_c.value != own_pid
-                    if pid_c.value == target_pid or self.window_title in win_title or is_scrcpy_sdl:
+                    is_scrcpy_exe = _get_proc_basename(pid) == "scrcpy.exe"
+                    if (
+                        is_scrcpy_exe
+                        or pid == target_pid
+                        or self.window_title in win_title
+                    ):
                         r = wintypes.RECT()
                         if (
                             user32.GetClientRect(hwnd_val, ctypes.byref(r))
@@ -356,15 +405,22 @@ class ScrcpyManager:
                 self._logged_step2 = True
                 print(f"[SCRCPY-STEP 2] Pencere bulundu (HWND: {hwnd})")
 
-            # Keep window on-screen (so DWM keeps rendering) but behind main app
+            # Keep window visible on-screen (so DWM keeps rendering) behind main app
             if self._last_hwnd != hwnd:
                 self._last_hwnd = hwnd
                 HWND_BOTTOM = wintypes.HWND(1)
                 SWP_NOSIZE = 0x0001
                 SWP_NOMOVE = 0x0002
                 SWP_NOACTIVATE = 0x0010
+                SWP_SHOWWINDOW = 0x0040
                 user32.SetWindowPos(
-                    hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 )
 
             rect = wintypes.RECT()
