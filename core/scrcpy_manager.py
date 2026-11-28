@@ -77,6 +77,8 @@ class ScrcpyManager:
         self._logged_mss_err: bool = False
         self._tried_minimal_fallback: bool = False
         self._last_hwnd: Optional[int] = None
+        self._diag_count: int = 0
+        self._last_diag_ts: float = 0.0
 
         self._demo_mode: bool = False
         self.is_running: bool = False
@@ -148,6 +150,8 @@ class ScrcpyManager:
         self._logged_step3 = False
         self._logged_err = False
         self._last_hwnd = None
+        self._diag_count = 0
+        self._last_diag_ts = time.monotonic()
 
         exe = shutil.which("scrcpy") or "scrcpy"
         if minimal:
@@ -296,6 +300,12 @@ class ScrcpyManager:
             )
             user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
             user32.FindWindowW.restype = wintypes.HWND
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
             user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
             user32.EnumWindows.restype = wintypes.BOOL
             user32.GetWindowThreadProcessId.argtypes = [
@@ -309,6 +319,12 @@ class ScrcpyManager:
                 ctypes.c_int,
             ]
             user32.GetWindowTextW.restype = ctypes.c_int
+            user32.GetClassNameW.argtypes = [
+                wintypes.HWND,
+                wintypes.LPWSTR,
+                ctypes.c_int,
+            ]
+            user32.GetClassNameW.restype = ctypes.c_int
             user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
             user32.GetClientRect.restype = wintypes.BOOL
             user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
@@ -362,43 +378,76 @@ class ScrcpyManager:
             # 1. Fast-path: direct FindWindowW by exact window title
             hwnd = user32.FindWindowW(None, self.window_title)
 
-            # 2. Fallback: EnumWindows by scrcpy.exe process name, target PID, or title
-            #    (no IsWindowVisible or SDL_app class restriction; excludes own Python PID)
+            # 2. Fallback: EnumWindows by scrcpy* exe, target PID, title, or SDL* class
+            #    (no IsWindowVisible/SDL_app restriction; excludes own Python PID)
+            enum_visited = 0
+            diag_candidates: list[str] = []
             if not hwnd:
                 target_pid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else -1
                 own_pid = os.getpid()
                 found_hwnd: Optional[int] = None
                 title_buf = ctypes.create_unicode_buffer(256)
+                class_buf = ctypes.create_unicode_buffer(128)
 
                 def _enum_cb(hwnd_val, _lparam):
-                    nonlocal found_hwnd
-                    pid_c = wintypes.DWORD(0)
-                    user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
-                    pid = int(pid_c.value)
-                    if pid == 0 or pid == own_pid:
-                        return True
-                    user32.GetWindowTextW(hwnd_val, title_buf, 256)
-                    win_title = title_buf.value or ""
-                    is_scrcpy_exe = _get_proc_basename(pid) == "scrcpy.exe"
-                    if (
-                        is_scrcpy_exe
-                        or pid == target_pid
-                        or self.window_title in win_title
-                    ):
-                        r = wintypes.RECT()
+                    nonlocal found_hwnd, enum_visited
+                    enum_visited += 1
+                    try:
+                        pid_c = wintypes.DWORD(0)
+                        user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
+                        pid = int(pid_c.value)
+                        if pid == 0 or pid == own_pid:
+                            return True
+                        user32.GetWindowTextW(hwnd_val, title_buf, 256)
+                        user32.GetClassNameW(hwnd_val, class_buf, 128)
+                        win_title = title_buf.value or ""
+                        cls_name = class_buf.value or ""
+                        proc_name = _get_proc_basename(pid)
+                        is_scrcpy_exe = proc_name.startswith("scrcpy")
+                        is_sdl_cls = cls_name.startswith("SDL")
                         if (
-                            user32.GetClientRect(hwnd_val, ctypes.byref(r))
-                            and (r.right - r.left) > 100
-                            and (r.bottom - r.top) > 100
+                            is_scrcpy_exe
+                            or pid == target_pid
+                            or self.window_title in win_title
+                            or is_sdl_cls
                         ):
-                            found_hwnd = int(hwnd_val)
-                            return False
+                            if user32.IsIconic(hwnd_val):
+                                # Restore minimized scrcpy window without stealing focus
+                                user32.ShowWindow(hwnd_val, 4)  # SW_SHOWNOACTIVATE
+                            r = wintypes.RECT()
+                            ok_rect = bool(user32.GetClientRect(hwnd_val, ctypes.byref(r)))
+                            cw = (r.right - r.left) if ok_rect else 0
+                            ch = (r.bottom - r.top) if ok_rect else 0
+                            diag_candidates.append(
+                                f"hwnd={hwnd_val} pid={pid} exe={proc_name or '?'} "
+                                f"cls={cls_name or '?'} title={win_title!r} "
+                                f"rect={cw}x{ch} vis={bool(user32.IsWindowVisible(hwnd_val))}"
+                            )
+                            if ok_rect and cw > 50 and ch > 50:
+                                found_hwnd = int(hwnd_val)
+                                return False
+                    except Exception as cb_exc:
+                        if not self._logged_win_err:
+                            self._logged_win_err = True
+                            print(f"[SCRCPY-WIN-ERR] enum_cb: {cb_exc}")
                     return True
 
-                user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+                cb_ref = WNDENUMPROC(_enum_cb)
+                user32.EnumWindows(cb_ref, 0)
                 hwnd = found_hwnd
 
             if not hwnd:
+                now_mono = time.monotonic()
+                if self._diag_count < 3 and (now_mono - self._last_diag_ts) >= 3.0:
+                    self._diag_count += 1
+                    self._last_diag_ts = now_mono
+                    tpid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else None
+                    tpoll = self._scrcpy_proc.poll() if self._scrcpy_proc is not None else None
+                    cand_str = "; ".join(diag_candidates[:5]) if diag_candidates else "none"
+                    print(
+                        f"[SCRCPY-DIAG] target_pid={tpid} poll={tpoll} "
+                        f"visited={enum_visited} candidates=[{cand_str}]"
+                    )
                 return None
 
             if not self._logged_step2:
