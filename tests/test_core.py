@@ -330,6 +330,34 @@ class TestHealthGuard(unittest.TestCase):
         assert alert is not None
         self.assertEqual(alert.severity, "critical")
 
+    def test_health_requires_streaming_and_landscape(self) -> None:
+        # ADB connected + no stream yet -> warning "Görüntü Bekleniyor"
+        orig_locked = HealthGuard.is_screen_locked
+        orig_surf = HealthGuard.get_adb_surface_orientation
+        orig_bat = HealthGuard.get_battery_level
+        orig_cli = HealthGuard.check_cli_tools
+        HealthGuard.is_screen_locked = staticmethod(lambda: False)
+        HealthGuard.get_adb_surface_orientation = classmethod(lambda cls: 1)
+        HealthGuard.get_battery_level = classmethod(lambda cls: 85)
+        HealthGuard.check_cli_tools = staticmethod(lambda: None)
+        try:
+            a1 = self.guard.evaluate_device_health(
+                "device", is_demo_mode=False, is_flying=False, frame_w=0, frame_h=0, is_streaming=False
+            )
+            self.assertEqual(a1.severity, "warning")
+            self.assertIn("Görüntü Bekleniyor", a1.title)
+
+            # Streaming + Landscape -> ok "Sistem Sağlıklı"
+            a2 = self.guard.evaluate_device_health(
+                "device", is_demo_mode=False, is_flying=False, frame_w=1280, frame_h=576, is_streaming=True
+            )
+            self.assertEqual(a2.severity, "ok")
+        finally:
+            HealthGuard.is_screen_locked = orig_locked
+            HealthGuard.get_adb_surface_orientation = orig_surf
+            HealthGuard.get_battery_level = orig_bat
+            HealthGuard.check_cli_tools = orig_cli
+
 
 class TestEMAFilterFormula(unittest.TestCase):
     def test_two_stage_ema_dampens_jitter(self) -> None:

@@ -32,6 +32,7 @@ class HealthGuard:
     """Monitors phone orientation, ADB auth, screen lock, battery, and freeze/clicks."""
 
     _BATTERY_LEVEL_RE = re.compile(r"level:\s*(\d+)")
+    _SURFACE_ORIENT_RE = re.compile(r"SurfaceOrientation:\s*(\d+)")
 
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         self.config = config or AppConfig()
@@ -62,16 +63,45 @@ class HealthGuard:
     @staticmethod
     def check_orientation(frame_w: int, frame_h: int) -> Optional[Alert]:
         """Block calibration & tracking if phone feed is in portrait orientation."""
-        if frame_w > 0 and frame_h > 0 and frame_h > frame_w:
+        if frame_w > 0 and frame_h > 0 and frame_h >= frame_w:
             return Alert(
                 severity="critical",
                 title="Telefon Dikey Konumda!",
                 instruction=(
-                    "Telefon Dikey Konumda! Lütfen telefonunuzu yan çevirin "
-                    "ve DJI Fly uygulamasını açın."
+                    "Uyarı: Telefon dikey konumda, DJI Fly için yatay çevirin."
                 ),
             )
         return None
+
+    @classmethod
+    def get_adb_surface_orientation(cls) -> Optional[int]:
+        """Query `adb shell dumpsys input` for SurfaceOrientation (0/2=Portrait, 1/3=Landscape)."""
+        try:
+            res = subprocess.run(
+                ["adb", "shell", "dumpsys", "input"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+                check=False,
+                creationflags=_win_no_window_flags(),
+            )
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return None
+
+        m = cls._SURFACE_ORIENT_RE.search(res.stdout)
+        return int(m.group(1)) if m else None
+
+    @classmethod
+    def is_landscape(cls, frame_w: int, frame_h: int) -> bool:
+        """Return True only if live frame is landscape (w > h) or ADB SurfaceOrientation is 1/3."""
+        if frame_w > 0 and frame_h > 0:
+            return frame_w > frame_h
+        orient = cls.get_adb_surface_orientation()
+        if orient in (1, 3):
+            return True
+        return False
 
     def validate_joystick_click(
         self, x: float, y: float, frame_w: int, frame_h: int
@@ -211,16 +241,17 @@ class HealthGuard:
         is_flying: bool,
         frame_w: int = 0,
         frame_h: int = 0,
+        is_streaming: bool = True,
     ) -> Alert:
-        """Run prioritized health checks and return the highest-severity Alert."""
+        """Run prioritized health checks; 'Sistem Sağlıklı' only when ADB + FPS>0 + Landscape."""
         if is_demo_mode:
             orient_alert = self.check_orientation(frame_w, frame_h)
             if orient_alert:
                 return orient_alert
             return Alert(
                 severity="ok",
-                title="Demo Video Modu Aktif",
-                instruction="Sistem sağlıklı. Demo video üzerinden test edebilirsiniz.",
+                title="Demo Modu Aktif",
+                instruction="Sistem sağlıklı. Demo medya üzerinden test edebilirsiniz.",
             )
 
         tools_alert = self.check_cli_tools()
@@ -264,6 +295,22 @@ class HealthGuard:
         orient_alert = self.check_orientation(frame_w, frame_h)
         if orient_alert:
             return orient_alert
+
+        if frame_w <= 0 or frame_h <= 0:
+            surf = self.get_adb_surface_orientation()
+            if surf in (0, 2):
+                return Alert(
+                    severity="critical",
+                    title="Telefon Dikey Konumda!",
+                    instruction="Uyarı: Telefon dikey konumda, DJI Fly için yatay çevirin.",
+                )
+
+        if not is_streaming:
+            return Alert(
+                severity="warning",
+                title="Görüntü Bekleniyor",
+                instruction="scrcpy akışı henüz başlamadı.",
+            )
 
         battery = self.get_battery_level()
         if battery is not None and battery < self.config.low_battery_pct:

@@ -123,6 +123,7 @@ class HealthPollWorker:
         self._thread: Optional[threading.Thread] = None
         self._is_demo_mode = False
         self._is_flying = False
+        self._is_streaming = False
         self._frame_w = 0
         self._frame_h = 0
 
@@ -130,17 +131,23 @@ class HealthPollWorker:
             False,
             False,
             False,
-            True,
+            False,
             tracker.device,
         )
-        self._latest_alert: Alert = Alert("ok", "Sistem", "Hazırlanıyor...")
+        self._latest_alert: Alert = Alert("warning", "Görüntü Bekleniyor", "scrcpy akışı henüz başlamadı.")
 
     def set_context(
-        self, is_demo: bool, is_flying: bool, frame_w: int, frame_h: int
+        self,
+        is_demo: bool,
+        is_flying: bool,
+        frame_w: int,
+        frame_h: int,
+        is_streaming: bool = False,
     ) -> None:
         with self._lock:
             self._is_demo_mode = is_demo
             self._is_flying = is_flying
+            self._is_streaming = is_streaming
             self._frame_w = frame_w
             self._frame_h = frame_h
 
@@ -168,6 +175,7 @@ class HealthPollWorker:
             with self._lock:
                 demo = self._is_demo_mode
                 flying = self._is_flying
+                streaming = self._is_streaming
                 fw = self._frame_w
                 fh = self._frame_h
 
@@ -179,7 +187,7 @@ class HealthPollWorker:
                 if self._adb.touch_device is None:
                     self._adb.query_touch_device()
             ds_ok = self._dualsense.is_connected()
-            landscape_ok = fw >= fh if fw > 0 else True
+            landscape_ok = self._health.is_landscape(fw, fh)
             status = (phone_ok or demo, ds_ok, demo, landscape_ok, self._tracker.device)
 
             alert = self._health.evaluate_device_health(
@@ -188,6 +196,7 @@ class HealthPollWorker:
                 is_flying=flying,
                 frame_w=fw,
                 frame_h=fh,
+                is_streaming=streaming,
             )
             with self._lock:
                 self._latest_status = status
@@ -614,11 +623,13 @@ class MainWindow(QMainWindow):
         if ds_active and not self._is_tracking:
             self.wizard.set_manual_flight_active(True)
 
+        is_streaming = self._fps_smooth > 0.0 and self._last_frame_w > 0
         self.health_worker.set_context(
             self.scrcpy.is_demo_mode,
             self._is_tracking,
             self._last_frame_w,
             self._last_frame_h,
+            is_streaming=is_streaming,
         )
         (phone_ok, ds_ok, is_demo, landscape_ok, compute_dev), alert = (
             self.health_worker.get_latest()
@@ -803,7 +814,9 @@ class MainWindow(QMainWindow):
         if self.scrcpy.is_demo_mode:
             return
         fw, fh = self._last_frame_w, self._last_frame_h
-        if fw <= 0 or fh <= 0 or self._joystick_center is None:
+        if fw <= 0 or fh <= 0 or fh >= fw or self._joystick_center is None:
+            if fh >= fw and fh > 0:
+                self.adb.release_touch()
             return
 
         if not is_active:

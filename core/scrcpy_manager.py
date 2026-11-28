@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import os
 import shutil
 import subprocess
 import sys
@@ -292,6 +293,8 @@ class ScrcpyManager:
             user32.FindWindowW.restype = wintypes.HWND
             user32.IsWindowVisible.argtypes = [wintypes.HWND]
             user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.GetClassNameW.restype = ctypes.c_int
             user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
             user32.GetClientRect.restype = wintypes.BOOL
             user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
@@ -310,14 +313,16 @@ class ScrcpyManager:
             # 1. Fast-path: direct FindWindowW by exact window title
             hwnd = user32.FindWindowW(None, self.window_title)
 
-            # 2. Fallback: EnumWindows by PID or substring title (handles WinGet child PID)
+            # 2. Fallback: EnumWindows by PID, title, or SDL_app class (excluding own Python PID)
             if not hwnd:
                 target_pid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else -1
+                own_pid = os.getpid()
                 found_hwnd: Optional[int] = None
                 WNDENUMPROC = ctypes.WINFUNCTYPE(
                     wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
                 )
                 title_buf = ctypes.create_unicode_buffer(256)
+                class_buf = ctypes.create_unicode_buffer(128)
 
                 def _enum_cb(hwnd_val, _lparam):
                     nonlocal found_hwnd
@@ -326,8 +331,11 @@ class ScrcpyManager:
                     pid_c = wintypes.DWORD(0)
                     user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
                     user32.GetWindowTextW(hwnd_val, title_buf, 256)
+                    user32.GetClassNameW(hwnd_val, class_buf, 128)
                     win_title = title_buf.value or ""
-                    if pid_c.value == target_pid or self.window_title in win_title:
+                    cls_name = class_buf.value or ""
+                    is_scrcpy_sdl = cls_name == "SDL_app" and pid_c.value != own_pid
+                    if pid_c.value == target_pid or self.window_title in win_title or is_scrcpy_sdl:
                         r = wintypes.RECT()
                         if (
                             user32.GetClientRect(hwnd_val, ctypes.byref(r))
