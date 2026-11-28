@@ -133,6 +133,7 @@ class WizardPanel(QWidget):
         self._flight_mode: str = "FOLLOW"
         self._left_radius_px: int = self.config.joystick_max_radius_px
         self._right_radius_px: int = self.config.joystick_max_radius_px
+        self._last_alert_key: Optional[tuple[str, str, str]] = None
 
         self.setStyleSheet(_PANEL_QSS)
         self._build_ui()
@@ -144,7 +145,7 @@ class WizardPanel(QWidget):
         root.setSpacing(10)
 
         # --- Card 1: Status Card ---
-        status_card = QFrame()
+        status_card = QFrame(self)
         status_card.setObjectName("BentoCard")
         s_layout = QVBoxLayout(status_card)
         s_layout.setContentsMargins(12, 10, 12, 10)
@@ -172,7 +173,7 @@ class WizardPanel(QWidget):
         root.addWidget(status_card)
 
         # --- Card 2: Stepper Card ---
-        step_card = QFrame()
+        step_card = QFrame(self)
         step_card.setObjectName("BentoCard")
         st_layout = QVBoxLayout(step_card)
         st_layout.setContentsMargins(12, 10, 12, 10)
@@ -208,7 +209,7 @@ class WizardPanel(QWidget):
         root.addWidget(step_card)
 
         # --- Card 3: Flight Mode, Flight Feel & 2 Core Sliders ---
-        mode_card = QFrame()
+        mode_card = QFrame(self)
         mode_card.setObjectName("BentoCard")
         m_layout = QVBoxLayout(mode_card)
         m_layout.setContentsMargins(12, 10, 12, 10)
@@ -231,7 +232,7 @@ class WizardPanel(QWidget):
         m_layout.addWidget(mode_seg)
 
         # Circle sub-row
-        self.orbit_controls = QWidget()
+        self.orbit_controls = QWidget(mode_card)
         self.orbit_controls.setVisible(False)
         oc_l = QHBoxLayout(self.orbit_controls)
         oc_l.setContentsMargins(0, 0, 0, 0)
@@ -308,7 +309,7 @@ class WizardPanel(QWidget):
         root.addWidget(mode_card)
 
         # --- Card 4: Joystick Calibration Card ---
-        cal_card = QFrame()
+        cal_card = QFrame(self)
         cal_card.setObjectName("BentoCard")
         c_layout = QVBoxLayout(cal_card)
         c_layout.setContentsMargins(12, 10, 12, 10)
@@ -447,6 +448,10 @@ class WizardPanel(QWidget):
         dot.setStyleSheet(f"background: {color_hex}; border-radius: 4px; border: none;")
 
     def set_alert(self, alert: Alert) -> None:
+        key = (alert.severity, alert.title, alert.instruction)
+        if key == self._last_alert_key:
+            return
+        self._last_alert_key = key
         color_map = {
             "ok": "#A1A1AA",
             "info": "#0A84FF",

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import sys
 import threading
 import time
 from pathlib import Path
@@ -245,19 +247,30 @@ class MainWindow(QMainWindow):
         self.inference_worker.start()
         self.health_worker.start()
 
-        # Exactly 2 persistent QTimers in __init__: ui_timer (33ms) & status_timer (500ms)
+        # Exactly 2 persistent QTimers in __init__: ui_timer (33ms) & status_timer (1000ms)
         self.ui_timer = QTimer(self)
         self.ui_timer.setInterval(self.config.ui_timer_interval_ms)
         self.ui_timer.timeout.connect(self._on_frame_tick)
         self.ui_timer.start()
 
         self.status_timer = QTimer(self)
-        self.status_timer.setInterval(500)
+        self.status_timer.setInterval(1000)
         self.status_timer.timeout.connect(self._on_status_tick)
         self.status_timer.start()
 
+    @staticmethod
+    def get_win_user_handle_count() -> Optional[int]:
+        """Return active Windows USER handle count via GetGuiResources(GR_USEROBJECTS=1)."""
+        if sys.platform != "win32":
+            return None
+        try:
+            proc = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]
+            return int(ctypes.windll.user32.GetGuiResources(proc, 1))  # type: ignore[attr-defined]
+        except Exception:
+            return None
+
     def _build_ui(self) -> None:
-        central = QWidget()
+        central = QWidget(self)
         central.setStyleSheet(
             'background: #0D0E11; font-family: -apple-system, "SF Pro Text", "Segoe UI", Inter, sans-serif;'
         )
@@ -508,7 +521,17 @@ class MainWindow(QMainWindow):
         self.canvas.set_manual_active(ds_active and not self._is_tracking)
 
     def _on_status_tick(self) -> None:
-        """500 ms timer: update device status dots, alerts, and telemetry labels."""
+        """1000 ms timer: update device status dots, alerts, telemetry, and Win USER handles."""
+        user_handles = self.get_win_user_handle_count()
+        if user_handles is not None:
+            print(f"[WIN-HANDLES] USER: {user_handles}")
+            if user_handles > 200:
+                print(
+                    f"[WIN-HANDLES] HIGH (>200): step={self._step} "
+                    f"mode={self._flight_mode} tracking={self._is_tracking} "
+                    f"demo={self.scrcpy.is_demo_mode}"
+                )
+
         lx, ly, rx, ry, ds_active = self.dualsense.get_latest_sticks()
         self.wizard.set_dualsense_telemetry(lx, ly, rx, ry, ds_active)
         if ds_active and not self._is_tracking:
