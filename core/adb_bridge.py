@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import atexit
 import re
+import shutil
 import subprocess
+import sys
 import threading
 from typing import Optional, Tuple
+
+
+def _win_no_window_flags() -> int:
+    """Return CREATE_NO_WINDOW on Windows to suppress CMD flash, 0 elsewhere."""
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
 
 
 class ADBBridge:
@@ -53,6 +62,10 @@ class ADBBridge:
     # Connection & Device Inspection
     # ------------------------------------------------------------------
     @staticmethod
+    def is_adb_installed() -> bool:
+        return shutil.which("adb") is not None
+
+    @staticmethod
     def get_device_state() -> str:
         """Return 'device', 'unauthorized', or 'none' from `adb devices`."""
         try:
@@ -60,8 +73,11 @@ class ADBBridge:
                 ["adb", "devices"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=2.0,
                 check=False,
+                creationflags=_win_no_window_flags(),
             )
         except (FileNotFoundError, subprocess.SubprocessError):
             return "none"
@@ -88,8 +104,11 @@ class ADBBridge:
                 ["adb", "shell", "wm", "size"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=2.0,
                 check=False,
+                creationflags=_win_no_window_flags(),
             )
         except (FileNotFoundError, subprocess.SubprocessError):
             return None
@@ -151,8 +170,11 @@ class ADBBridge:
                 ["adb", "shell", "getevent", "-pl"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3.0,
                 check=False,
+                creationflags=_win_no_window_flags(),
             )
         except (FileNotFoundError, subprocess.SubprocessError):
             return None
@@ -236,7 +258,10 @@ class ADBBridge:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
+                creationflags=_win_no_window_flags(),
             )
             return True
         except (FileNotFoundError, subprocess.SubprocessError):

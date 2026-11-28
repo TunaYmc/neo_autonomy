@@ -90,10 +90,13 @@ class VisionTracker:
             self.load_model()
 
     @staticmethod
-    def _select_device() -> str:
-        """Use Apple Silicon MPS when available, otherwise fall back to CPU."""
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+    def _select_device(torch_module=None) -> str:
+        """Select compute device: mps (Apple Silicon) -> cuda (NVIDIA) -> cpu."""
+        tm = torch if torch_module is None else torch_module
+        if hasattr(tm.backends, "mps") and tm.backends.mps.is_available():
             return "mps"
+        if hasattr(tm, "cuda") and tm.cuda.is_available():
+            return "cuda"
         return "cpu"
 
     def load_model(self) -> None:

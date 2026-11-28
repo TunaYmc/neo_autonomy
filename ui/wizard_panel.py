@@ -21,7 +21,7 @@ from core.health_guard import Alert
 
 _PANEL_QSS = """
 QWidget {
-    font-family: -apple-system, "SF Pro Text", "Inter", sans-serif;
+    font-family: -apple-system, "SF Pro Text", "Segoe UI", Inter, sans-serif;
     color: #F5F5F7;
 }
 QFrame#BentoCard {
@@ -75,7 +75,7 @@ QPushButton#StepStepBtn {
     color: #F5F5F7;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 5px;
-    font-family: "Menlo", monospace;
+    font-family: Menlo, Consolas, "JetBrains Mono", monospace;
     font-size: 12px;
     font-weight: 600;
 }
@@ -150,7 +150,7 @@ class WizardPanel(QWidget):
         self.dot_phone = self._make_dot_item(dots_row, "Telefon")
         self.dot_ds = self._make_dot_item(dots_row, "DualSense")
         self.dot_orient = self._make_dot_item(dots_row, "Yatay")
-        self.dot_compute = self._make_dot_item(dots_row, "MPS")
+        self.dot_compute, self.lbl_compute = self._make_dot_item_with_label(dots_row, "GPU")
         dots_row.addStretch(1)
         s_layout.addLayout(dots_row)
 
@@ -239,7 +239,9 @@ class WizardPanel(QWidget):
         oc_l.addWidget(self.orbit_right_btn)
 
         self.orbit_speed_lbl = QLabel("25%")
-        self.orbit_speed_lbl.setStyleSheet("font-family: Menlo, monospace; font-size: 11px; border: none;")
+        self.orbit_speed_lbl.setStyleSheet(
+            'font-family: Menlo, Consolas, "JetBrains Mono", monospace; font-size: 11px; border: none;'
+        )
         self.orbit_speed_slider = QSlider(Qt.Orientation.Horizontal)
         self.orbit_speed_slider.setRange(
             int(self.config.orbit_min_speed_pct * 100),
@@ -339,7 +341,9 @@ class WizardPanel(QWidget):
         return btn
 
     @staticmethod
-    def _make_dot_item(parent_layout: QHBoxLayout, text: str) -> QLabel:
+    def _make_dot_item_with_label(
+        parent_layout: QHBoxLayout, text: str
+    ) -> tuple[QLabel, QLabel]:
         dot = QLabel()
         dot.setFixedSize(8, 8)
         dot.setStyleSheet("background: #52525B; border-radius: 4px; border: none;")
@@ -347,6 +351,11 @@ class WizardPanel(QWidget):
         lbl.setStyleSheet("font-size: 11px; color: #A1A1AA; border: none;")
         parent_layout.addWidget(dot)
         parent_layout.addWidget(lbl)
+        return dot, lbl
+
+    @staticmethod
+    def _make_dot_item(parent_layout: QHBoxLayout, text: str) -> QLabel:
+        dot, _ = WizardPanel._make_dot_item_with_label(parent_layout, text)
         return dot
 
     def _add_radius_stepper(
@@ -358,7 +367,7 @@ class WizardPanel(QWidget):
         lbl.setStyleSheet("font-size: 11.5px; color: #E4E4E7; border: none;")
         val_lbl = QLabel(f"{init_px} px")
         val_lbl.setStyleSheet(
-            "font-family: Menlo, monospace; font-size: 11.5px; color: #A1A1AA; border: none;"
+            'font-family: Menlo, Consolas, "JetBrains Mono", monospace; font-size: 11.5px; color: #A1A1AA; border: none;'
         )
         minus_btn = QPushButton("-")
         minus_btn.setObjectName("StepStepBtn")
@@ -384,7 +393,9 @@ class WizardPanel(QWidget):
         title = QLabel(name)
         title.setStyleSheet("font-size: 11px; color: #A1A1AA; border: none;")
         val = QLabel(f"{init_v}{suffix}")
-        val.setStyleSheet("font-family: Menlo, monospace; font-size: 11px; color: #F5F5F7; border: none;")
+        val.setStyleSheet(
+            'font-family: Menlo, Consolas, "JetBrains Mono", monospace; font-size: 11px; color: #F5F5F7; border: none;'
+        )
         row.addWidget(title)
         row.addStretch(1)
         row.addWidget(val)
@@ -401,12 +412,18 @@ class WizardPanel(QWidget):
     # Public State Updaters
     # ------------------------------------------------------------------
     def set_status_dots(
-        self, phone_ok: bool, dualsense_ok: bool, landscape_ok: bool, mps_ok: bool
+        self,
+        phone_ok: bool,
+        dualsense_ok: bool,
+        landscape_ok: bool,
+        compute_device: str,
     ) -> None:
         self._set_dot(self.dot_phone, "#30D158" if phone_ok else "#FF453A")
         self._set_dot(self.dot_ds, "#30D158" if dualsense_ok else "#FF453A")
         self._set_dot(self.dot_orient, "#30D158" if landscape_ok else "#FF9F0A")
-        self._set_dot(self.dot_compute, "#30D158" if mps_ok else "#FF9F0A")
+        dev_upper = compute_device.upper()
+        self.lbl_compute.setText(dev_upper)
+        self._set_dot(self.dot_compute, "#30D158" if dev_upper in ("MPS", "CUDA") else "#FF9F0A")
 
     @staticmethod
     def _set_dot(dot: QLabel, color_hex: str) -> None:

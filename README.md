@@ -1,14 +1,14 @@
 # DJI Neo 1 — Akıllı Uçuş Rehberi ve Otonom Takip Komuta Merkezi (`neo_autonomy`)
 
-**DJI Neo 1** dronunu **MacBook Air M4** (Apple Silicon `mps`) ve **Nothing Phone 3** üzerinden otonom araç takibine (Mod A: önden/arkadan takip) geçiren, sahadaki kullanıcıyı adım adım sesli ve görsel olarak yönlendiren masaüstü komuta merkezidir.
+**DJI Neo 1** dronunu **macOS (Apple Silicon `mps`)** veya **Windows 10/11 (`cuda` / `cpu`)** üzerinden **Nothing Phone 3** ve **Sony DualSense** ile otonom araç takibine (`FOLLOW`, `CIRCLE` ve `MANUAL` modları) geçiren masaüstü komuta merkezidir.
 
 > **Önemli Not:** İlk çalıştırmada `ultralytics` kütüphanesi `yolov8n.pt` model ağırlığını (~6 MB) internetten otomatik olarak indirecektir. İlk açılışı internet bağlantısı varken yapın; sonrasında sahada tamamen çevrimdışı çalışır.
 
 ---
 
-## 1. MacBook Air M4 Kurulumu (Homebrew + Python)
+## 1. macOS (Apple Silicon) Kurulumu
 
-MacBook Air M4 üzerinde Terminal'i açın ve aşağıdaki komutları sırayla çalıştırın:
+Terminal'i açın ve aşağıdaki komutları çalıştırın:
 
 ```bash
 # 1. Sistem bağımlılıklarını (scrcpy ve adb) kurun
@@ -31,21 +31,47 @@ python main.py
 
 ---
 
-## 2. Nothing Phone 3 Hazırlığı
+## 2. Windows 10 / 11 (PowerShell) Kurulumu
+
+PowerShell'i açın ve aşağıdaki komutları çalıştırın:
+
+```powershell
+# 1. Sistem bağımlılıklarını (scrcpy + adb dahil) kurun
+winget install Genymobile.scrcpy
+# (Alternatif olarak scrcpy klasörünü indirip içindeki adb.exe ve scrcpy.exe yolunu PATH'e ekleyin)
+
+# 2. Proje klasörüne girin
+cd neo_autonomy
+
+# 3. Python sanal ortamı oluşturun ve etkinleştirin
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+
+# 4. Gerekli Python paketlerini yükleyin
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+
+# 5. Uygulamayı başlatın
+python main.py
+```
+
+*(NVIDIA GPU'lu Windows sistemlerde CUDA hızlandırması için `torch` paketinin CUDA uyumlu sürümünü kurabilirsiniz; aksi halde sistem otomatik `CPU` ile devam eder.)*
+
+---
+
+## 3. Nothing Phone 3 Hazırlığı
 
 1. **Ayarlar → Telefon Hakkında** bölümüne girin ve **Derleme Numarası** üzerine 7 kez dokunarak *Geliştirici Seçenekleri*'ni açın.
 2. **Ayarlar → Sistem → Geliştirici Seçenekleri** altında:
    - **USB Hata Ayıklama (USB Debugging)** seçeneğini açın.
    - **Uyanık Kal (Stay Awake)** seçeneğini açın (şarjdayken ekran kapanmaz).
-3. Telefonu USB-C kablosu ile MacBook'a bağlayın ve ekranda çıkan **"USB Hata Ayıklamaya İzin Ver"** penceresinde *"Bu bilgisayardan her zaman izin ver"* kutusunu işaretleyip **İzin Ver**'e dokunun.
+3. Telefonu USB-C kablosu ile bilgisayara bağlayın ve ekranda çıkan **"USB Hata Ayıklamaya İzin Ver"** penceresinde *"Bu bilgisayardan her zaman izin ver"* kutusunu işaretleyip **İzin Ver**'e dokunun.
 
 ---
 
-## 3. Saha Kullanım Akışı (4 Adımlı Sihirbaz)
+## 4. Saha Kullanım Akışı
 
-1. **Adım 1 — Donanım Bağlantısı:** Nothing Phone 3'ü USB-C ile, Sony DualSense kontrolcüsünü Bluetooth veya USB ile MacBook'a bağlayın. Her iki rozet yeşil olduğunda sistem otomatik Adım 2'ye geçer. *(Telefon bağlı değilken Follow veya Circle modunu test etmek için üst çubuktaki **Demo Modu (Video / Görsel Aç)** butonundan `.mp4/.mov` video veya `.jpg/.png` görsel seçebilirsiniz.)*
-2. **Adım 2 — Sağ Joystick Kalibrasyonu:** Telefonu yatay tutarak **DJI Fly** uygulamasını açın. Sol video ekranında sağ alt köşede görünen kesikli **Hayalet Joystick** rehberinin içindeki sanal sağ joystick merkezine bir kez tıklayın.
-3. **Adım 3 — Kalkış ve Hedef Kilidi:** DualSense ile dronu 3-4 metre yüksekliğe kaldırın, ardından ekranda takip edilecek arabanın üzerine tıklayın.
-4. **Adım 4 — Otonom Takip:** `SPACE` tuşuna basın veya **OTONOM TAKİBİ BAŞLAT** butonuna tıklayın.
-   - **Acil Müdahale (0 ms):** DualSense analog çubuklarından herhangi birine dokunduğunuz anda otonom sistem kesilir ve kontrol tamamen size geçer.
-   - **Acil Hover:** `ESC` tuşuna veya alttaki kırmızı **ACİL DURDUR / HAVADA SABİT KAL** butonuna basın.
+1. **Adım 1 — Bağlantı:** Nothing Phone 3'ü USB-C ile, DualSense'i Bluetooth veya USB ile bağlayın. *(Telefon bağlı değilken test için üst çubuktaki **Demo Video (.mp4)** butonunu kullanabilirsiniz.)*
+2. **Adım 2 — Kalibrasyon:** Video üzerinde Sol/Sağ sanal joystick merkezlerine tıklayın ve fare tekerleği (veya sağ paneldeki `-/+` butonları) ile daire çapını (`40px - 220px`) DJI Fly joystickleriyle eşleyin. Kalibrasyon `calibration_profile.json` dosyasına kaydedilir.
+3. **Adım 3 — Hedef Kilidi:** DualSense ile dronu 3-4 metre yüksekliğe kaldırın, ardından ekranda takip edilecek arabanın üzerine tıklayın.
+4. **Adım 4 — Otonom Takip (`Follow` / `Circle`):** `SPACE` tuşuna basın. DualSense çubuklarına dokunduğunuz anda kontrol 0 ms gecikmeyle size geçer; `ESC` acil hover tetikler.

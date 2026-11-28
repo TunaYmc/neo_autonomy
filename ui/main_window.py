@@ -36,7 +36,7 @@ class AutonomyWorker(QThread):
     """Background worker running capture -> YOLO+ByteTrack -> PD -> ADB at up to 60 FPS."""
 
     frame_ready = Signal(object, list, object, object, float, float)
-    hardware_status = Signal(bool, bool, bool, bool, bool)  # phone, ds, demo, landscape, mps
+    hardware_status = Signal(bool, bool, bool, bool, str)  # phone, ds, demo, landscape, device
     health_alert = Signal(object)
     target_lost_triggered = Signal()
     freeze_triggered = Signal(object)
@@ -201,9 +201,8 @@ class AutonomyWorker(QThread):
                     if self._last_frame_w > 0
                     else True
                 )
-                mps_ok = self.tracker.device == "mps"
                 self.hardware_status.emit(
-                    phone_ok or demo_mode, ds_ok, demo_mode, landscape_ok, mps_ok
+                    phone_ok or demo_mode, ds_ok, demo_mode, landscape_ok, self.tracker.device
                 )
 
                 alert = self.health.evaluate_device_health(
@@ -286,7 +285,7 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget()
         central.setStyleSheet(
-            "background: #0D0E11; font-family: -apple-system, 'SF Pro Text', 'Inter', sans-serif;"
+            'background: #0D0E11; font-family: -apple-system, "SF Pro Text", "Segoe UI", Inter, sans-serif;'
         )
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
@@ -317,11 +316,11 @@ class MainWindow(QMainWindow):
 
         self.fps_lbl = QLabel("0.0 FPS")
         self.fps_lbl.setStyleSheet(
-            "font-family: Menlo, monospace; color: #A1A1AA; font-size: 12px;"
+            'font-family: Menlo, Consolas, "JetBrains Mono", monospace; color: #A1A1AA; font-size: 12px;'
         )
         self.latency_lbl = QLabel("0.0 ms")
         self.latency_lbl.setStyleSheet(
-            "font-family: Menlo, monospace; color: #A1A1AA; font-size: 12px;"
+            'font-family: Menlo, Consolas, "JetBrains Mono", monospace; color: #A1A1AA; font-size: 12px;'
         )
         top_bar.addWidget(self.fps_lbl)
         top_bar.addWidget(self.latency_lbl)
@@ -459,9 +458,9 @@ class MainWindow(QMainWindow):
         ds_ok: bool,
         demo_mode: bool,
         landscape_ok: bool,
-        mps_ok: bool,
+        compute_device: str,
     ) -> None:
-        self.wizard.set_status_dots(phone_ok, ds_ok, landscape_ok, mps_ok)
+        self.wizard.set_status_dots(phone_ok, ds_ok, landscape_ok, compute_device)
 
         if phone_ok and not self._phone_announced and not demo_mode:
             self._phone_announced = True

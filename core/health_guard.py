@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from typing import Optional
 
 from config import AppConfig
+
+
+def _win_no_window_flags() -> int:
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,23 @@ class HealthGuard:
         return None
 
     @staticmethod
+    def check_cli_tools() -> Optional[Alert]:
+        """Verify `adb` and `scrcpy` exist on PATH and show OS-specific install help."""
+        missing = [t for t in ("adb", "scrcpy") if shutil.which(t) is None]
+        if not missing:
+            return None
+        cmd = (
+            "brew install scrcpy android-platform-tools"
+            if sys.platform == "darwin"
+            else "winget install Genymobile.scrcpy"
+        )
+        return Alert(
+            severity="critical",
+            title=f"Eksik Sistem Aracı ({', '.join(missing)})",
+            instruction=f"Lütfen kurulum yapın: {cmd}",
+        )
+
+    @staticmethod
     def is_screen_locked() -> bool:
         """Query `adb shell dumpsys power` to detect if phone screen is off/locked."""
         try:
@@ -145,8 +170,11 @@ class HealthGuard:
                 ["adb", "shell", "dumpsys", "power"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=2.0,
                 check=False,
+                creationflags=_win_no_window_flags(),
             )
         except (FileNotFoundError, subprocess.SubprocessError):
             return False
@@ -168,8 +196,11 @@ class HealthGuard:
                 ["adb", "shell", "dumpsys", "battery"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=2.0,
                 check=False,
+                creationflags=_win_no_window_flags(),
             )
         except (FileNotFoundError, subprocess.SubprocessError):
             return None
@@ -197,6 +228,10 @@ class HealthGuard:
                 title="Demo Video Modu Aktif",
                 instruction="Sistem sağlıklı. Demo video üzerinden test edebilirsiniz.",
             )
+
+        tools_alert = self.check_cli_tools()
+        if tools_alert:
+            return tools_alert
 
         if device_state == "none":
             if is_flying:

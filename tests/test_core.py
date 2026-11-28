@@ -33,11 +33,34 @@ if "pygame" not in sys.modules:
     sys.modules["pygame"] = fake_pygame
 ds_mod = _load_module("core_dualsense_guard", "core/dualsense_guard.py")
 
+if "cv2" not in sys.modules:
+    sys.modules["cv2"] = types.ModuleType("cv2")
+if "mss" not in sys.modules:
+    fake_mss = types.ModuleType("mss")
+    fake_mss.mss = object
+    sys.modules["mss"] = fake_mss
+if "numpy" not in sys.modules:
+    sys.modules["numpy"] = types.ModuleType("numpy")
+scrcpy_mod = _load_module("core_scrcpy_manager", "core/scrcpy_manager.py")
+
+if "torch" not in sys.modules:
+    fake_torch = types.ModuleType("torch")
+    fake_torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    sys.modules["torch"] = fake_torch
+if "ultralytics" not in sys.modules:
+    fake_ultra = types.ModuleType("ultralytics")
+    fake_ultra.YOLO = object
+    sys.modules["ultralytics"] = fake_ultra
+vision_mod = _load_module("core_vision_tracker", "core/vision_tracker.py")
+
 AppConfig = config_mod.AppConfig
 ADBBridge = adb_mod.ADBBridge
 HealthGuard = health_mod.HealthGuard
 PDController = pd_mod.PDController
 DualSenseGuard = ds_mod.DualSenseGuard
+compute_client_bounds = scrcpy_mod.compute_client_bounds
+VisionTracker = vision_mod.VisionTracker
 
 
 class TestPDController(unittest.TestCase):
@@ -257,6 +280,32 @@ class TestDualSenseManualPassthrough(unittest.TestCase):
         self.assertTrue(ov)
         self.assertTrue(active)
         self.assertEqual(axes, (0.0, -0.60, 0.40, 0.0))
+
+
+class TestCrossPlatformHelpers(unittest.TestCase):
+    def test_windows_client_to_screen_bounds_excludes_titlebar(self) -> None:
+        # Simulate GetClientRect (0, 0, 1280, 576) + ClientToScreen (120, 88)
+        bounds = compute_client_bounds(0, 0, 1280, 576, 120, 88)
+        self.assertEqual(bounds, {"left": 120, "top": 88, "width": 1280, "height": 576})
+        # Minimized/tiny window rejected
+        self.assertIsNone(compute_client_bounds(0, 0, 20, 20, 0, 0))
+
+    def test_device_selection_priority_mps_cuda_cpu(self) -> None:
+        mps_torch = types.SimpleNamespace(
+            backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: True)),
+            cuda=types.SimpleNamespace(is_available=lambda: True),
+        )
+        cuda_torch = types.SimpleNamespace(
+            backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False)),
+            cuda=types.SimpleNamespace(is_available=lambda: True),
+        )
+        cpu_torch = types.SimpleNamespace(
+            backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False)),
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+        )
+        self.assertEqual(VisionTracker._select_device(mps_torch), "mps")
+        self.assertEqual(VisionTracker._select_device(cuda_torch), "cuda")
+        self.assertEqual(VisionTracker._select_device(cpu_torch), "cpu")
 
 
 if __name__ == "__main__":

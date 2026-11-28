@@ -5,4 +5,6 @@ opencv-python>=4.9.0
 numpy>=1.26.0
 mss>=9.0.1
 pygame>=2.5.2
+lap>=0.5.12
 pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
+pyttsx3>=2.90; sys_platform == "win32"
