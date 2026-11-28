@@ -379,7 +379,7 @@ class ScrcpyManager:
                 return ""
 
             def _collect_scrcpy_pids(root_pid: int) -> Tuple[set[int], Dict[int, str]]:
-                """Return descendant PIDs of root_pid plus any scrcpy* PIDs via Toolhelp32."""
+                """Return root_pid plus any scrcpy* PIDs via Toolhelp32 (avoids recycled PPID false matches)."""
                 pids: set[int] = {root_pid} if root_pid > 0 else set()
                 exe_map: Dict[int, str] = {}
 
@@ -421,34 +421,26 @@ class ScrcpyManager:
                 try:
                     pe = _PROCESSENTRY32W()
                     pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-                    children: list[Tuple[int, int]] = []
                     if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
                         while True:
                             p = int(pe.th32ProcessID)
-                            pp = int(pe.th32ParentProcessID)
                             exe_name = (pe.szExeFile or "").lower()
                             exe_map[p] = exe_name
                             if exe_name.startswith("scrcpy"):
                                 pids.add(p)
-                            children.append((p, pp))
                             if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
                                 break
-                    changed = True
-                    while changed:
-                        changed = False
-                        for p, pp in children:
-                            if pp in pids and p not in pids:
-                                pids.add(p)
-                                changed = True
                 finally:
                     kernel32.CloseHandle(snap)
                 return pids, exe_map
 
-            # 1. Fast-path: direct FindWindowW by exact window title
+            # 1. Fast-path: direct FindWindowW by exact window title (must be visible)
             hwnd = user32.FindWindowW(None, self.window_title)
+            if hwnd and not user32.IsWindowVisible(hwnd):
+                hwnd = None
 
-            # 2. Fallback: EnumWindows by Toolhelp32 scrcpy* / descendant PID / title,
-            #    then large (>=200x200) SDL* window (excluding own Python PID)
+            # 2. Fallback: EnumWindows for visible scrcpy* / target PID / title,
+            #    then visible large (>=200x200) SDL* window (excluding own Python PID)
             enum_visited = 0
             diag_candidates: list[str] = []
             diag_large_windows: list[str] = []
@@ -469,6 +461,8 @@ class ScrcpyManager:
                     nonlocal found_hwnd, sdl_fallback_hwnd, sdl_fallback_info, matched_info, enum_visited
                     enum_visited += 1
                     try:
+                        if not user32.IsWindowVisible(hwnd_val):
+                            return True
                         pid_c = wintypes.DWORD(0)
                         user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
                         pid = int(pid_c.value)
@@ -498,7 +492,7 @@ class ScrcpyManager:
                             info = (
                                 f"hwnd={hwnd_val} pid={pid} exe={proc_name or '?'} "
                                 f"cls={cls_name or '?'} title={win_title!r} "
-                                f"rect={cw}x{ch} vis={bool(user32.IsWindowVisible(hwnd_val))}"
+                                f"rect={cw}x{ch} vis=True"
                             )
                             diag_candidates.append(info)
                             if is_scrcpy_match and ok_rect and cw > 50 and ch > 50:
