@@ -445,6 +445,9 @@ class WizardPanel(QWidget):
 
     @staticmethod
     def _set_dot(dot: QLabel, color_hex: str) -> None:
+        if dot.property("dotColor") == color_hex:
+            return
+        dot.setProperty("dotColor", color_hex)
         dot.setStyleSheet(f"background: {color_hex}; border-radius: 4px; border: none;")
 
     def set_alert(self, alert: Alert) -> None:
@@ -467,9 +470,11 @@ class WizardPanel(QWidget):
         self, lx: float, ly: float, rx: float, ry: float, is_active: bool
     ) -> None:
         color = "#0A84FF" if is_active else "#71717A"
-        self.ds_telemetry_lbl.setStyleSheet(
-            f'font-family: Menlo, Consolas, "JetBrains Mono", monospace; font-size: 11px; color: {color}; border: none;'
-        )
+        if self.ds_telemetry_lbl.property("telColor") != color:
+            self.ds_telemetry_lbl.setProperty("telColor", color)
+            self.ds_telemetry_lbl.setStyleSheet(
+                f'font-family: Menlo, Consolas, "JetBrains Mono", monospace; font-size: 11px; color: {color}; border: none;'
+            )
         self.ds_telemetry_lbl.setText(
             f"DS4/DS5: L({lx:+.2f}, {ly:+.2f}) R({rx:+.2f}, {ry:+.2f})"
         )

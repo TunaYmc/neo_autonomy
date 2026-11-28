@@ -139,8 +139,7 @@ class DualSenseGuard:
             pass
 
     def _init_joystick(self) -> None:
-        if not pygame.get_init():
-            pygame.init()
+        # Initialize only pygame.joystick (never pygame.init/display) to avoid creating SDL2 HWNDs on Windows
         if not pygame.joystick.get_init():
             pygame.joystick.init()
 

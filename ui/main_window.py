@@ -242,11 +242,16 @@ class MainWindow(QMainWindow):
         self.inference_worker.start()
         self.health_worker.start()
 
-        # Single reusable 33 ms (~30 FPS) QTimer created once in __init__
-        self._frame_timer = QTimer(self)
-        self._frame_timer.setInterval(self.config.ui_timer_interval_ms)
-        self._frame_timer.timeout.connect(self._on_frame_tick)
-        self._frame_timer.start()
+        # Exactly 2 persistent QTimers in __init__: ui_timer (33ms) & status_timer (500ms)
+        self.ui_timer = QTimer(self)
+        self.ui_timer.setInterval(self.config.ui_timer_interval_ms)
+        self.ui_timer.timeout.connect(self._on_frame_tick)
+        self.ui_timer.start()
+
+        self.status_timer = QTimer(self)
+        self.status_timer.setInterval(500)
+        self.status_timer.timeout.connect(self._on_status_tick)
+        self.status_timer.start()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -479,19 +484,25 @@ class MainWindow(QMainWindow):
             if freeze_alert is not None and self._is_tracking:
                 self._on_freeze_alert(freeze_alert)
 
-        # Poll DualSense override & live stick HUD on the main 33ms thread (zero cross-thread Qt signals)
+        # Poll DualSense override & live stick HUD on the main 33ms thread
         if self.dualsense.consume_override_event():
             self._on_dualsense_override()
         lx, ly, rx, ry, ds_active = self.dualsense.get_latest_sticks()
         self.canvas.set_manual_sticks(lx, ly, rx, ry)
         self.canvas.set_manual_active(ds_active and not self._is_tracking)
+
+    def _on_status_tick(self) -> None:
+        """500 ms timer: update device status dots, alerts, and telemetry labels."""
+        lx, ly, rx, ry, ds_active = self.dualsense.get_latest_sticks()
         self.wizard.set_dualsense_telemetry(lx, ly, rx, ry, ds_active)
         if ds_active and not self._is_tracking:
             self.wizard.set_manual_flight_active(True)
 
-        # Sync latest 1 Hz health status without blocking
         self.health_worker.set_context(
-            demo_mode, self._is_tracking, self._last_frame_w, self._last_frame_h
+            self.scrcpy.is_demo_mode,
+            self._is_tracking,
+            self._last_frame_w,
+            self._last_frame_h,
         )
         (phone_ok, ds_ok, is_demo, landscape_ok, compute_dev), alert = (
             self.health_worker.get_latest()
@@ -516,18 +527,24 @@ class MainWindow(QMainWindow):
         self.wizard.set_step(step)
 
     def _on_open_demo_video(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Demo Video Seç (.mp4 / .mov)",
-            "",
-            "Video Dosyaları (*.mp4 *.mov *.avi);;Tüm Dosyalar (*)",
-        )
-        if not file_path:
-            return
-        if self.scrcpy.start_demo_video(file_path):
-            self.canvas.set_critical_overlay("")
-            if self._step == 1:
-                self._set_step(3 if self._joystick_center is not None else 2)
+        self.ui_timer.stop()
+        self.status_timer.stop()
+        try:
+            file_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Demo Video Seç (.mp4 / .mov)",
+                "",
+                "Video Dosyaları (*.mp4 *.mov *.avi);;Tüm Dosyalar (*)",
+            )
+            if not file_path:
+                return
+            if self.scrcpy.start_demo_video(file_path):
+                self.canvas.set_critical_overlay("")
+                if self._step == 1:
+                    self._set_step(3 if self._joystick_center is not None else 2)
+        finally:
+            self.ui_timer.start()
+            self.status_timer.start()
 
     def _on_calibrate_side_requested(self, side: str) -> None:
         self._calibrating_side = side or None
@@ -709,7 +726,8 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
-        self._frame_timer.stop()
+        self.ui_timer.stop()
+        self.status_timer.stop()
         self._save_calibration_profile()
         self.inference_worker.stop()
         self.health_worker.stop()
