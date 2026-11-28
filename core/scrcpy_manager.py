@@ -6,6 +6,7 @@ import ctypes
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -70,6 +71,7 @@ class ScrcpyManager:
         self._logged_step2: bool = False
         self._logged_step3: bool = False
         self._logged_err: bool = False
+        self._tried_minimal_fallback: bool = False
         self._last_hwnd: Optional[int] = None
 
         self._demo_mode: bool = False
@@ -94,7 +96,45 @@ class ScrcpyManager:
     def demo_path(self) -> Optional[str]:
         return self._demo_path
 
-    def start_live_scrcpy(self) -> bool:
+    def _spawn_scrcpy(self, cmd: list[str]) -> bool:
+        try:
+            # Do NOT pass CREATE_NO_WINDOW to scrcpy itself: on Windows it can interfere with SDL2/GUI
+            self._scrcpy_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            print(f"[SCRCPY-STEP 1] Surec baslatildi (PID: {self._scrcpy_proc.pid})")
+            threading.Thread(
+                target=self._drain_pipe,
+                args=(self._scrcpy_proc.stderr, "[SCRCPY-ERR]"),
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._drain_pipe,
+                args=(self._scrcpy_proc.stdout, "[SCRCPY-OUT]"),
+                daemon=True,
+            ).start()
+            return True
+        except (FileNotFoundError, subprocess.SubprocessError) as exc:
+            print(f"[SCRCPY-ERR] Baslatma hatasi: {exc}")
+            self._scrcpy_proc = None
+            return False
+
+    @staticmethod
+    def _drain_pipe(pipe, prefix: str) -> None:
+        if pipe is None:
+            return
+        try:
+            for raw_line in iter(pipe.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    print(f"{prefix} {line}")
+        except Exception:
+            pass
+
+    def start_live_scrcpy(self, minimal: bool = False) -> bool:
         """Launch `scrcpy` subprocess with fixed window title and borderless bounds."""
         self.stop_demo_video()
         if self._scrcpy_proc is not None and self._scrcpy_proc.poll() is None:
@@ -105,30 +145,29 @@ class ScrcpyManager:
         self._logged_err = False
         self._last_hwnd = None
 
-        cmd = [
-            "scrcpy",
-            f"--window-title={self.window_title}",
-            f"--max-size={self.max_size}",
-            "--max-fps=30",
-            "--no-audio",
-            "--window-borderless",
-            "--window-x=0",
-            "--window-y=0",
-            "--window-width=960",
-            "--window-height=432",
-        ]
-        try:
-            self._scrcpy_proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=_win_no_window_flags(),
-            )
-            print(f"[SCRCPY-STEP 1] Surec baslatildi (PID: {self._scrcpy_proc.pid})")
-            return True
-        except (FileNotFoundError, subprocess.SubprocessError):
-            self._scrcpy_proc = None
-            return False
+        exe = shutil.which("scrcpy") or "scrcpy"
+        if minimal:
+            cmd = [
+                exe,
+                "--window-title",
+                self.window_title,
+                "--max-size",
+                str(self.max_size),
+            ]
+        else:
+            cmd = [
+                exe,
+                f"--window-title={self.window_title}",
+                f"--max-size={self.max_size}",
+                "--max-fps=30",
+                "--no-audio",
+                "--window-borderless",
+                "--window-x=0",
+                "--window-y=0",
+                "--window-width=960",
+                "--window-height=432",
+            ]
+        return self._spawn_scrcpy(cmd)
 
     def stop_live_scrcpy(self) -> None:
         if self._scrcpy_proc is not None:
@@ -232,27 +271,21 @@ class ScrcpyManager:
         return None
 
     def _find_bounds_windows(self) -> Optional[Dict[str, int]]:
-        """Locate scrcpy HWND by process PID via EnumWindows + GetClientRect/ClientToScreen."""
-        if self._scrcpy_proc is None:
-            return None
-
-        if self._scrcpy_proc.poll() is not None:
+        """Locate scrcpy HWND by PID OR window title via EnumWindows."""
+        if self._scrcpy_proc is not None and self._scrcpy_proc.poll() is not None:
+            if not self._tried_minimal_fallback:
+                self._tried_minimal_fallback = True
+                print("[SCRCPY-FALLBACK] Minimal argumanlarla yeniden deneniyor...")
+                self.start_live_scrcpy(minimal=True)
+                return None
             if not self._logged_err:
                 self._logged_err = True
-                err_txt = ""
-                if self._scrcpy_proc.stderr is not None:
-                    try:
-                        err_txt = self._scrcpy_proc.stderr.read().decode(
-                            "utf-8", errors="replace"
-                        ).strip()
-                    except Exception:
-                        pass
-                print(f"[SCRCPY-ERR] {err_txt or 'scrcpy sureci kapandi'}")
+                print(f"[SCRCPY-ERR] scrcpy sureci kapandi (kod: {self._scrcpy_proc.returncode})")
             return None
 
         try:
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-            target_pid = self._scrcpy_proc.pid
+            target_pid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else -1
             found_hwnd: Optional[int] = None
 
             class _RECT(ctypes.Structure):
@@ -267,14 +300,23 @@ class ScrcpyManager:
                 _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
             WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            title_buf = ctypes.create_unicode_buffer(256)
 
             def _enum_cb(hwnd_val, _lparam):
                 nonlocal found_hwnd
+                if not user32.IsWindowVisible(hwnd_val):
+                    return True
                 pid_c = ctypes.c_ulong(0)
                 user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_c))
-                if pid_c.value == target_pid and user32.IsWindowVisible(hwnd_val):
+                user32.GetWindowTextW(hwnd_val, title_buf, 256)
+                win_title = title_buf.value or ""
+                if pid_c.value == target_pid or self.window_title in win_title:
                     r = _RECT()
-                    if user32.GetClientRect(hwnd_val, ctypes.byref(r)) and (r.right - r.left) > 100:
+                    if (
+                        user32.GetClientRect(hwnd_val, ctypes.byref(r))
+                        and (r.right - r.left) > 100
+                        and (r.bottom - r.top) > 100
+                    ):
                         found_hwnd = int(hwnd_val)
                         return False
                 return True
