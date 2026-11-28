@@ -67,6 +67,8 @@ class ScrcpyManager:
 
         self._demo_mode: bool = False
         self.is_running: bool = False
+        self.last_frame_is_stale: bool = False
+        self._last_frame_sig: Optional[np.ndarray] = None
         self._demo_cap: Optional[cv2.VideoCapture] = None
         self._demo_path: Optional[str] = None
         self._demo_fps: float = 30.0
@@ -185,12 +187,14 @@ class ScrcpyManager:
                 top = int(bounds.get("Y", 0))
                 width = int(bounds.get("Width", 0))
                 height = int(bounds.get("Height", 0))
-                if width > 50 and height > 50:
+                if width > 50 and height > 80:
+                    # Trim standard macOS titlebar (~28 pt) so captured video matches Android aspect
+                    titlebar_pt = 28
                     return {
                         "left": left,
-                        "top": top,
+                        "top": top + titlebar_pt,
                         "width": width,
-                        "height": height,
+                        "height": height - titlebar_pt,
                     }
         return None
 
@@ -251,6 +255,7 @@ class ScrcpyManager:
             print("[DEMO-LOOP] Video basa sarildi")
 
         self._last_demo_frame_ts = time.perf_counter()
+        self.last_frame_is_stale = False
         return (True, frame)
 
     def _read_scrcpy_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
@@ -265,6 +270,23 @@ class ScrcpyManager:
             raw = self._sct.grab(bounds)
             bgra = np.asarray(raw, dtype=np.uint8)
             bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+            small_gray = cv2.cvtColor(
+                cv2.resize(bgr, (64, 36), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2GRAY,
+            )
+            if self._last_frame_sig is not None:
+                diff = float(
+                    np.mean(
+                        np.abs(
+                            small_gray.astype(np.int16)
+                            - self._last_frame_sig.astype(np.int16)
+                        )
+                    )
+                )
+                self.last_frame_is_stale = diff < 0.05
+            else:
+                self.last_frame_is_stale = False
+            self._last_frame_sig = small_gray
             return (True, bgr)
         except Exception:
             return (False, None)

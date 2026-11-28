@@ -47,6 +47,7 @@ class InferenceWorker:
             detections=[], locked_target=None, target_lost=False, missing_duration_sec=0.0
         )
         self._latest_latency_ms: float = 0.0
+        self._latest_result_ts: float = 0.0
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -71,10 +72,10 @@ class InferenceWorker:
             self._pending_frame = frame
         self._wake_event.set()
 
-    def get_latest_result(self) -> Tuple[TrackResult, float]:
-        """Return latest tracking result and inference latency without blocking UI."""
+    def get_latest_result(self) -> Tuple[TrackResult, float, float]:
+        """Return (latest_result, inference_latency_ms, result_monotonic_ts)."""
         with self._lock:
-            return (self._latest_result, self._latest_latency_ms)
+            return (self._latest_result, self._latest_latency_ms, self._latest_result_ts)
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -93,9 +94,11 @@ class InferenceWorker:
             t0 = time.perf_counter()
             res = self._tracker.update(frame)
             latency_ms = (time.perf_counter() - t0) * 1000.0
+            done_ts = time.monotonic()
             with self._lock:
                 self._latest_result = res
                 self._latest_latency_ms = latency_ms
+                self._latest_result_ts = done_ts
 
 
 class HealthPollWorker:
@@ -172,6 +175,7 @@ class HealthPollWorker:
             phone_ok = dev_state == "device"
             if phone_ok:
                 self._adb.query_screen_size()
+                self._adb.query_screen_rotation()
                 if self._adb.touch_device is None:
                     self._adb.query_touch_device()
             ds_ok = self._dualsense.is_connected()
@@ -436,21 +440,39 @@ class MainWindow(QMainWindow):
         ok, frame = self.scrcpy.read_frame()
 
         if ok and frame is not None:
-            self.health.mark_frame_received()
+            if not self.scrcpy.last_frame_is_stale:
+                self.health.mark_frame_received()
+            else:
+                freeze_alert = self.health.check_frame_freeze(is_flying=self._is_tracking)
+                if freeze_alert is not None and self._is_tracking:
+                    self._on_freeze_alert(freeze_alert)
+                    return
+
             fh, fw = frame.shape[:2]
             self._last_frame_h, self._last_frame_w = fh, fw
 
             # Non-blocking submit: overwrites older unprocessed frame
             self.inference_worker.submit_frame(frame)
-            track_res, inf_ms = self.inference_worker.get_latest_result()
+            track_res, inf_ms, result_ts = self.inference_worker.get_latest_result()
 
             if self._is_tracking and track_res.target_lost:
                 self._on_target_lost()
 
+            inference_stale = (
+                result_ts > 0.0
+                and (time.monotonic() - result_ts) > self.config.inference_stale_timeout_sec
+            )
+            has_active_target = (track_res.locked_target is not None) or (
+                track_res.is_coasting
+                and track_res.smooth_cx is not None
+                and track_res.smooth_area is not None
+            )
+
             pd_out: Optional[PDOutput] = None
             if (
                 self._is_tracking
-                and track_res.locked_target is not None
+                and has_active_target
+                and not inference_stale
                 and self._joystick_center is not None
                 and self.tracker.target_area is not None
             ):
@@ -467,12 +489,12 @@ class MainWindow(QMainWindow):
                     target_cx = (
                         track_res.smooth_cx
                         if track_res.smooth_cx is not None
-                        else track_res.locked_target.cx
+                        else track_res.locked_target.cx  # type: ignore[union-attr]
                     )
                     target_area_now = (
                         track_res.smooth_area
                         if track_res.smooth_area is not None
-                        else track_res.locked_target.area
+                        else track_res.locked_target.area  # type: ignore[union-attr]
                     )
                     pd_out = self.pd.compute(
                         target_cx=target_cx,
@@ -492,17 +514,34 @@ class MainWindow(QMainWindow):
                             pd_out.left_touch_x is not None
                             and pd_out.left_touch_y is not None
                         ):
-                            self.adb.send_dual_touch(
+                            dual_ok = self.adb.send_dual_touch(
                                 (pd_out.left_touch_x, pd_out.left_touch_y),
                                 (pd_out.touch_x, pd_out.touch_y),
                                 fw,
                                 fh,
                             )
+                            if not dual_ok:
+                                # Fallback to single-touch Right Stick so drone never stalls
+                                self.adb.send_touch_move(
+                                    pd_out.touch_x, pd_out.touch_y, fw, fh
+                                )
                         else:
                             self.adb.send_touch_move(
                                 pd_out.touch_x, pd_out.touch_y, fw, fh
                             )
+            elif self._is_tracking:
+                # Immediately lift touch if inference stalled or no locked/coasting target
+                self.adb.release_touch()
 
+            coasting_pt = (
+                (track_res.smooth_cx, track_res.smooth_cy)
+                if (
+                    track_res.is_coasting
+                    and track_res.smooth_cx is not None
+                    and track_res.smooth_cy is not None
+                )
+                else None
+            )
             inst_fps = 1.0 / dt
             self._fps_smooth = (
                 inst_fps
@@ -510,7 +549,12 @@ class MainWindow(QMainWindow):
                 else (0.85 * self._fps_smooth + 0.15 * inst_fps)
             )
             self.canvas.update_frame(
-                frame, track_res.detections, track_res.locked_target, pd_out, inf_ms
+                frame,
+                track_res.detections,
+                track_res.locked_target,
+                pd_out,
+                inf_ms,
+                coasting_pt=coasting_pt,
             )
             self.fps_lbl.setText(f"{self._fps_smooth:.1f} FPS")
             self.latency_lbl.setText(f"{inf_ms:.1f} ms")
@@ -760,11 +804,14 @@ class MainWindow(QMainWindow):
 
     def _on_target_lost(self) -> None:
         self._set_tracking(False)
+        self.adb.release_touch()
+        self.pd.reset()
+        self.tracker.clear_target()
         self.wizard.set_alert(
             Alert(
                 severity="warning",
                 title="Hedef Kayboldu",
-                instruction="Hedef 0.4 sn bulunamadı. Dron sabitlendi.",
+                instruction="Hedef 1.2 sn bulunamadı. Dron sabitlendi.",
             )
         )
         self._set_step(3)

@@ -25,6 +25,7 @@ class ADBBridge:
     _DEVICE_HEADER_RE = re.compile(r"add device \d+:\s*(/dev/input/event\d+)")
     _MT_X_RE = re.compile(r"(?:ABS_MT_POSITION_X|0035)\s*:.*?max\s+(\d+)")
     _MT_Y_RE = re.compile(r"(?:ABS_MT_POSITION_Y|0036)\s*:.*?max\s+(\d+)")
+    _ROTATION_RE = re.compile(r"mCurrentRotation\s*=\s*(?:ROTATION_)?(\d+)")
 
     # Linux input event constants for sendevent multi-touch (Type A/B Protocol B)
     _EV_SYN = 0
@@ -55,6 +56,8 @@ class ADBBridge:
         # Physical device dimensions normalized into long/short edges.
         self._phys_long: Optional[int] = None
         self._phys_short: Optional[int] = None
+        # Android display rotation: 1 = ROTATION_90, 3 = ROTATION_270 (or degrees 90/270)
+        self._screen_rotation: int = 1
 
         atexit.register(self.close)
 
@@ -190,6 +193,34 @@ class ADBBridge:
         self._abs_max_x = abs_max_x
         self._abs_max_y = abs_max_y
 
+    def set_screen_rotation(self, rotation: int) -> None:
+        """Set Android landscape rotation (1/90 for ROTATION_90, 3/270 for ROTATION_270)."""
+        if rotation in (3, 270):
+            self._screen_rotation = 3
+        else:
+            self._screen_rotation = 1
+
+    def query_screen_rotation(self) -> int:
+        """Query `adb shell dumpsys display` to detect ROTATION_90 vs ROTATION_270."""
+        try:
+            res = subprocess.run(
+                ["adb", "shell", "dumpsys", "display"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+                check=False,
+                creationflags=_win_no_window_flags(),
+            )
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return self._screen_rotation
+
+        m = self._ROTATION_RE.search(res.stdout)
+        if m:
+            self.set_screen_rotation(int(m.group(1)))
+        return self._screen_rotation
+
     @property
     def touch_device(self) -> Optional[str]:
         return self._touch_device
@@ -233,10 +264,14 @@ class ADBBridge:
         nx = max(0.0, min(1.0, frame_x / float(frame_w)))
         ny = max(0.0, min(1.0, frame_y / float(frame_h)))
 
-        # Digitizer axes stay portrait while DJI Fly runs in landscape (ROTATION_90).
+        # Digitizer axes stay portrait while DJI Fly runs in landscape (ROTATION_90 or ROTATION_270).
         if frame_w >= frame_h and self._abs_max_y >= self._abs_max_x:
-            raw_x = int(round((1.0 - ny) * self._abs_max_x))
-            raw_y = int(round(nx * self._abs_max_y))
+            if self._screen_rotation == 3:
+                raw_x = int(round(ny * self._abs_max_x))
+                raw_y = int(round((1.0 - nx) * self._abs_max_y))
+            else:
+                raw_x = int(round((1.0 - ny) * self._abs_max_x))
+                raw_y = int(round(nx * self._abs_max_y))
         else:
             raw_x = int(round(nx * self._abs_max_x))
             raw_y = int(round(ny * self._abs_max_y))
@@ -278,6 +313,9 @@ class ADBBridge:
             return True
         except (BrokenPipeError, OSError):
             self._proc = None
+            # Reset touch flags so reconnection always starts with DOWN / TRACKING_ID
+            self._touch_active = False
+            self._dual_touch_active = False
             return False
 
     def send_touch_down(self, x: int, y: int) -> bool:

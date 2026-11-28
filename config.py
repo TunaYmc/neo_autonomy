@@ -19,7 +19,10 @@ class AppConfig:
     # COCO classes: 2 = car, 3 = motorcycle, 7 = truck
     yolo_classes: Tuple[int, ...] = (2, 3, 7)
     yolo_conf_threshold: float = 0.25
-    target_lost_timeout_sec: float = 0.40
+    target_lost_timeout_sec: float = 1.20
+    coasting_velocity_decay: float = 2.0
+    reid_min_distance_px: float = 140.0
+    inference_stale_timeout_sec: float = 0.40
     ema_alpha_pos: float = 0.25
     ema_alpha_area: float = 0.12
 

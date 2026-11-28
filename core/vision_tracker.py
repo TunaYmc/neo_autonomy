@@ -1,4 +1,4 @@
-"""YOLOv8n (Apple Silicon MPS / CPU) + ByteTrack vehicle detection and target lock.
+"""YOLOv8n (MPS / CUDA / CPU) + ByteTrack tracker with 1.2s Target Coasting and Auto Re-ID.
 
 Note: On first run, `ultralytics` automatically downloads `yolov8n.pt` (~6 MB)
 if it is not already cached locally.
@@ -6,7 +6,9 @@ if it is not already cached locally.
 
 from __future__ import annotations
 
+import math
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -67,7 +69,7 @@ class Detection:
 
 @dataclass
 class TrackResult:
-    """Frame tracking output including locked target, EMA-smoothed coords, and failsafe."""
+    """Frame tracking output including locked/coasting target, EMA coords, and failsafe."""
 
     detections: List[Detection]
     locked_target: Optional[Detection]
@@ -76,10 +78,12 @@ class TrackResult:
     smooth_cx: Optional[float] = None
     smooth_cy: Optional[float] = None
     smooth_area: Optional[float] = None
+    is_coasting: bool = False
+    reacquired: bool = False
 
 
 class VisionTracker:
-    """Detects vehicles with YOLOv8n + ByteTrack and manages target lock & failsafe."""
+    """Thread-safe YOLOv8n + ByteTrack tracker with occlusion coasting and Auto Re-ID."""
 
     _CLASS_NAMES = {2: "Arac", 3: "Motosiklet", 7: "Kamyon"}
 
@@ -89,18 +93,23 @@ class VisionTracker:
             torch.set_num_threads(6)
         self.device = self._select_device()
         self._model: Optional[YOLO] = None
+        self._lock = threading.Lock()
 
         self.locked_track_id: Optional[int] = None
         self.target_area: Optional[float] = None
+        self._locked_cls_id: Optional[int] = None
         self._last_seen_ts: Optional[float] = None
         self._last_detections: List[Detection] = []
+        self._last_box_w: float = 80.0
 
-        # Two-stage EMA smoothing state
+        # Two-stage EMA smoothing + velocity state for Target Coasting
         self.alpha_pos: float = self.config.ema_alpha_pos
         self.alpha_area: float = self.config.ema_alpha_area
         self._smooth_cx: Optional[float] = None
         self._smooth_cy: Optional[float] = None
         self._smooth_area: Optional[float] = None
+        self._vel_x: float = 0.0
+        self._vel_y: float = 0.0
 
         if load_model:
             self.load_model()
@@ -121,47 +130,56 @@ class VisionTracker:
             self._model = YOLO(self.config.yolo_model_path)
 
     def set_ema_alphas(self, alpha_pos: float, alpha_area: float) -> None:
-        """Update EMA smoothing factors (lower = smoother, higher = snappier)."""
-        self.alpha_pos = max(0.02, min(1.0, float(alpha_pos)))
-        self.alpha_area = max(0.02, min(1.0, float(alpha_area)))
+        with self._lock:
+            self.alpha_pos = max(0.02, min(1.0, float(alpha_pos)))
+            self.alpha_area = max(0.02, min(1.0, float(alpha_area)))
 
     def set_target_area_ratio(self, frame_w: int, frame_h: int, ratio_pct: int) -> None:
         """Update reference target_area as percentage (5..30%) of total frame area."""
-        if frame_w > 0 and frame_h > 0 and self.locked_track_id is not None:
-            clamped = max(5, min(30, int(ratio_pct)))
-            self.target_area = (frame_w * frame_h) * (clamped / 100.0)
+        with self._lock:
+            if frame_w > 0 and frame_h > 0 and self.locked_track_id is not None:
+                clamped = max(5, min(30, int(ratio_pct)))
+                self.target_area = (frame_w * frame_h) * (clamped / 100.0)
 
     def clear_target(self) -> None:
-        """Reset locked target ID, EMA state, and failsafe timer."""
-        self.locked_track_id = None
-        self.target_area = None
-        self._last_seen_ts = None
-        self._smooth_cx = None
-        self._smooth_cy = None
-        self._smooth_area = None
+        """Reset locked target ID, EMA state, velocity, and failsafe timer."""
+        with self._lock:
+            self.locked_track_id = None
+            self.target_area = None
+            self._locked_cls_id = None
+            self._last_seen_ts = None
+            self._smooth_cx = None
+            self._smooth_cy = None
+            self._smooth_area = None
+            self._vel_x = 0.0
+            self._vel_y = 0.0
 
     def select_target_at(
         self, x: float, y: float, detections: Optional[List[Detection]] = None
     ) -> Optional[Detection]:
         """Lock onto the vehicle bounding box containing (x, y)."""
-        candidates = detections if detections is not None else self._last_detections
-        hits = [
-            det
-            for det in candidates
-            if det.x1 <= x <= det.x2 and det.y1 <= y <= det.y2
-        ]
-        if not hits:
-            return None
+        with self._lock:
+            candidates = detections if detections is not None else list(self._last_detections)
+            hits = [
+                det
+                for det in candidates
+                if det.x1 <= x <= det.x2 and det.y1 <= y <= det.y2
+            ]
+            if not hits:
+                return None
 
-        # Prefer the smallest box if boxes overlap, so inner vehicles win.
-        chosen = min(hits, key=lambda d: d.area)
-        self.locked_track_id = chosen.track_id
-        self.target_area = chosen.area
-        self._smooth_cx = chosen.cx
-        self._smooth_cy = chosen.cy
-        self._smooth_area = chosen.area
-        self._last_seen_ts = time.monotonic()
-        return chosen
+            chosen = min(hits, key=lambda d: d.area)
+            self.locked_track_id = chosen.track_id
+            self.target_area = chosen.area
+            self._locked_cls_id = chosen.cls_id
+            self._last_box_w = max(20.0, chosen.width)
+            self._smooth_cx = chosen.cx
+            self._smooth_cy = chosen.cy
+            self._smooth_area = chosen.area
+            self._vel_x = 0.0
+            self._vel_y = 0.0
+            self._last_seen_ts = time.monotonic()
+            return chosen
 
     def update(self, frame: np.ndarray, now: Optional[float] = None) -> TrackResult:
         """Downscale >640px frames, run YOLOv8n (imgsz=480) + ByteTrack, and rescale boxes."""
@@ -195,11 +213,7 @@ class VisionTracker:
             xyxy_arr = boxes.xyxy.cpu().numpy() if boxes.xyxy is not None else []
             cls_arr = boxes.cls.cpu().numpy() if boxes.cls is not None else []
             conf_arr = boxes.conf.cpu().numpy() if boxes.conf is not None else []
-            id_arr = (
-                boxes.id.cpu().numpy()
-                if boxes.id is not None
-                else np.arange(len(xyxy_arr))
-            )
+            id_arr = boxes.id.cpu().numpy() if boxes.id is not None else None
 
             for i in range(len(xyxy_arr)):
                 x1, y1, x2, y2 = [float(v) for v in xyxy_arr[i]]
@@ -209,7 +223,8 @@ class VisionTracker:
                 y2 *= scale_y
                 cls_id = int(cls_arr[i])
                 conf = float(conf_arr[i])
-                track_id = int(id_arr[i])
+                # Never fabricate fake sequential IDs if tracker didn't assign one
+                track_id = int(id_arr[i]) if id_arr is not None else -1
                 detections.append(
                     Detection(
                         track_id=track_id,
@@ -225,57 +240,140 @@ class VisionTracker:
 
         return self.evaluate_detections(detections, now=now)
 
+    def _try_reid_locked(
+        self,
+        detections: List[Detection],
+        pred_cx: float,
+        pred_cy: float,
+    ) -> Optional[Detection]:
+        """Match occluded target to a new ByteTrack ID near predicted position & area."""
+        if self._smooth_area is None or self._smooth_area <= 0.0:
+            return None
+
+        max_dist = max(self._last_box_w * 1.8, self.config.reid_min_distance_px)
+        best: Optional[Detection] = None
+        best_dist = max_dist
+
+        for det in detections:
+            if det.track_id < 0:
+                continue
+            if det.cls_id not in self.config.yolo_classes:
+                continue
+            area_ratio = det.area / self._smooth_area
+            if area_ratio < 0.45 or area_ratio > 1.85:
+                continue
+            dist = math.hypot(det.cx - pred_cx, det.cy - pred_cy)
+            if dist <= best_dist:
+                best_dist = dist
+                best = det
+        return best
+
+    def _update_visible_locked(self, target: Detection, current_ts: float) -> None:
+        if self._smooth_cx is None or self._smooth_cy is None or self._smooth_area is None:
+            self._smooth_cx = target.cx
+            self._smooth_cy = target.cy
+            self._smooth_area = target.area
+            self._vel_x = 0.0
+            self._vel_y = 0.0
+        else:
+            prev_cx, prev_cy = self._smooth_cx, self._smooth_cy
+            ap, aa = self.alpha_pos, self.alpha_area
+            self._smooth_cx = ap * target.cx + (1.0 - ap) * prev_cx
+            self._smooth_cy = ap * target.cy + (1.0 - ap) * prev_cy
+            self._smooth_area = aa * target.area + (1.0 - aa) * self._smooth_area
+
+            if self._last_seen_ts is not None:
+                dt = current_ts - self._last_seen_ts
+                if 0.005 <= dt <= 1.0:
+                    inst_vx = max(-1200.0, min(1200.0, (self._smooth_cx - prev_cx) / dt))
+                    inst_vy = max(-1200.0, min(1200.0, (self._smooth_cy - prev_cy) / dt))
+                    self._vel_x = 0.35 * inst_vx + 0.65 * self._vel_x
+                    self._vel_y = 0.35 * inst_vy + 0.65 * self._vel_y
+
+        self._last_box_w = max(20.0, target.width)
+        self._locked_cls_id = target.cls_id
+        self._last_seen_ts = current_ts
+
     def evaluate_detections(
         self, detections: List[Detection], now: Optional[float] = None
     ) -> TrackResult:
-        """Match locked_track_id against detections and run 0.4s failsafe timer."""
-        self._last_detections = detections
+        """Match locked_track_id, run 1.2s Target Coasting + Auto Re-ID, or signal failsafe."""
         current_ts = time.monotonic() if now is None else now
+        with self._lock:
+            self._last_detections = detections
 
-        if self.locked_track_id is None:
+            if self.locked_track_id is None:
+                return TrackResult(
+                    detections=detections,
+                    locked_target=None,
+                    target_lost=False,
+                    missing_duration_sec=0.0,
+                )
+
+            locked_target = next(
+                (
+                    d
+                    for d in detections
+                    if d.track_id >= 0 and d.track_id == self.locked_track_id
+                ),
+                None,
+            )
+
+            if locked_target is not None:
+                self._update_visible_locked(locked_target, current_ts)
+                return TrackResult(
+                    detections=detections,
+                    locked_target=locked_target,
+                    target_lost=False,
+                    missing_duration_sec=0.0,
+                    smooth_cx=self._smooth_cx,
+                    smooth_cy=self._smooth_cy,
+                    smooth_area=self._smooth_area,
+                )
+
+            if self._last_seen_ts is None:
+                self._last_seen_ts = current_ts
+
+            missing_sec = max(0.0, current_ts - self._last_seen_ts)
+            if missing_sec >= self.config.target_lost_timeout_sec:
+                return TrackResult(
+                    detections=detections,
+                    locked_target=None,
+                    target_lost=True,
+                    missing_duration_sec=missing_sec,
+                )
+
+            # Target Coasting: extrapolate position with exponential velocity damping
+            base_cx = self._smooth_cx if self._smooth_cx is not None else 0.0
+            base_cy = self._smooth_cy if self._smooth_cy is not None else 0.0
+            decay = math.exp(-self.config.coasting_velocity_decay * missing_sec)
+            pred_cx = base_cx + (self._vel_x * missing_sec * decay)
+            pred_cy = base_cy + (self._vel_y * missing_sec * decay)
+
+            reid_match = self._try_reid_locked(detections, pred_cx, pred_cy)
+            if reid_match is not None:
+                # Re-lock onto new ByteTrack ID while preserving reference target_area
+                self.locked_track_id = reid_match.track_id
+                self._update_visible_locked(reid_match, current_ts)
+                return TrackResult(
+                    detections=detections,
+                    locked_target=reid_match,
+                    target_lost=False,
+                    missing_duration_sec=0.0,
+                    smooth_cx=self._smooth_cx,
+                    smooth_cy=self._smooth_cy,
+                    smooth_area=self._smooth_area,
+                    is_coasting=False,
+                    reacquired=True,
+                )
+
             return TrackResult(
                 detections=detections,
                 locked_target=None,
                 target_lost=False,
-                missing_duration_sec=0.0,
-            )
-
-        locked_target = next(
-            (d for d in detections if d.track_id == self.locked_track_id),
-            None,
-        )
-
-        if locked_target is not None:
-            self._last_seen_ts = current_ts
-            if self._smooth_cx is None or self._smooth_cy is None or self._smooth_area is None:
-                self._smooth_cx = locked_target.cx
-                self._smooth_cy = locked_target.cy
-                self._smooth_area = locked_target.area
-            else:
-                ap = self.alpha_pos
-                aa = self.alpha_area
-                self._smooth_cx = ap * locked_target.cx + (1.0 - ap) * self._smooth_cx
-                self._smooth_cy = ap * locked_target.cy + (1.0 - ap) * self._smooth_cy
-                self._smooth_area = aa * locked_target.area + (1.0 - aa) * self._smooth_area
-
-            return TrackResult(
-                detections=detections,
-                locked_target=locked_target,
-                target_lost=False,
-                missing_duration_sec=0.0,
-                smooth_cx=self._smooth_cx,
-                smooth_cy=self._smooth_cy,
+                missing_duration_sec=missing_sec,
+                smooth_cx=pred_cx,
+                smooth_cy=pred_cy,
                 smooth_area=self._smooth_area,
+                is_coasting=True,
             )
-
-        if self._last_seen_ts is None:
-            self._last_seen_ts = current_ts
-
-        missing_sec = current_ts - self._last_seen_ts
-        target_lost = missing_sec >= self.config.target_lost_timeout_sec
-        return TrackResult(
-            detections=detections,
-            locked_target=None,
-            target_lost=target_lost,
-            missing_duration_sec=missing_sec,
-        )

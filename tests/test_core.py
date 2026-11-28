@@ -242,6 +242,41 @@ class TestADBBridgeScaling(unittest.TestCase):
         self.assertEqual(rel_cmds.count("3 57 -1"), 2)
         self.assertIn("1 330 0", rel_cmds)
 
+    def test_rotation_270_maps_opposite_landscape(self) -> None:
+        adb = ADBBridge()
+        adb.set_touch_device("/dev/input/event2", 1000, 2000)
+        adb.set_screen_rotation(1)  # ROTATION_90
+        r90 = adb.map_frame_to_mt_raw(200.0, 100.0, 1000, 500)
+        adb.set_screen_rotation(3)  # ROTATION_270
+        r270 = adb.map_frame_to_mt_raw(200.0, 100.0, 1000, 500)
+        self.assertEqual(r90, (800, 400))
+        self.assertEqual(r270, (200, 1600))
+
+    def test_broken_pipe_resets_touch_flags(self) -> None:
+        adb = ADBBridge()
+        adb._touch_active = True
+        adb._dual_touch_active = True
+
+        class _BrokenStdin:
+            def write(self, _s: str) -> None:
+                raise BrokenPipeError()
+
+            def flush(self) -> None:
+                pass
+
+        class _FakeProc:
+            stdin = _BrokenStdin()
+
+            @staticmethod
+            def poll():
+                return None
+
+        adb._proc = _FakeProc()  # type: ignore[assignment]
+        ok = adb._write_cmd_locked("test\n")
+        self.assertFalse(ok)
+        self.assertFalse(adb._touch_active)
+        self.assertFalse(adb._dual_touch_active)
+
 
 class TestHealthGuard(unittest.TestCase):
     def setUp(self) -> None:
@@ -340,6 +375,27 @@ class TestDualSenseManualPassthrough(unittest.TestCase):
         self.assertTrue(active)
         self.assertEqual((lx, ly, rx, ry), (0.35, -0.50, 0.0, 0.0))
 
+    def test_disconnect_clears_axes_and_fires_release_callback(self) -> None:
+        events = []
+        guard = DualSenseGuard(
+            on_manual_sticks=lambda lx, ly, rx, ry, act: events.append((lx, ly, rx, ry, act))
+        )
+        guard._connected = True
+        guard._manual_was_active = True
+        guard._latest_axes = (0.5, -0.5, 0.2, 0.0)
+        guard._latest_manual_active = True
+
+        orig_count = sys.modules["pygame"].joystick.get_count
+        try:
+            sys.modules["pygame"].joystick.get_count = lambda: 0
+            guard.poll()
+        finally:
+            sys.modules["pygame"].joystick.get_count = orig_count
+
+        self.assertFalse(guard.is_connected())
+        self.assertEqual(guard.get_latest_sticks(), (0.0, 0.0, 0.0, 0.0, False))
+        self.assertEqual(events[-1], (0.0, 0.0, 0.0, 0.0, False))
+
 
 class TestCrossPlatformHelpers(unittest.TestCase):
     def test_windows_client_to_screen_bounds_excludes_titlebar(self) -> None:
@@ -382,6 +438,50 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         vt.select_target_at(600, 375, [det])
         vt.set_target_area_ratio(1000, 500, 24)
         self.assertAlmostEqual(vt.target_area or 0.0, 120000.0)
+
+    def test_target_coasting_and_auto_reid_on_new_track_id(self) -> None:
+        vt = VisionTracker(AppConfig(), load_model=False)
+        d0 = vision_mod.Detection(
+            track_id=4, cls_id=2, label="Arac", conf=0.9, x1=400, y1=300, x2=520, y2=400
+        )
+        vt.select_target_at(460, 350, [d0])
+        orig_area = vt.target_area
+
+        # Move right over 0.2s so velocity > 0
+        d1 = vision_mod.Detection(
+            track_id=4, cls_id=2, label="Arac", conf=0.9, x1=440, y1=300, x2=560, y2=400
+        )
+        vt.evaluate_detections([d0], now=10.0)
+        res1 = vt.evaluate_detections([d1], now=10.2)
+        self.assertIsNotNone(res1.locked_target)
+
+        # Car behind tree for 0.6s -> coasting active, predicts further right
+        res_coast = vt.evaluate_detections([], now=10.8)
+        self.assertFalse(res_coast.target_lost)
+        self.assertTrue(res_coast.is_coasting)
+        assert res_coast.smooth_cx is not None and res1.smooth_cx is not None
+        self.assertGreater(res_coast.smooth_cx, res1.smooth_cx)
+
+        # Car emerges with new ByteTrack ID 19 near predicted center -> Auto Re-ID!
+        d_re = vision_mod.Detection(
+            track_id=19, cls_id=2, label="Arac", conf=0.9, x1=470, y1=300, x2=590, y2=400
+        )
+        res_re = vt.evaluate_detections([d_re], now=10.9)
+        self.assertTrue(res_re.reacquired)
+        self.assertFalse(res_re.is_coasting)
+        self.assertEqual(vt.locked_track_id, 19)
+        self.assertEqual(vt.target_area, orig_area)
+
+    def test_target_lost_after_1_2s_coasting_timeout(self) -> None:
+        vt = VisionTracker(AppConfig(), load_model=False)
+        d0 = vision_mod.Detection(
+            track_id=4, cls_id=2, label="Arac", conf=0.9, x1=400, y1=300, x2=520, y2=400
+        )
+        vt.select_target_at(460, 350, [d0])
+        vt.evaluate_detections([d0], now=10.0)
+        res = vt.evaluate_detections([], now=11.3)
+        self.assertTrue(res.target_lost)
+        self.assertFalse(res.is_coasting)
 
 
 if __name__ == "__main__":

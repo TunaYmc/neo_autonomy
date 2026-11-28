@@ -49,6 +49,7 @@ class VideoCanvas(QWidget):
         self._flight_mode: str = "FOLLOW"
         self._detections: List[Detection] = []
         self._locked_target: Optional[Detection] = None
+        self._coasting_pt: Optional[Tuple[float, float]] = None
         self._joystick_center: Optional[Tuple[float, float]] = None
         self._left_joystick_center: Optional[Tuple[float, float]] = None
         self._right_radius_px: int = self.config.joystick_max_radius_px
@@ -114,9 +115,11 @@ class VideoCanvas(QWidget):
         locked_target: Optional[Detection],
         pd_output: Optional[PDOutput],
         latency_ms: float = 0.0,
+        coasting_pt: Optional[Tuple[float, float]] = None,
     ) -> None:
         self._detections = detections
         self._locked_target = locked_target
+        self._coasting_pt = coasting_pt
         self._pd_output = pd_output
         self._latency_ms = latency_ms
 
@@ -417,6 +420,17 @@ class VideoCanvas(QWidget):
                     QPointF(r.left(), max(16.0, r.top() - 6)),
                     f"ID {det.track_id:02d} • {int(round(det.conf * 100))}%",
                 )
+
+        if self._locked_target is None and self._coasting_pt is not None:
+            cp = self._frame_to_widget(self._coasting_pt[0], self._coasting_pt[1])
+            coast_pen = QPen(QColor("#FF9F0A"), 1.5, Qt.PenStyle.DashLine)
+            painter.setPen(coast_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(cp, 18.0, 18.0)
+            painter.drawLine(QPointF(cp.x() - 10, cp.y()), QPointF(cp.x() + 10, cp.y()))
+            painter.drawLine(QPointF(cp.x(), cp.y() - 10), QPointF(cp.x(), cp.y() + 10))
+            painter.setFont(QFont("Menlo", 10, QFont.Weight.DemiBold))
+            painter.drawText(QPointF(cp.x() - 28, max(16.0, cp.y() - 24)), "COASTING")
 
     def _draw_gimbal_rings(self, painter: QPainter) -> None:
         if self._frame_w <= 0 or self._frame_h <= 0:

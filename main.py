@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
 import traceback
 from typing import Optional
@@ -10,6 +11,20 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from ui.main_window import MainWindow
+
+
+def _enable_windows_dpi_awareness() -> None:
+    """Prevent Windows DPI scaling mismatch between ClientToScreen and mss pixels."""
+    if sys.platform != "win32":
+        return
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)  # type: ignore[attr-defined]
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
 _ACTIVE_WINDOW: Optional[MainWindow] = None
 
@@ -49,6 +64,7 @@ def _global_excepthook(exc_type, exc_value, exc_tb) -> None:  # noqa: ANN001
 
 def main() -> int:
     global _ACTIVE_WINDOW
+    _enable_windows_dpi_awareness()
     sys.excepthook = _global_excepthook
 
     app = QApplication(sys.argv)
