@@ -67,6 +67,9 @@ class ScrcpyManager:
 
         self._scrcpy_proc: Optional[subprocess.Popen[bytes]] = None
         self._sct: Optional[mss.mss] = None
+        self._logged_step2: bool = False
+        self._logged_step3: bool = False
+        self._last_hwnd: Optional[int] = None
 
         self._demo_mode: bool = False
         self.is_running: bool = False
@@ -91,20 +94,26 @@ class ScrcpyManager:
         return self._demo_path
 
     def start_live_scrcpy(self) -> bool:
-        """Launch `scrcpy` subprocess without flashing CMD on Windows."""
+        """Launch `scrcpy` subprocess with fixed window title and borderless bounds."""
         self.stop_demo_video()
         if self._scrcpy_proc is not None and self._scrcpy_proc.poll() is None:
             return True
 
+        self._logged_step2 = False
+        self._logged_step3 = False
+        self._last_hwnd = None
+
         cmd = [
             "scrcpy",
-            "--max-size",
-            str(self.max_size),
-            "--video-bit-rate",
-            self.bitrate,
+            f"--window-title={self.window_title}",
+            f"--max-size={self.max_size}",
+            "--max-fps=30",
             "--no-audio",
-            "--window-title",
-            self.window_title,
+            "--window-borderless",
+            "--window-x=0",
+            "--window-y=0",
+            "--window-width=960",
+            "--window-height=432",
         ]
         try:
             self._scrcpy_proc = subprocess.Popen(
@@ -113,6 +122,7 @@ class ScrcpyManager:
                 stderr=subprocess.DEVNULL,
                 creationflags=_win_no_window_flags(),
             )
+            print(f"[SCRCPY-STEP 1] Surec baslatildi (PID: {self._scrcpy_proc.pid})")
             return True
         except (FileNotFoundError, subprocess.SubprocessError):
             self._scrcpy_proc = None
@@ -227,6 +237,21 @@ class ScrcpyManager:
             if not hwnd:
                 return None
 
+            if not self._logged_step2:
+                self._logged_step2 = True
+                print(f"[SCRCPY-STEP 2] Pencere bulundu (HWND: {hwnd})")
+
+            # Keep window on-screen (so DWM keeps rendering) but behind main app
+            if self._last_hwnd != hwnd:
+                self._last_hwnd = hwnd
+                HWND_BOTTOM = 1
+                SWP_NOSIZE = 0x0001
+                SWP_NOMOVE = 0x0002
+                SWP_NOACTIVATE = 0x0010
+                user32.SetWindowPos(
+                    hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                )
+
             class _RECT(ctypes.Structure):
                 _fields_ = [
                     ("left", ctypes.c_long),
@@ -313,6 +338,9 @@ class ScrcpyManager:
             else:
                 self.last_frame_is_stale = False
             self._last_frame_sig = small_gray
+            if not self._logged_step3:
+                self._logged_step3 = True
+                print(f"[SCRCPY-STEP 3] Ilk kare alindi: {bgr.shape[1]}x{bgr.shape[0]}")
             return (True, bgr)
         except Exception:
             return (False, None)
