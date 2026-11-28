@@ -378,22 +378,92 @@ class ScrcpyManager:
                     kernel32.CloseHandle(h_proc)
                 return ""
 
+            def _collect_scrcpy_pids(root_pid: int) -> Tuple[set[int], Dict[int, str]]:
+                """Return descendant PIDs of root_pid plus any scrcpy* PIDs via Toolhelp32."""
+                pids: set[int] = {root_pid} if root_pid > 0 else set()
+                exe_map: Dict[int, str] = {}
+
+                class _PROCESSENTRY32W(ctypes.Structure):
+                    _fields_ = [
+                        ("dwSize", wintypes.DWORD),
+                        ("cntUsage", wintypes.DWORD),
+                        ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_size_t),
+                        ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD),
+                        ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", wintypes.LONG),
+                        ("dwFlags", wintypes.DWORD),
+                        ("szExeFile", wintypes.WCHAR * 260),
+                    ]
+
+                TH32CS_SNAPPROCESS = 0x00000002
+                kernel32.CreateToolhelp32Snapshot.argtypes = [
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                ]
+                kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+                kernel32.Process32FirstW.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.POINTER(_PROCESSENTRY32W),
+                ]
+                kernel32.Process32FirstW.restype = wintypes.BOOL
+                kernel32.Process32NextW.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.POINTER(_PROCESSENTRY32W),
+                ]
+                kernel32.Process32NextW.restype = wintypes.BOOL
+
+                snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+                INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+                if not snap or snap == INVALID_HANDLE_VALUE:
+                    return pids, exe_map
+                try:
+                    pe = _PROCESSENTRY32W()
+                    pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                    children: list[Tuple[int, int]] = []
+                    if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+                        while True:
+                            p = int(pe.th32ProcessID)
+                            pp = int(pe.th32ParentProcessID)
+                            exe_name = (pe.szExeFile or "").lower()
+                            exe_map[p] = exe_name
+                            if exe_name.startswith("scrcpy"):
+                                pids.add(p)
+                            children.append((p, pp))
+                            if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                                break
+                    changed = True
+                    while changed:
+                        changed = False
+                        for p, pp in children:
+                            if pp in pids and p not in pids:
+                                pids.add(p)
+                                changed = True
+                finally:
+                    kernel32.CloseHandle(snap)
+                return pids, exe_map
+
             # 1. Fast-path: direct FindWindowW by exact window title
             hwnd = user32.FindWindowW(None, self.window_title)
 
-            # 2. Fallback: EnumWindows by scrcpy* exe, target PID, title, or SDL* class
-            #    (no IsWindowVisible/SDL_app restriction; excludes own Python PID)
+            # 2. Fallback: EnumWindows by Toolhelp32 scrcpy* / descendant PID / title,
+            #    then large (>=200x200) SDL* window (excluding own Python PID)
             enum_visited = 0
             diag_candidates: list[str] = []
+            matched_info = ""
             if not hwnd:
                 target_pid = self._scrcpy_proc.pid if self._scrcpy_proc is not None else -1
                 own_pid = os.getpid()
+                scrcpy_pids, exe_map = _collect_scrcpy_pids(target_pid)
                 found_hwnd: Optional[int] = None
+                sdl_fallback_hwnd: Optional[int] = None
+                sdl_fallback_info = ""
                 title_buf = ctypes.create_unicode_buffer(256)
                 class_buf = ctypes.create_unicode_buffer(128)
 
                 def _enum_cb(hwnd_val, _lparam):
-                    nonlocal found_hwnd, enum_visited
+                    nonlocal found_hwnd, sdl_fallback_hwnd, sdl_fallback_info, matched_info, enum_visited
                     enum_visited += 1
                     try:
                         pid_c = wintypes.DWORD(0)
@@ -405,28 +475,39 @@ class ScrcpyManager:
                         user32.GetClassNameW(hwnd_val, class_buf, 128)
                         win_title = title_buf.value or ""
                         cls_name = class_buf.value or ""
-                        proc_name = _get_proc_basename(pid)
-                        is_scrcpy_exe = proc_name.startswith("scrcpy")
-                        if (
-                            is_scrcpy_exe
-                            or pid == target_pid
-                            or self.window_title in win_title
-                        ):
+                        proc_name = exe_map.get(pid) or _get_proc_basename(pid)
+                        is_scrcpy_match = (
+                            pid in scrcpy_pids
+                            or proc_name.startswith("scrcpy")
+                            or (self.window_title in win_title)
+                        )
+                        is_sdl_cls = cls_name.startswith("SDL")
+                        if is_scrcpy_match or is_sdl_cls:
                             if user32.IsIconic(hwnd_val):
-                                # Restore minimized scrcpy window without stealing focus
                                 user32.ShowWindow(hwnd_val, 4)  # SW_SHOWNOACTIVATE
                             r = wintypes.RECT()
                             ok_rect = bool(user32.GetClientRect(hwnd_val, ctypes.byref(r)))
                             cw = (r.right - r.left) if ok_rect else 0
                             ch = (r.bottom - r.top) if ok_rect else 0
-                            diag_candidates.append(
+                            info = (
                                 f"hwnd={hwnd_val} pid={pid} exe={proc_name or '?'} "
                                 f"cls={cls_name or '?'} title={win_title!r} "
                                 f"rect={cw}x{ch} vis={bool(user32.IsWindowVisible(hwnd_val))}"
                             )
-                            if ok_rect and cw > 50 and ch > 50:
+                            diag_candidates.append(info)
+                            if is_scrcpy_match and ok_rect and cw > 50 and ch > 50:
                                 found_hwnd = int(hwnd_val)
+                                matched_info = info
                                 return False
+                            if (
+                                is_sdl_cls
+                                and sdl_fallback_hwnd is None
+                                and ok_rect
+                                and cw >= 200
+                                and ch >= 200
+                            ):
+                                sdl_fallback_hwnd = int(hwnd_val)
+                                sdl_fallback_info = info
                     except Exception as cb_exc:
                         if not self._logged_win_err:
                             self._logged_win_err = True
@@ -435,7 +516,11 @@ class ScrcpyManager:
 
                 cb_ref = WNDENUMPROC(_enum_cb)
                 user32.EnumWindows(cb_ref, 0)
-                hwnd = found_hwnd
+                if found_hwnd:
+                    hwnd = found_hwnd
+                elif sdl_fallback_hwnd:
+                    hwnd = sdl_fallback_hwnd
+                    matched_info = sdl_fallback_info
 
             if not hwnd:
                 now_mono = time.monotonic()
@@ -453,7 +538,8 @@ class ScrcpyManager:
 
             if not self._logged_step2:
                 self._logged_step2 = True
-                print(f"[SCRCPY-STEP 2] Pencere bulundu (HWND: {hwnd})")
+                extra = f" ({matched_info})" if matched_info else ""
+                print(f"[SCRCPY-STEP 2] Pencere bulundu (HWND: {hwnd}){extra}")
 
             # Keep window visible on-screen (so DWM keeps rendering) behind main app
             if self._last_hwnd != hwnd:
