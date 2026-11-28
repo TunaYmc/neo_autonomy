@@ -6,15 +6,29 @@ if it is not already cached locally.
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+import cv2
 import numpy as np
 import torch
 from ultralytics import YOLO
 
 from config import AppConfig
+
+
+def compute_inference_scale(
+    orig_w: int, orig_h: int, max_width: int = 640
+) -> Tuple[int, int, float, float]:
+    """Return (inf_w, inf_h, scale_x, scale_y) downscaling frames wider than `max_width`."""
+    if orig_w <= max_width or orig_w <= 0 or orig_h <= 0:
+        return (orig_w, orig_h, 1.0, 1.0)
+    ratio = max_width / float(orig_w)
+    inf_w = max_width
+    inf_h = max(1, int(round(orig_h * ratio)))
+    return (inf_w, inf_h, orig_w / float(inf_w), orig_h / float(inf_h))
 
 
 @dataclass
@@ -71,6 +85,8 @@ class VisionTracker:
 
     def __init__(self, config: Optional[AppConfig] = None, load_model: bool = True) -> None:
         self.config = config or AppConfig()
+        if sys.platform == "win32":
+            torch.set_num_threads(6)
         self.device = self._select_device()
         self._model: Optional[YOLO] = None
 
@@ -142,17 +158,27 @@ class VisionTracker:
         return chosen
 
     def update(self, frame: np.ndarray, now: Optional[float] = None) -> TrackResult:
-        """Run YOLOv8n + ByteTrack on a BGR frame and evaluate target lock."""
+        """Downscale >640px frames, run YOLOv8n (imgsz=480) + ByteTrack, and rescale boxes."""
         if self._model is None:
             self.load_model()
         assert self._model is not None
 
+        orig_h, orig_w = frame.shape[:2]
+        inf_w, inf_h, scale_x, scale_y = compute_inference_scale(
+            orig_w, orig_h, self.config.inference_max_width_px
+        )
+        if inf_w != orig_w or inf_h != orig_h:
+            inf_frame = cv2.resize(frame, (inf_w, inf_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            inf_frame = frame
+
         results = self._model.track(
-            frame,
+            inf_frame,
             persist=True,
             tracker=self.config.yolo_tracker,
             classes=list(self.config.yolo_classes),
             conf=self.config.yolo_conf_threshold,
+            imgsz=self.config.yolo_imgsz,
             device=self.device,
             verbose=False,
         )
@@ -171,6 +197,10 @@ class VisionTracker:
 
             for i in range(len(xyxy_arr)):
                 x1, y1, x2, y2 = [float(v) for v in xyxy_arr[i]]
+                x1 *= scale_x
+                x2 *= scale_x
+                y1 *= scale_y
+                y2 *= scale_y
                 cls_id = int(cls_arr[i])
                 conf = float(conf_arr[i])
                 track_id = int(id_arr[i])

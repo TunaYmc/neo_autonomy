@@ -1,16 +1,17 @@
-"""Main window, QThread vision/control loop, calibration profile persistence, and FSM."""
+"""Main window with 33ms QTimer, async InferenceWorker (latest-frame-wins), and FSM."""
 
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Optional, Tuple
 
-from PySide6.QtCore import QThread, Qt, Signal
+import numpy as np
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -26,197 +27,167 @@ from core.dualsense_guard import DualSenseGuard
 from core.health_guard import Alert, HealthGuard
 from core.pd_controller import PDController, PDOutput
 from core.scrcpy_manager import ScrcpyManager
-from core.tts_narrator import TTSNarrator
-from core.vision_tracker import Detection, VisionTracker
+from core.vision_tracker import TrackResult, VisionTracker
 from ui.video_canvas import VideoCanvas
 from ui.wizard_panel import WizardPanel
 
 
-class AutonomyWorker(QThread):
-    """Background worker running capture -> YOLO+ByteTrack -> PD -> ADB at up to 60 FPS."""
+class InferenceWorker:
+    """Dedicated background thread for YOLO+ByteTrack using a single latest-frame slot."""
 
-    frame_ready = Signal(object, list, object, object, float, float)
-    hardware_status = Signal(bool, bool, bool, bool, str)  # phone, ds, demo, landscape, device
-    health_alert = Signal(object)
-    target_lost_triggered = Signal()
-    freeze_triggered = Signal(object)
+    def __init__(self, tracker: VisionTracker) -> None:
+        self._tracker = tracker
+        self._lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._pending_frame: Optional[np.ndarray] = None
+        self._latest_result: TrackResult = TrackResult(
+            detections=[], locked_target=None, target_lost=False, missing_duration_sec=0.0
+        )
+        self._latest_latency_ms: float = 0.0
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop, name="InferenceWorkerThread", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def submit_frame(self, frame: np.ndarray) -> None:
+        """Drop any previous unprocessed frame and store only the latest frame."""
+        with self._lock:
+            self._pending_frame = frame
+        self._wake_event.set()
+
+    def get_latest_result(self) -> Tuple[TrackResult, float]:
+        """Return latest tracking result and inference latency without blocking UI."""
+        with self._lock:
+            return (self._latest_result, self._latest_latency_ms)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake_event.wait(timeout=0.1)
+            self._wake_event.clear()
+            if self._stop_event.is_set():
+                break
+
+            with self._lock:
+                frame = self._pending_frame
+                self._pending_frame = None
+
+            if frame is None:
+                continue
+
+            t0 = time.perf_counter()
+            res = self._tracker.update(frame)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            with self._lock:
+                self._latest_result = res
+                self._latest_latency_ms = latency_ms
+
+
+class HealthPollWorker:
+    """Background 1 Hz hardware/ADB health poller so the 33ms UI timer never blocks."""
 
     def __init__(
         self,
         config: AppConfig,
         adb: ADBBridge,
-        scrcpy: ScrcpyManager,
-        tracker: VisionTracker,
-        pd: PDController,
         dualsense: DualSenseGuard,
         health: HealthGuard,
+        tracker: VisionTracker,
     ) -> None:
-        super().__init__()
-        self.config = config
-        self.adb = adb
-        self.scrcpy = scrcpy
-        self.tracker = tracker
-        self.pd = pd
-        self.dualsense = dualsense
-        self.health = health
+        self._config = config
+        self._adb = adb
+        self._dualsense = dualsense
+        self._health = health
+        self._tracker = tracker
 
-        self._running = True
-        self._is_tracking = False
-        self._joystick_center: Optional[Tuple[float, float]] = None
-        self._left_joystick_center: Optional[Tuple[float, float]] = None
-        self._last_frame_w = 0
-        self._last_frame_h = 0
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._is_demo_mode = False
+        self._is_flying = False
+        self._frame_w = 0
+        self._frame_h = 0
 
-    def set_tracking(self, active: bool) -> None:
-        self._is_tracking = active
-        if active:
-            self.pd.reset()
-        else:
-            self.adb.release_touch()
+        self._latest_status: Tuple[bool, bool, bool, bool, str] = (
+            False,
+            False,
+            False,
+            True,
+            tracker.device,
+        )
+        self._latest_alert: Alert = Alert("ok", "Sistem", "Hazırlanıyor...")
 
-    def set_joystick_center(self, center: Optional[Tuple[float, float]]) -> None:
-        self._joystick_center = center
+    def set_context(
+        self, is_demo: bool, is_flying: bool, frame_w: int, frame_h: int
+    ) -> None:
+        with self._lock:
+            self._is_demo_mode = is_demo
+            self._is_flying = is_flying
+            self._frame_w = frame_w
+            self._frame_h = frame_h
 
-    def set_left_joystick_center(self, center: Optional[Tuple[float, float]]) -> None:
-        self._left_joystick_center = center
+    def get_latest(self) -> Tuple[Tuple[bool, bool, bool, bool, str], Alert]:
+        with self._lock:
+            return (self._latest_status, self._latest_alert)
 
-    def stop_worker(self) -> None:
-        self._running = False
-        self.set_tracking(False)
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop, name="HealthPollThread", daemon=True
+        )
+        self._thread.start()
 
-    def run(self) -> None:
-        last_health_check = 0.0
-        last_loop_ts = time.perf_counter()
-        fps_smooth = 0.0
-        target_interval = 1.0 / max(1, self.config.target_fps)
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
 
-        while self._running:
-            loop_start = time.perf_counter()
-            dt = max(1e-4, loop_start - last_loop_ts)
-            last_loop_ts = loop_start
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                demo = self._is_demo_mode
+                flying = self._is_flying
+                fw = self._frame_w
+                fh = self._frame_h
 
-            demo_mode = self.scrcpy.is_demo_mode
-            ok, frame = self.scrcpy.read_frame()
+            dev_state = self._adb.get_device_state()
+            phone_ok = dev_state == "device"
+            if phone_ok:
+                self._adb.query_screen_size()
+                if self._adb.touch_device is None:
+                    self._adb.query_touch_device()
+            ds_ok = self._dualsense.is_connected()
+            landscape_ok = fw >= fh if fw > 0 else True
+            status = (phone_ok or demo, ds_ok, demo, landscape_ok, self._tracker.device)
 
-            if ok and frame is not None:
-                self.health.mark_frame_received()
-                fh, fw = frame.shape[:2]
-                self._last_frame_w = fw
-                self._last_frame_h = fh
+            alert = self._health.evaluate_device_health(
+                device_state=dev_state,
+                is_demo_mode=demo,
+                is_flying=flying,
+                frame_w=fw,
+                frame_h=fh,
+            )
+            with self._lock:
+                self._latest_status = status
+                self._latest_alert = alert
 
-                track_res = self.tracker.update(frame)
-                pd_out: Optional[PDOutput] = None
-
-                if self._is_tracking and track_res.target_lost:
-                    self._is_tracking = False
-                    self.adb.release_touch()
-                    self.target_lost_triggered.emit()
-
-                if (
-                    self._is_tracking
-                    and track_res.locked_target is not None
-                    and self._joystick_center is not None
-                    and self.tracker.target_area is not None
-                ):
-                    if fh > fw:
-                        self._is_tracking = False
-                        self.adb.release_touch()
-                    else:
-                        jcx, jcy = self._joystick_center
-                        ljcx, ljcy = (
-                            self._left_joystick_center
-                            if self._left_joystick_center is not None
-                            else (None, None)
-                        )
-                        target_cx = (
-                            track_res.smooth_cx
-                            if track_res.smooth_cx is not None
-                            else track_res.locked_target.cx
-                        )
-                        target_area_now = (
-                            track_res.smooth_area
-                            if track_res.smooth_area is not None
-                            else track_res.locked_target.area
-                        )
-                        pd_out = self.pd.compute(
-                            target_cx=target_cx,
-                            current_area=target_area_now,
-                            target_area=self.tracker.target_area,
-                            frame_width=fw,
-                            joy_cx=jcx,
-                            joy_cy=jcy,
-                            dt=dt,
-                            left_joy_cx=ljcx,
-                            left_joy_cy=ljcy,
-                        )
-                        if not demo_mode:
-                            if (
-                                self.pd.mode == "CIRCLE"
-                                and pd_out.left_touch_x is not None
-                                and pd_out.left_touch_y is not None
-                            ):
-                                self.adb.send_dual_touch(
-                                    (pd_out.left_touch_x, pd_out.left_touch_y),
-                                    (pd_out.touch_x, pd_out.touch_y),
-                                    fw,
-                                    fh,
-                                )
-                            else:
-                                self.adb.send_touch_move(
-                                    pd_out.touch_x, pd_out.touch_y, fw, fh
-                                )
-
-                latency_ms = (time.perf_counter() - loop_start) * 1000.0
-                inst_fps = 1.0 / max(dt, 1e-4)
-                fps_smooth = (
-                    inst_fps if fps_smooth == 0.0 else (0.85 * fps_smooth + 0.15 * inst_fps)
-                )
-                self.frame_ready.emit(
-                    frame,
-                    track_res.detections,
-                    track_res.locked_target,
-                    pd_out,
-                    fps_smooth,
-                    latency_ms,
-                )
-            else:
-                freeze_alert = self.health.check_frame_freeze(is_flying=self._is_tracking)
-                if freeze_alert is not None and self._is_tracking:
-                    self._is_tracking = False
-                    self.adb.release_touch()
-                    self.freeze_triggered.emit(freeze_alert)
-
-            now_mono = time.monotonic()
-            if (now_mono - last_health_check) >= self.config.health_poll_interval_sec:
-                last_health_check = now_mono
-                dev_state = self.adb.get_device_state()
-                phone_ok = dev_state == "device"
-                if phone_ok:
-                    self.adb.query_screen_size()
-                    if self.adb.touch_device is None:
-                        self.adb.query_touch_device()
-                ds_ok = self.dualsense.is_connected()
-                landscape_ok = (
-                    self._last_frame_w >= self._last_frame_h
-                    if self._last_frame_w > 0
-                    else True
-                )
-                self.hardware_status.emit(
-                    phone_ok or demo_mode, ds_ok, demo_mode, landscape_ok, self.tracker.device
-                )
-
-                alert = self.health.evaluate_device_health(
-                    device_state=dev_state,
-                    is_demo_mode=demo_mode,
-                    is_flying=self._is_tracking,
-                    frame_w=self._last_frame_w,
-                    frame_h=self._last_frame_h,
-                )
-                self.health_alert.emit(alert)
-
-            elapsed = time.perf_counter() - loop_start
-            if elapsed < target_interval:
-                time.sleep(target_interval - elapsed)
+            self._stop_event.wait(self._config.health_poll_interval_sec)
 
 
 class MainWindow(QMainWindow):
@@ -240,7 +211,6 @@ class MainWindow(QMainWindow):
         self.tracker = VisionTracker(self.config, load_model=True)
         self.pd = PDController(self.config)
         self.health = HealthGuard(self.config)
-        self.tts = TTSNarrator(enabled=True, cooldown_sec=self.config.tts_cooldown_sec)
         self.dualsense = DualSenseGuard(
             on_override_triggered=self.dualsense_override_signal.emit,
             on_manual_sticks=self._on_dualsense_manual_sticks,
@@ -257,30 +227,29 @@ class MainWindow(QMainWindow):
         self._right_radius_px: int = self.config.joystick_max_radius_px
         self._last_frame_w: int = 0
         self._last_frame_h: int = 0
-        self._phone_announced: bool = False
-        self._last_voice_alert: str = ""
+        self._scrcpy_started: bool = False
+        self._last_tick_ts: float = time.perf_counter()
+        self._fps_smooth: float = 0.0
 
         self._build_ui()
         self._wire_signals()
 
-        self.dualsense.start()
-        self.worker = AutonomyWorker(
-            self.config,
-            self.adb,
-            self.scrcpy,
-            self.tracker,
-            self.pd,
-            self.dualsense,
-            self.health,
+        self.inference_worker = InferenceWorker(self.tracker)
+        self.health_worker = HealthPollWorker(
+            self.config, self.adb, self.dualsense, self.health, self.tracker
         )
-        self.worker.frame_ready.connect(self._on_frame_ready)
-        self.worker.hardware_status.connect(self._on_hardware_status)
-        self.worker.health_alert.connect(self._on_health_alert)
-        self.worker.target_lost_triggered.connect(self._on_target_lost)
-        self.worker.freeze_triggered.connect(self._on_freeze_alert)
 
         self._load_calibration_profile()
-        self.worker.start()
+
+        self.dualsense.start()
+        self.inference_worker.start()
+        self.health_worker.start()
+
+        # Single reusable 33 ms (~30 FPS) QTimer created once in __init__
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setInterval(self.config.ui_timer_interval_ms)
+        self._frame_timer.timeout.connect(self._on_frame_tick)
+        self._frame_timer.start()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -305,13 +274,6 @@ class MainWindow(QMainWindow):
         )
         self.demo_btn.clicked.connect(self._on_open_demo_video)
         top_bar.addWidget(self.demo_btn)
-
-        self.tts_cb = QCheckBox("Sesli Rehber")
-        self.tts_cb.setChecked(True)
-        self.tts_cb.setStyleSheet("QCheckBox { color: #A1A1AA; font-size: 12px; font-weight: 500; }")
-        self.tts_cb.toggled.connect(self.tts.set_enabled)
-        top_bar.addWidget(self.tts_cb)
-
         top_bar.addStretch(1)
 
         self.fps_lbl = QLabel("0.0 FPS")
@@ -390,11 +352,9 @@ class MainWindow(QMainWindow):
         if isinstance(lc, list) and len(lc) == 2:
             self._left_joystick_center = (float(lc[0]), float(lc[1]))
             self.canvas.set_left_joystick_center(self._left_joystick_center)
-            self.worker.set_left_joystick_center(self._left_joystick_center)
         if isinstance(rc, list) and len(rc) == 2:
             self._joystick_center = (float(rc[0]), float(rc[1]))
             self.canvas.set_joystick_center(self._joystick_center)
-            self.worker.set_joystick_center(self._joystick_center)
 
     def _save_calibration_profile(self) -> None:
         payload = {
@@ -430,6 +390,117 @@ class MainWindow(QMainWindow):
             self._apply_radii(self._left_radius_px, new_radius, save=True)
 
     # ------------------------------------------------------------------
+    # 33ms (~30 FPS) Main Loop Tick
+    # ------------------------------------------------------------------
+    def _on_frame_tick(self) -> None:
+        now = time.perf_counter()
+        dt = max(1e-4, now - self._last_tick_ts)
+        self._last_tick_ts = now
+
+        demo_mode = self.scrcpy.is_demo_mode
+        ok, frame = self.scrcpy.read_frame()
+
+        if ok and frame is not None:
+            self.health.mark_frame_received()
+            fh, fw = frame.shape[:2]
+            self._last_frame_h, self._last_frame_w = fh, fw
+
+            # Non-blocking submit: overwrites older unprocessed frame
+            self.inference_worker.submit_frame(frame)
+            track_res, inf_ms = self.inference_worker.get_latest_result()
+
+            if self._is_tracking and track_res.target_lost:
+                self._on_target_lost()
+
+            pd_out: Optional[PDOutput] = None
+            if (
+                self._is_tracking
+                and track_res.locked_target is not None
+                and self._joystick_center is not None
+                and self.tracker.target_area is not None
+            ):
+                if fh > fw:
+                    self._set_tracking(False)
+                    self.adb.release_touch()
+                else:
+                    jcx, jcy = self._joystick_center
+                    ljcx, ljcy = (
+                        self._left_joystick_center
+                        if self._left_joystick_center is not None
+                        else (None, None)
+                    )
+                    target_cx = (
+                        track_res.smooth_cx
+                        if track_res.smooth_cx is not None
+                        else track_res.locked_target.cx
+                    )
+                    target_area_now = (
+                        track_res.smooth_area
+                        if track_res.smooth_area is not None
+                        else track_res.locked_target.area
+                    )
+                    pd_out = self.pd.compute(
+                        target_cx=target_cx,
+                        current_area=target_area_now,
+                        target_area=self.tracker.target_area,
+                        frame_width=fw,
+                        joy_cx=jcx,
+                        joy_cy=jcy,
+                        dt=dt,
+                        left_joy_cx=ljcx,
+                        left_joy_cy=ljcy,
+                    )
+                    if not demo_mode:
+                        if (
+                            self.pd.mode == "CIRCLE"
+                            and pd_out.left_touch_x is not None
+                            and pd_out.left_touch_y is not None
+                        ):
+                            self.adb.send_dual_touch(
+                                (pd_out.left_touch_x, pd_out.left_touch_y),
+                                (pd_out.touch_x, pd_out.touch_y),
+                                fw,
+                                fh,
+                            )
+                        else:
+                            self.adb.send_touch_move(
+                                pd_out.touch_x, pd_out.touch_y, fw, fh
+                            )
+
+            inst_fps = 1.0 / dt
+            self._fps_smooth = (
+                inst_fps
+                if self._fps_smooth == 0.0
+                else (0.85 * self._fps_smooth + 0.15 * inst_fps)
+            )
+            self.canvas.update_frame(
+                frame, track_res.detections, track_res.locked_target, pd_out, inf_ms
+            )
+            self.fps_lbl.setText(f"{self._fps_smooth:.1f} FPS")
+            self.latency_lbl.setText(f"{inf_ms:.1f} ms")
+        else:
+            freeze_alert = self.health.check_frame_freeze(is_flying=self._is_tracking)
+            if freeze_alert is not None and self._is_tracking:
+                self._on_freeze_alert(freeze_alert)
+
+        # Sync latest 1 Hz health status without blocking
+        self.health_worker.set_context(
+            demo_mode, self._is_tracking, self._last_frame_w, self._last_frame_h
+        )
+        (phone_ok, ds_ok, is_demo, landscape_ok, compute_dev), alert = (
+            self.health_worker.get_latest()
+        )
+        self.wizard.set_status_dots(phone_ok, ds_ok, landscape_ok, compute_dev)
+        self.wizard.set_alert(alert)
+
+        if phone_ok and not self._scrcpy_started and not is_demo:
+            self._scrcpy_started = True
+            self.scrcpy.start_live_scrcpy()
+
+        if self._step == 1 and (is_demo or (phone_ok and ds_ok)):
+            self._set_step(3 if self._joystick_center is not None else 2)
+
+    # ------------------------------------------------------------------
     # FSM & Event Handlers
     # ------------------------------------------------------------------
     def _set_step(self, step: int) -> None:
@@ -448,44 +519,13 @@ class MainWindow(QMainWindow):
             return
         if self.scrcpy.start_demo_video(file_path):
             self.canvas.set_critical_overlay("")
-            self.tts.speak("Demo video modu aktif.")
             if self._step == 1:
                 self._set_step(3 if self._joystick_center is not None else 2)
-
-    def _on_hardware_status(
-        self,
-        phone_ok: bool,
-        ds_ok: bool,
-        demo_mode: bool,
-        landscape_ok: bool,
-        compute_device: str,
-    ) -> None:
-        self.wizard.set_status_dots(phone_ok, ds_ok, landscape_ok, compute_device)
-
-        if phone_ok and not self._phone_announced and not demo_mode:
-            self._phone_announced = True
-            self.scrcpy.start_live_scrcpy()
-            if not ds_ok:
-                self.tts.speak("Telefon bağlandı, şimdi DualSense kontrolcüsünü bağlayın")
-
-        if self._step == 1 and (demo_mode or (phone_ok and ds_ok)):
-            next_step = 3 if self._joystick_center is not None else 2
-            self._set_step(next_step)
-
-    def _on_health_alert(self, alert: Alert) -> None:
-        self.wizard.set_alert(alert)
-        if alert.severity == "critical":
-            if alert.voice_msg and alert.voice_msg != self._last_voice_alert:
-                self._last_voice_alert = alert.voice_msg
-                self.tts.speak(alert.voice_msg)
-        else:
-            self._last_voice_alert = ""
 
     def _on_canvas_clicked(self, fx: float, fy: float, fw: int, fh: int) -> None:
         orient_alert = self.health.check_orientation(fw, fh)
         if orient_alert is not None:
             self.wizard.set_alert(orient_alert)
-            self.tts.speak(orient_alert.voice_msg, force=True)
             return
 
         if self._step == 2:
@@ -493,37 +533,30 @@ class MainWindow(QMainWindow):
                 click_alert = self.health.validate_left_joystick_click(fx, fy, fw, fh)
                 if click_alert is not None:
                     self.wizard.set_alert(click_alert)
-                    self.tts.speak(click_alert.voice_msg, force=True)
                     return
 
                 self._left_joystick_center = (fx, fy)
                 self.canvas.set_left_joystick_center(self._left_joystick_center)
-                self.worker.set_left_joystick_center(self._left_joystick_center)
                 self._save_calibration_profile()
                 if self._joystick_center is not None:
                     self._set_step(3)
-                    self.tts.speak("Joystickler kalibre edildi")
                 return
 
             click_alert = self.health.validate_joystick_click(fx, fy, fw, fh)
             if click_alert is not None:
                 self.wizard.set_alert(click_alert)
-                self.tts.speak(click_alert.voice_msg, force=True)
                 return
 
             self._joystick_center = (fx, fy)
             self.canvas.set_joystick_center(self._joystick_center)
-            self.worker.set_joystick_center(self._joystick_center)
             self._save_calibration_profile()
             if self._flight_mode == "FOLLOW" or self._left_joystick_center is not None:
                 self._set_step(3)
-                self.tts.speak("Joystick kalibre edildi")
 
         elif self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_target_at(fx, fy)
             if chosen is not None:
                 self._set_step(4)
-                self.tts.speak("Hedef kilitlendi")
 
     def _on_recalibrate(self) -> None:
         self._set_tracking(False)
@@ -531,8 +564,6 @@ class MainWindow(QMainWindow):
         self._left_joystick_center = None
         self.canvas.set_joystick_center(None)
         self.canvas.set_left_joystick_center(None)
-        self.worker.set_joystick_center(None)
-        self.worker.set_left_joystick_center(None)
         self.tracker.clear_target()
         self._save_calibration_profile()
         self._set_step(2)
@@ -569,14 +600,16 @@ class MainWindow(QMainWindow):
     def _set_tracking(self, active: bool) -> None:
         self._is_tracking = active
         self.dualsense.set_autonomous_active(active)
-        self.worker.set_tracking(active)
+        if active:
+            self.pd.reset()
+        else:
+            self.adb.release_touch()
         self.canvas.set_tracking_active(active)
         self.wizard.set_tracking_active(active)
         if active:
             self.wizard.set_manual_flight_active(False)
             self.canvas.set_manual_active(False)
             self.canvas.set_critical_overlay("")
-            self.tts.speak("Otonom takip başladı", force=True)
 
     def _on_manual_flight_ui(self, active: bool) -> None:
         self.wizard.set_manual_flight_active(active)
@@ -622,7 +655,6 @@ class MainWindow(QMainWindow):
                     instruction="DualSense müdahalesi algılandı. Kontrol sizde.",
                 )
             )
-            self.tts.speak("Kontrol sizde", force=True)
 
     def _on_target_lost(self) -> None:
         self._set_tracking(False)
@@ -633,14 +665,12 @@ class MainWindow(QMainWindow):
                 instruction="Hedef 0.4 sn bulunamadı. Dron sabitlendi.",
             )
         )
-        self.tts.speak("Dikkat, hedef kayboldu", force=True)
         self._set_step(3)
 
     def _on_freeze_alert(self, alert: Alert) -> None:
         self._set_tracking(False)
         self.canvas.set_critical_overlay(alert.instruction)
         self.wizard.set_alert(alert)
-        self.tts.speak(alert.voice_msg, force=True)
 
     def _on_pd_params_changed(
         self, kp_roll: float, kp_pitch: float, kd_scale: float, speed_pct: float
@@ -650,21 +680,6 @@ class MainWindow(QMainWindow):
         self.pd.kd_roll = self.config.kd_roll * kd_scale
         self.pd.kd_pitch = self.config.kd_pitch * kd_scale
         self.pd.set_speed_limit(speed_pct)
-
-    def _on_frame_ready(
-        self,
-        frame,
-        detections: list[Detection],
-        locked_target: Optional[Detection],
-        pd_output: Optional[PDOutput],
-        fps: float,
-        latency_ms: float,
-    ) -> None:
-        if frame is not None and frame.size > 0:
-            self._last_frame_h, self._last_frame_w = frame.shape[:2]
-        self.canvas.update_frame(frame, detections, locked_target, pd_output, latency_ms)
-        self.fps_lbl.setText(f"{fps:.1f} FPS")
-        self.latency_lbl.setText(f"{latency_ms:.1f} ms")
 
     def emergency_stop(self) -> None:
         self._set_tracking(False)
@@ -676,14 +691,13 @@ class MainWindow(QMainWindow):
                 instruction="Acil durdurma aktif. Dron havada sabit.",
             )
         )
-        self.tts.speak("Kontrol sizde", force=True)
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        self._frame_timer.stop()
         self._save_calibration_profile()
-        self.worker.stop_worker()
-        self.worker.wait(2000)
+        self.inference_worker.stop()
+        self.health_worker.stop()
         self.dualsense.stop()
         self.scrcpy.close()
         self.adb.close()
-        self.tts.stop_current()
         super().closeEvent(event)

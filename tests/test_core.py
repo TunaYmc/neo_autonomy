@@ -61,6 +61,7 @@ PDController = pd_mod.PDController
 DualSenseGuard = ds_mod.DualSenseGuard
 compute_client_bounds = scrcpy_mod.compute_client_bounds
 VisionTracker = vision_mod.VisionTracker
+compute_inference_scale = vision_mod.compute_inference_scale
 
 
 class TestPDController(unittest.TestCase):
@@ -306,6 +307,14 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertEqual(VisionTracker._select_device(mps_torch), "mps")
         self.assertEqual(VisionTracker._select_device(cuda_torch), "cuda")
         self.assertEqual(VisionTracker._select_device(cpu_torch), "cpu")
+
+    def test_inference_downscale_640px_and_coordinate_rescale(self) -> None:
+        inf_w, inf_h, sx, sy = compute_inference_scale(1920, 1080, max_width=640)
+        self.assertEqual((inf_w, inf_h), (640, 360))
+        self.assertAlmostEqual(sx, 3.0)
+        self.assertAlmostEqual(sy, 3.0)
+        # Small frame <= 640px should not be scaled
+        self.assertEqual(compute_inference_scale(640, 360, max_width=640), (640, 360, 1.0, 1.0))
 
 
 if __name__ == "__main__":

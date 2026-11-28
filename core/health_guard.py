@@ -21,12 +21,11 @@ def _win_no_window_flags() -> int:
 
 @dataclass(frozen=True)
 class Alert:
-    """Structured diagnostic alert surfaced to the UI banner and TTS narrator."""
+    """Structured diagnostic alert surfaced to the UI status bar."""
 
     severity: str  # "critical", "warning", "info", "ok"
     title: str
     instruction: str
-    voice_msg: str = ""
 
 
 class HealthGuard:
@@ -57,7 +56,6 @@ class HealthGuard:
                     "Görüntü akışı 0.5 saniyeden uzun süredir dondu. "
                     "Otonom takip durduruldu, lütfen kontrolü devralın!"
                 ),
-                voice_msg="Bağlantı koptu, kontrolü devralın",
             )
         return None
 
@@ -72,7 +70,6 @@ class HealthGuard:
                     "Telefon Dikey Konumda! Lütfen telefonunuzu yan çevirin "
                     "ve DJI Fly uygulamasını açın."
                 ),
-                voice_msg="Telefon dikey konumda, lütfen yataya çevirin",
             )
         return None
 
@@ -99,7 +96,6 @@ class HealthGuard:
                     "Yanlış bölge! Sağ joystick ekranın sağ alt tarafında "
                     "olmalıdır, lütfen tekrar tıklayın."
                 ),
-                voice_msg="Yanlış bölge, sağ alt taraftaki joystick merkezine tıklayın",
             )
         return None
 
@@ -126,7 +122,6 @@ class HealthGuard:
                     "Yanlış bölge! Sol joystick ekranın sol alt tarafında "
                     "olmalıdır, lütfen tekrar tıklayın."
                 ),
-                voice_msg="Yanlış bölge, sol alt taraftaki joystick merkezine tıklayın",
             )
         return None
 
@@ -141,7 +136,6 @@ class HealthGuard:
                     "Telefon ekranınıza gelen 'USB Hata Ayıklamaya İzin Ver' "
                     "penceresinde İzin Ver'e dokunun."
                 ),
-                voice_msg="Lütfen telefon ekranında USB hata ayıklama iznini onaylayın",
             )
         return None
 
@@ -242,12 +236,11 @@ class HealthGuard:
                         "Uçuş sırasında telefon bağlantısı kesildi! "
                         "Kontrolü DualSense üzerinden devralın."
                     ),
-                    voice_msg="Bağlantı koptu, kontrolü devralın",
                 )
             return Alert(
                 severity="warning",
                 title="Telefon Bağlı Değil",
-                instruction="Nothing Phone 3'ü USB-C kablosuyla MacBook'a bağlayın.",
+                instruction="Nothing Phone 3'ü USB-C kablosuyla bilgisayara bağlayın.",
             )
 
         auth_alert = self.check_adb_auth(device_state)
@@ -266,7 +259,6 @@ class HealthGuard:
                     "Telefon ekranı kilitlendi! Lütfen Nothing Phone 3 "
                     "ekran kilidini açın."
                 ),
-                voice_msg="Telefon ekranı kilitlendi, lütfen kilidi açın",
             )
 
         orient_alert = self.check_orientation(frame_w, frame_h)

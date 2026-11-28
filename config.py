@@ -66,8 +66,10 @@ class AppConfig:
     health_poll_interval_sec: float = 1.0
 
     # --- UI & Loop Timing ---
-    target_fps: int = 60
-    tts_cooldown_sec: float = 2.0
+    target_fps: int = 30
+    ui_timer_interval_ms: int = 33
+    inference_max_width_px: int = 640
+    yolo_imgsz: int = 480
     ghost_joystick_center_ratio: Tuple[float, float] = field(
         default_factory=lambda: (0.82, 0.72)
     )
