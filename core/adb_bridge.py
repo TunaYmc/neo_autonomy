@@ -231,8 +231,8 @@ class ADBBridge:
     ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
         """Return Nothing Phone 3 DJI Fly (left_center, right_center) in frame pixels."""
         return (
-            (frame_w * 0.252, frame_h * 0.750),
-            (frame_w * 0.793, frame_h * 0.750),
+            (frame_w * 0.264, frame_h * 0.750),
+            (frame_w * 0.786, frame_h * 0.750),
         )
 
     def get_default_device_joystick_centers(
@@ -242,8 +242,8 @@ class ADBBridge:
         if self._phys_long is None or self._phys_short is None:
             return None
         return (
-            (int(round(self._phys_long * 0.252)), int(round(self._phys_short * 0.750))),
-            (int(round(self._phys_long * 0.793)), int(round(self._phys_short * 0.750))),
+            (int(round(self._phys_long * 0.264)), int(round(self._phys_short * 0.750))),
+            (int(round(self._phys_long * 0.786)), int(round(self._phys_short * 0.750))),
         )
 
     def map_frame_to_device(
