@@ -77,6 +77,7 @@ class ScrcpyManager:
         self._logged_mss_err: bool = False
         self._tried_minimal_fallback: bool = False
         self._last_hwnd: Optional[int] = None
+        self._borderless: bool = True
         self._diag_count: int = 0
         self._last_diag_ts: float = 0.0
 
@@ -156,6 +157,7 @@ class ScrcpyManager:
         self._logged_step3 = False
         self._logged_err = False
         self._last_hwnd = None
+        self._borderless = not minimal
         self._diag_count = 0
         self._last_diag_ts = time.monotonic()
 
@@ -251,6 +253,18 @@ class ScrcpyManager:
         return None
 
     def _find_bounds_macos(self) -> Optional[Dict[str, int]]:
+        if self._scrcpy_proc is None:
+            return None
+        if self._scrcpy_proc.poll() is not None:
+            if not self._tried_minimal_fallback:
+                self._tried_minimal_fallback = True
+                print("[SCRCPY-FALLBACK] Minimal argumanlarla yeniden deneniyor...")
+                self.start_live_scrcpy(minimal=True)
+                return None
+            if not self._logged_err:
+                self._logged_err = True
+                print(f"[SCRCPY-ERR] scrcpy sureci kapandi (kod: {self._scrcpy_proc.returncode})")
+            return None
         if Quartz is None:
             return None
         window_list = Quartz.CGWindowListCopyWindowInfo(
@@ -263,9 +277,7 @@ class ScrcpyManager:
         for win in window_list:
             name = win.get("kCGWindowName", "") or ""
             owner = win.get("kCGWindowOwnerName", "") or ""
-            if self.window_title in name or (
-                owner.lower() == "scrcpy" and name == self.window_title
-            ):
+            if self.window_title in name or owner.lower() == "scrcpy":
                 bounds = win.get("kCGWindowBounds")
                 if not bounds:
                     continue
@@ -274,8 +286,11 @@ class ScrcpyManager:
                 width = int(bounds.get("Width", 0))
                 height = int(bounds.get("Height", 0))
                 if width > 50 and height > 80:
-                    # Trim standard macOS titlebar (~28 pt) so captured video matches Android aspect
-                    titlebar_pt = 28
+                    # Trim 28 pt titlebar only when bordered (minimal fallback); 0 pt when borderless
+                    titlebar_pt = 0 if self._borderless else 28
+                    if not self._logged_step2:
+                        self._logged_step2 = True
+                        print(f"[SCRCPY-STEP 2] Pencere bulundu (macOS: {width}x{height - titlebar_pt})")
                     return {
                         "left": left,
                         "top": top + titlebar_pt,

@@ -583,6 +583,77 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertTrue(vt._roi_mode)
         self.assertAlmostEqual(vt.target_area or 0.0, 4800.0)
 
+    def test_macos_bounds_and_sdl_env_isolation(self) -> None:
+        import os
+        import core.scrcpy_manager as sm_mod
+
+        mgr = sm_mod.ScrcpyManager()
+        # Should never match windows before scrcpy process is launched
+        self.assertIsNone(mgr._find_bounds_macos())
+
+        class _FakeProc:
+            pid = 4321
+
+            @staticmethod
+            def poll():
+                return None
+
+        class _FakeQuartz:
+            kCGWindowListOptionOnScreenOnly = 1
+            kCGNullWindowID = 0
+
+            @staticmethod
+            def CGWindowListCopyWindowInfo(_opt, _wid):
+                return [
+                    {
+                        "kCGWindowName": "DJI_NEO_FEED",
+                        "kCGWindowOwnerName": "scrcpy",
+                        "kCGWindowBounds": {"X": 10, "Y": 20, "Width": 960, "Height": 432},
+                    }
+                ]
+
+        orig_quartz = sm_mod.Quartz
+        sm_mod.Quartz = _FakeQuartz
+        try:
+            mgr._scrcpy_proc = _FakeProc()
+            mgr._borderless = True
+            self.assertEqual(
+                mgr._find_bounds_macos(),
+                {"left": 10, "top": 20, "width": 960, "height": 432},
+            )
+            mgr._borderless = False
+            self.assertEqual(
+                mgr._find_bounds_macos(),
+                {"left": 10, "top": 48, "width": 960, "height": 404},
+            )
+        finally:
+            sm_mod.Quartz = orig_quartz
+
+        # _spawn_scrcpy must strip SDL_VIDEODRIVER from child env without mutating parent env
+        captured_env = {}
+
+        class _FakePopen:
+            def __init__(self, _cmd, **kwargs):
+                captured_env.update(kwargs.get("env") or {})
+                self.pid = 9999
+                self.stdout = None
+                self.stderr = None
+
+        orig_popen = sm_mod.subprocess.Popen
+        orig_sdl = os.environ.get("SDL_VIDEODRIVER")
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+        sm_mod.subprocess.Popen = _FakePopen
+        try:
+            self.assertTrue(mgr._spawn_scrcpy(["scrcpy"]))
+            self.assertNotIn("SDL_VIDEODRIVER", captured_env)
+            self.assertEqual(os.environ.get("SDL_VIDEODRIVER"), "dummy")
+        finally:
+            sm_mod.subprocess.Popen = orig_popen
+            if orig_sdl is None:
+                os.environ.pop("SDL_VIDEODRIVER", None)
+            else:
+                os.environ["SDL_VIDEODRIVER"] = orig_sdl
+
 
 if __name__ == "__main__":
     unittest.main()
