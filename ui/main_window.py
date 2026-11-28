@@ -427,6 +427,11 @@ class MainWindow(QMainWindow):
         dt = max(1e-4, now - self._last_tick_ts)
         self._last_tick_ts = now
 
+        # Poll DualSense override & live sticks before PD compute for cooperative Trim/Throttle
+        if self.dualsense.consume_override_event():
+            self._on_dualsense_override()
+        lx, ly, rx, ry, ds_active = self.dualsense.get_latest_sticks()
+
         demo_mode = self.scrcpy.is_demo_mode
         ok, frame = self.scrcpy.read_frame()
 
@@ -479,11 +484,12 @@ class MainWindow(QMainWindow):
                         dt=dt,
                         left_joy_cx=ljcx,
                         left_joy_cy=ljcy,
+                        user_lx=lx,
+                        user_ly=ly,
                     )
                     if not demo_mode:
                         if (
-                            self.pd.mode == "CIRCLE"
-                            and pd_out.left_touch_x is not None
+                            pd_out.left_touch_x is not None
                             and pd_out.left_touch_y is not None
                         ):
                             self.adb.send_dual_touch(
@@ -516,10 +522,6 @@ class MainWindow(QMainWindow):
             if freeze_alert is not None and self._is_tracking:
                 self._on_freeze_alert(freeze_alert)
 
-        # Poll DualSense override & live stick HUD on the main 33ms thread
-        if self.dualsense.consume_override_event():
-            self._on_dualsense_override()
-        lx, ly, rx, ry, ds_active = self.dualsense.get_latest_sticks()
         self.canvas.set_manual_sticks(lx, ly, rx, ry)
         self.canvas.set_manual_active(ds_active and not self._is_tracking)
 
@@ -745,11 +747,14 @@ class MainWindow(QMainWindow):
         if self._is_tracking:
             self._set_tracking(False)
             self.adb.release_touch()
+            self._flight_mode = "MANUAL"
+            self.wizard.set_flight_mode("MANUAL")
+            self.canvas.set_flight_mode("MANUAL")
             self.wizard.set_alert(
                 Alert(
                     severity="info",
-                    title="OVERRIDE",
-                    instruction="DualSense müdahalesi algılandı. Kontrol sizde.",
+                    title="MANUAL",
+                    instruction="Sağ çubuk müdahalesi algılandı. Kontrol sizde.",
                 )
             )
 

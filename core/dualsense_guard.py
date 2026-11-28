@@ -23,7 +23,7 @@ class DualSenseGuard:
         self,
         on_override_triggered: Optional[Callable[[], None]] = None,
         on_manual_sticks: Optional[Callable[[float, float, float, float, bool], None]] = None,
-        deadzone: float = 0.15,
+        deadzone: float = 0.12,
         manual_deadzone: float = 0.10,
         poll_hz: int = 100,
     ) -> None:
@@ -87,7 +87,7 @@ class DualSenseGuard:
     def process_stick_sample(
         self, raw_axes: Tuple[float, float, float, float]
     ) -> Tuple[bool, Tuple[float, float, float, float], bool]:
-        """Pure logic for override detection + Mode-2 manual deadzone filtering.
+        """Override ONLY on Right Stick (> 0.12); Left Stick stays cooperative during flight.
 
         Returns `(override_fired, (lx, ly, rx, ry), is_active_manual)`.
         """
@@ -95,13 +95,15 @@ class DualSenseGuard:
         with self._lock:
             auto_active = self._autonomous_active
 
-        if auto_active and any(abs(v) > self.deadzone for v in raw_axes):
+        # Right stick axes (2, 3) trigger immediate override into MANUAL mode
+        right_moved = any(abs(raw_axes[idx]) > self.deadzone for idx in (2, 3))
+        if auto_active and right_moved:
             if not self._override_latched:
                 self._override_latched = True
                 override_fired = True
                 with self._lock:
                     self._autonomous_active = False
-        elif not any(abs(v) > self.deadzone for v in raw_axes):
+        elif not right_moved:
             self._override_latched = False
 
         lx, ly, rx, ry = (

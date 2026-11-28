@@ -169,8 +169,10 @@ class PDController:
         dt: float,
         left_joy_cx: Optional[float] = None,
         left_joy_cy: Optional[float] = None,
+        user_lx: float = 0.0,
+        user_ly: float = 0.0,
     ) -> PDOutput:
-        """Compute cinematic expo + slew-limited virtual stick coordinates."""
+        """Compute coordinated AI Roll+Yaw, Pitch, and cooperative Left-Stick Trim/Throttle."""
         safe_dt = max(dt, 1e-4)
         right_max_offset = self.right_max_radius * self.speed_limit_pct
         left_max_offset = self.left_max_radius * self.speed_limit_pct
@@ -231,13 +233,20 @@ class PDController:
                 (self.kp_yaw * err_x) + (self.kd_yaw * d_err_x), left_max_offset
             )
             yaw_target = self._clamp(yaw_ff + yaw_pd, left_max_offset)
-            yaw_offset = self._apply_slew_limit(
+            yaw_ai = self._apply_slew_limit(
                 yaw_target, self._prev_yaw_offset, safe_dt, self.left_max_radius
             )
-            self._prev_yaw_offset = yaw_offset
+            self._prev_yaw_offset = yaw_ai
 
+            # Cooperative user Left-Stick Yaw trim + pure manual Throttle (AI throttle = 0.0)
+            yaw_offset = self._clamp(
+                yaw_ai + (user_lx * self.left_max_radius), float(self.left_max_radius)
+            )
+            throttle_offset = self._clamp(
+                user_ly * self.left_max_radius, float(self.left_max_radius)
+            )
             left_touch_x = int(round(left_joy_cx + yaw_offset))
-            left_touch_y = int(round(left_joy_cy))
+            left_touch_y = int(round(left_joy_cy + throttle_offset))
         else:
             roll_raw = (self.kp_roll * err_x) + (self.kd_roll * d_err_x)
             roll_expo = self._apply_expo(roll_raw, right_max_offset)
@@ -245,10 +254,29 @@ class PDController:
                 roll_expo, self._prev_roll_offset, safe_dt, self.right_max_radius
             )
             self._prev_roll_offset = roll_offset
-            yaw_offset = 0.0
-            self._prev_yaw_offset = 0.0
-            left_touch_x = None
-            left_touch_y = None
+
+            if left_joy_cx is not None and left_joy_cy is not None:
+                yaw_raw = (self.kp_yaw * err_x) + (self.kd_yaw * d_err_x)
+                yaw_expo = self._apply_expo(yaw_raw, left_max_offset)
+                yaw_ai = self._apply_slew_limit(
+                    yaw_expo, self._prev_yaw_offset, safe_dt, self.left_max_radius
+                )
+                self._prev_yaw_offset = yaw_ai
+
+                yaw_offset = self._clamp(
+                    yaw_ai + (user_lx * self.left_max_radius),
+                    float(self.left_max_radius),
+                )
+                throttle_offset = self._clamp(
+                    user_ly * self.left_max_radius, float(self.left_max_radius)
+                )
+                left_touch_x = int(round(left_joy_cx + yaw_offset))
+                left_touch_y = int(round(left_joy_cy + throttle_offset))
+            else:
+                yaw_offset = 0.0
+                self._prev_yaw_offset = 0.0
+                left_touch_x = None
+                left_touch_y = None
 
         touch_x = int(round(joy_cx + roll_offset))
         touch_y = int(round(joy_cy - pitch_offset))

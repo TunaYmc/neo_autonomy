@@ -57,7 +57,7 @@ class AppConfig:
 
     # --- DualSense Emergency Override ---
     dualsense_poll_hz: int = 100
-    dualsense_deadzone: float = 0.15
+    dualsense_deadzone: float = 0.12
 
     # --- HealthGuard Thresholds ---
     frame_freeze_timeout_sec: float = 0.50

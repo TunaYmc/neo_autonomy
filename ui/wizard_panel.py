@@ -564,13 +564,16 @@ class WizardPanel(QWidget):
             self.right_rad_lbl.setText(f"{new_r} px")
         self.joystick_radius_changed.emit(side, new_r)
 
-    def _select_flight_mode(self, mode: str) -> None:
+    def set_flight_mode(self, mode: str) -> None:
         self._flight_mode = mode
         self.follow_mode_btn.setChecked(mode == "FOLLOW")
         self.circle_mode_btn.setChecked(mode == "CIRCLE")
         self.manual_mode_btn.setChecked(mode == "MANUAL")
         self.orbit_controls.setVisible(mode == "CIRCLE")
         self.start_tracking_btn.setEnabled(self._current_step == 4 and mode != "MANUAL")
+
+    def _select_flight_mode(self, mode: str) -> None:
+        self.set_flight_mode(mode)
         self.flight_mode_changed.emit(mode)
 
     def _select_orbit_dir(self, direction: int) -> None:

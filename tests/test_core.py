@@ -176,6 +176,26 @@ class TestPDController(unittest.TestCase):
         # 50% safe limit of 220px = 110px
         self.assertAlmostEqual(out.roll_offset, 110.0)
 
+    def test_follow_mode_coordinated_ai_yaw_and_cooperative_throttle(self) -> None:
+        out = self.pd.compute(
+            target_cx=740.0,  # +100px right of center
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.05,
+            left_joy_cx=240.0,
+            left_joy_cy=400.0,
+            user_lx=0.0,
+            user_ly=-0.50,  # user pushes left stick UP -> throttle up (smaller Y)
+        )
+        self.assertGreater(out.roll_offset, 0.0)
+        self.assertGreater(out.yaw_offset, 0.0)
+        assert out.left_touch_x is not None and out.left_touch_y is not None
+        self.assertGreater(out.left_touch_x, 240)
+        self.assertEqual(out.left_touch_y, 330)  # 400 + (-0.50 * 140) = 330
+
 
 class TestADBBridgeScaling(unittest.TestCase):
     def test_portrait_wm_size_maps_to_landscape_frame(self) -> None:
@@ -266,17 +286,17 @@ class TestEMAFilterFormula(unittest.TestCase):
 
 
 class TestDualSenseManualPassthrough(unittest.TestCase):
-    def test_manual_deadzone_and_seamless_override(self) -> None:
-        guard = DualSenseGuard(deadzone=0.15, manual_deadzone=0.10)
+    def test_manual_deadzone_and_right_stick_only_override(self) -> None:
+        guard = DualSenseGuard(deadzone=0.12, manual_deadzone=0.10)
         guard.set_autonomous_active(True)
 
-        # Within 0.10 deadzone -> no override, sticks centered
-        ov, axes, active = guard.process_stick_sample((0.05, -0.08, 0.02, 0.0))
+        # Left stick movement (Throttle/Yaw trim) must NOT cancel autonomous mode
+        ov, axes, active = guard.process_stick_sample((0.25, -0.60, 0.05, 0.05))
         self.assertFalse(ov)
-        self.assertFalse(active)
-        self.assertEqual(axes, (0.0, 0.0, 0.0, 0.0))
+        self.assertTrue(active)
+        self.assertEqual(axes, (0.25, -0.60, 0.0, 0.0))
 
-        # Stick pushed > 0.15 -> instant override AND immediate manual stick values
+        # Right stick pushed > 0.12 -> instant override into MANUAL
         ov, axes, active = guard.process_stick_sample((0.0, -0.60, 0.40, 0.0))
         self.assertTrue(ov)
         self.assertTrue(active)
