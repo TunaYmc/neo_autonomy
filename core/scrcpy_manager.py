@@ -279,8 +279,11 @@ class ScrcpyManager:
         return None
 
     def _find_bounds_windows(self) -> Optional[Dict[str, int]]:
-        """Locate scrcpy HWND via FindWindowW fast-path, then EnumWindows by scrcpy.exe PID/title."""
-        if self._scrcpy_proc is not None and self._scrcpy_proc.poll() is not None:
+        """Locate scrcpy HWND via FindWindowW fast-path, then EnumWindows by scrcpy* exe/PID/title."""
+        if self._scrcpy_proc is None:
+            return None
+
+        if self._scrcpy_proc.poll() is not None:
             if not self._tried_minimal_fallback:
                 self._tried_minimal_fallback = True
                 print("[SCRCPY-FALLBACK] Minimal argumanlarla yeniden deneniyor...")
@@ -404,12 +407,10 @@ class ScrcpyManager:
                         cls_name = class_buf.value or ""
                         proc_name = _get_proc_basename(pid)
                         is_scrcpy_exe = proc_name.startswith("scrcpy")
-                        is_sdl_cls = cls_name.startswith("SDL")
                         if (
                             is_scrcpy_exe
                             or pid == target_pid
                             or self.window_title in win_title
-                            or is_sdl_cls
                         ):
                             if user32.IsIconic(hwnd_val):
                                 # Restore minimized scrcpy window without stealing focus
@@ -521,18 +522,146 @@ class ScrcpyManager:
         self.last_frame_is_stale = False
         return (True, frame)
 
+    def _capture_window_windows(
+        self, hwnd: int, width: int, height: int
+    ) -> Optional[np.ndarray]:
+        """Capture scrcpy client area directly via PrintWindow (works behind MainWindow)."""
+        if width <= 0 or height <= 0:
+            return None
+
+        class _BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+        user32.PrintWindow.restype = wintypes.BOOL
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        gdi32.CreateCompatibleBitmap.argtypes = [
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.BitBlt.argtypes = [
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.DWORD,
+        ]
+        gdi32.BitBlt.restype = wintypes.BOOL
+        gdi32.GetDIBits.argtypes = [
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        ]
+        gdi32.GetDIBits.restype = ctypes.c_int
+
+        wnd_dc = None
+        mem_dc = None
+        hbmp = None
+        old_obj = None
+        try:
+            wnd_dc = user32.GetDC(hwnd)
+            if not wnd_dc:
+                return None
+            mem_dc = gdi32.CreateCompatibleDC(wnd_dc)
+            if not mem_dc:
+                return None
+            hbmp = gdi32.CreateCompatibleBitmap(wnd_dc, width, height)
+            if not hbmp:
+                return None
+            old_obj = gdi32.SelectObject(mem_dc, hbmp)
+
+            # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3: captures behind other windows
+            ok = bool(user32.PrintWindow(hwnd, mem_dc, 3))
+            if not ok:
+                ok = bool(user32.PrintWindow(hwnd, mem_dc, 2))
+            if not ok:
+                ok = bool(
+                    gdi32.BitBlt(mem_dc, 0, 0, width, height, wnd_dc, 0, 0, 0x00CC0020)
+                )
+            if not ok:
+                return None
+
+            bmi = _BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.biWidth = width
+            bmi.biHeight = -height  # top-down DIB
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0  # BI_RGB
+
+            buf = ctypes.create_string_buffer(width * height * 4)
+            lines = gdi32.GetDIBits(
+                mem_dc, hbmp, 0, height, buf, ctypes.byref(bmi), 0
+            )
+            if lines <= 0:
+                return None
+
+            bgra = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 4))
+            return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+        finally:
+            if old_obj and mem_dc:
+                gdi32.SelectObject(mem_dc, old_obj)
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            if mem_dc:
+                gdi32.DeleteDC(mem_dc)
+            if wnd_dc:
+                user32.ReleaseDC(hwnd, wnd_dc)
+
     def _read_scrcpy_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
         bounds = self.find_scrcpy_window_bounds()
         if bounds is None:
             return (False, None)
 
-        if self._sct is None:
-            self._sct = mss.mss()
-
         try:
-            raw = self._sct.grab(bounds)
-            bgra = np.asarray(raw, dtype=np.uint8)
-            bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+            if sys.platform == "win32" and self._last_hwnd:
+                bgr = self._capture_window_windows(
+                    self._last_hwnd, bounds["width"], bounds["height"]
+                )
+                if bgr is None:
+                    return (False, None)
+            else:
+                if self._sct is None:
+                    self._sct = mss.mss()
+                raw = self._sct.grab(bounds)
+                bgra = np.asarray(raw, dtype=np.uint8)
+                bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
             small_gray = cv2.cvtColor(
                 cv2.resize(bgr, (64, 36), interpolation=cv2.INTER_AREA),
                 cv2.COLOR_BGR2GRAY,
