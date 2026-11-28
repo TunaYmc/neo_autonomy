@@ -26,9 +26,16 @@ class AppConfig:
     kd_roll: float = 0.08
     kp_pitch: float = 220.0
     kd_pitch: float = 35.0
+    kp_yaw: float = 0.35
+    kd_yaw: float = 0.08
     deadzone_x_px: float = 18.0
     deadzone_area_ratio: float = 0.04
     joystick_max_radius_px: int = 140
+
+    # --- Circle (Orbit) Mode Defaults ---
+    orbit_speed_pct_default: float = 0.25
+    orbit_min_speed_pct: float = 0.15
+    orbit_max_speed_pct: float = 0.60
 
     # --- Beginner Safe Mode ---
     safe_mode_enabled_default: bool = True
@@ -52,4 +59,7 @@ class AppConfig:
     tts_cooldown_sec: float = 2.0
     ghost_joystick_center_ratio: Tuple[float, float] = field(
         default_factory=lambda: (0.82, 0.72)
+    )
+    ghost_left_joystick_center_ratio: Tuple[float, float] = field(
+        default_factory=lambda: (0.18, 0.72)
     )

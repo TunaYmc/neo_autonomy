@@ -33,9 +33,11 @@ class VideoCanvas(QWidget):
 
         # Telemetry & FSM state for overlays
         self._current_step: int = 1
+        self._flight_mode: str = "FOLLOW"
         self._detections: List[Detection] = []
         self._locked_target: Optional[Detection] = None
         self._joystick_center: Optional[Tuple[float, float]] = None
+        self._left_joystick_center: Optional[Tuple[float, float]] = None
         self._pd_output: Optional[PDOutput] = None
         self._is_tracking: bool = False
         self._critical_overlay_msg: str = ""
@@ -44,8 +46,16 @@ class VideoCanvas(QWidget):
         self._current_step = step
         self.update()
 
+    def set_flight_mode(self, mode: str) -> None:
+        self._flight_mode = mode
+        self.update()
+
     def set_joystick_center(self, center: Optional[Tuple[float, float]]) -> None:
         self._joystick_center = center
+        self.update()
+
+    def set_left_joystick_center(self, center: Optional[Tuple[float, float]]) -> None:
+        self._left_joystick_center = center
         self.update()
 
     def set_tracking_active(self, active: bool) -> None:
@@ -197,7 +207,7 @@ class VideoCanvas(QWidget):
         painter.drawText(
             QRectF(x + 24, y + card_h - 46, card_w - 48, 28),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "İpucu: Telefon bağlı değilse üstten 'Demo Video Modu (.mp4 Aç)' seçebilirsiniz.",
+            "İpucu: Telefon bağlı değilse üstten 'Demo Modu (Video / Görsel Aç)' seçebilirsiniz.",
         )
 
     def _draw_detections(self, painter: QPainter) -> None:
@@ -249,50 +259,95 @@ class VideoCanvas(QWidget):
         scale = self._draw_rect.width() / float(self._frame_w)
         radius_w = self.config.joystick_max_radius_px * scale
 
-        # Step 2 Ghost Overlay before user calibrates
-        if self._current_step == 2 and self._joystick_center is None:
-            gx = self._frame_w * self.config.ghost_joystick_center_ratio[0]
-            gy = self._frame_h * self.config.ghost_joystick_center_ratio[1]
-            gp = self._frame_to_widget(gx, gy)
+        # Step 2 Ghost Overlays before calibration
+        if self._current_step == 2:
+            if self._flight_mode == "CIRCLE" and self._left_joystick_center is None:
+                lx = self._frame_w * self.config.ghost_left_joystick_center_ratio[0]
+                ly = self._frame_h * self.config.ghost_left_joystick_center_ratio[1]
+                self._draw_ghost_ring(
+                    painter, lx, ly, radius_w, "Sol Joystick genellikle buradadır", "#A855F7"
+                )
+            if self._joystick_center is None:
+                rx = self._frame_w * self.config.ghost_joystick_center_ratio[0]
+                ry = self._frame_h * self.config.ghost_joystick_center_ratio[1]
+                self._draw_ghost_ring(
+                    painter, rx, ry, radius_w, "Sağ Joystick genellikle buradadır", "#38BDF8"
+                )
 
-            ghost_pen = QPen(QColor("#38BDF8"), 2.5, Qt.PenStyle.DashLine)
-            painter.setPen(ghost_pen)
-            painter.setBrush(QColor(56, 189, 248, 35))
-            painter.drawEllipse(gp, radius_w, radius_w)
-
-            painter.setPen(QColor("#FFFFFF"))
-            painter.setFont(QFont("SF Pro Display", 11, QFont.Weight.Bold))
-            painter.drawText(
-                QRectF(gp.x() - 120, gp.y() - radius_w - 34, 240, 28),
-                Qt.AlignmentFlag.AlignCenter,
-                "Sağ Joystick genellikle buradadır",
+        # Calibrated Left Joystick (CIRCLE mode)
+        if self._flight_mode == "CIRCLE" and self._left_joystick_center is not None:
+            ljx, ljy = self._left_joystick_center
+            l_touch = (
+                (float(self._pd_output.left_touch_x), float(self._pd_output.left_touch_y))
+                if (
+                    self._is_tracking
+                    and self._pd_output is not None
+                    and self._pd_output.left_touch_x is not None
+                    and self._pd_output.left_touch_y is not None
+                )
+                else None
             )
-            return
+            self._draw_calibrated_stick(
+                painter, ljx, ljy, radius_w, l_touch, QColor(168, 85, 247, 190), QColor(168, 85, 247, 30)
+            )
 
-        if self._joystick_center is None:
-            return
+        # Calibrated Right Joystick
+        if self._joystick_center is not None:
+            rjx, rjy = self._joystick_center
+            r_touch = (
+                (float(self._pd_output.touch_x), float(self._pd_output.touch_y))
+                if (self._is_tracking and self._pd_output is not None)
+                else None
+            )
+            self._draw_calibrated_stick(
+                painter, rjx, rjy, radius_w, r_touch, QColor(56, 189, 248, 190), QColor(56, 189, 248, 30)
+            )
 
-        jcx, jcy = self._joystick_center
+    def _draw_ghost_ring(
+        self,
+        painter: QPainter,
+        fx: float,
+        fy: float,
+        radius_w: float,
+        label: str,
+        hex_color: str,
+    ) -> None:
+        gp = self._frame_to_widget(fx, fy)
+        c = QColor(hex_color)
+        painter.setPen(QPen(c, 2.5, Qt.PenStyle.DashLine))
+        painter.setBrush(QColor(c.red(), c.green(), c.blue(), 35))
+        painter.drawEllipse(gp, radius_w, radius_w)
+
+        painter.setPen(QColor("#FFFFFF"))
+        painter.setFont(QFont("SF Pro Display", 11, QFont.Weight.Bold))
+        painter.drawText(
+            QRectF(gp.x() - 130, gp.y() - radius_w - 34, 260, 28),
+            Qt.AlignmentFlag.AlignCenter,
+            label,
+        )
+
+    def _draw_calibrated_stick(
+        self,
+        painter: QPainter,
+        jcx: float,
+        jcy: float,
+        radius_w: float,
+        touch_pt: Optional[Tuple[float, float]],
+        border_color: QColor,
+        fill_color: QColor,
+    ) -> None:
         jp = self._frame_to_widget(jcx, jcy)
-
-        # Semi-transparent MAX_RADIUS circle
-        painter.setPen(QPen(QColor(56, 189, 248, 190), 2))
-        painter.setBrush(QColor(56, 189, 248, 30))
+        painter.setPen(QPen(border_color, 2))
+        painter.setBrush(fill_color)
         painter.drawEllipse(jp, radius_w, radius_w)
 
-        # Fixed calibration crosshair
         painter.drawLine(QPointF(jp.x() - 10, jp.y()), QPointF(jp.x() + 10, jp.y()))
         painter.drawLine(QPointF(jp.x(), jp.y() - 10), QPointF(jp.x(), jp.y() + 10))
 
-        # Active virtual finger dot & velocity vector arrow
-        if self._is_tracking and self._pd_output is not None:
-            tp = self._frame_to_widget(
-                float(self._pd_output.touch_x), float(self._pd_output.touch_y)
-            )
-            vec_pen = QPen(QColor("#FF3B30"), 3)
-            painter.setPen(vec_pen)
+        if touch_pt is not None:
+            tp = self._frame_to_widget(touch_pt[0], touch_pt[1])
+            painter.setPen(QPen(QColor("#FF3B30"), 3))
             painter.drawLine(jp, tp)
-
             painter.setBrush(QColor("#FF3B30"))
             painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
             painter.drawEllipse(tp, 8, 8)

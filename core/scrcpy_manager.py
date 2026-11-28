@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -21,7 +22,9 @@ else:
 
 
 class ScrcpyManager:
-    """Manages live scrcpy window capture on macOS and looping demo video playback."""
+    """Manages live scrcpy window capture on macOS and looping demo video/image playback."""
+
+    _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
     def __init__(
         self,
@@ -36,9 +39,10 @@ class ScrcpyManager:
         self._scrcpy_proc: Optional[subprocess.Popen[bytes]] = None
         self._sct: Optional[mss.mss] = None
 
-        # Demo video mode state
+        # Demo media mode state (video or static image)
         self._demo_mode: bool = False
         self._demo_cap: Optional[cv2.VideoCapture] = None
+        self._demo_image: Optional[np.ndarray] = None
         self._demo_path: Optional[str] = None
         self._demo_fps: float = 30.0
         self._last_demo_frame_ts: float = 0.0
@@ -92,27 +96,44 @@ class ScrcpyManager:
             finally:
                 self._scrcpy_proc = None
 
-    def start_demo_video(self, video_path: str) -> bool:
-        """Open a .mp4/.mov file for looping demo playback."""
+    def start_demo_media(self, media_path: str) -> bool:
+        """Open a demo video (.mp4/.mov/.avi/.mkv) or image (.jpg/.png/.webp) for testing."""
         self.stop_live_scrcpy()
         self.stop_demo_video()
 
-        cap = cv2.VideoCapture(video_path)
+        ext = os.path.splitext(media_path)[1].lower()
+        if ext in self._IMAGE_EXTS:
+            img = cv2.imread(media_path)
+            if img is None or img.size == 0:
+                return False
+            self._demo_image = img
+            self._demo_fps = 30.0
+            self._demo_path = media_path
+            self._demo_mode = True
+            self._last_demo_frame_ts = 0.0
+            return True
+
+        cap = cv2.VideoCapture(media_path)
         if not cap.isOpened():
             return False
 
         fps = cap.get(cv2.CAP_PROP_FPS)
         self._demo_fps = fps if fps and fps > 1.0 else 30.0
         self._demo_cap = cap
-        self._demo_path = video_path
+        self._demo_path = media_path
         self._demo_mode = True
         self._last_demo_frame_ts = 0.0
         return True
 
+    def start_demo_video(self, video_path: str) -> bool:
+        """Backward-compatible alias for `start_demo_media`."""
+        return self.start_demo_media(video_path)
+
     def stop_demo_video(self) -> None:
-        """Release demo video capture and exit demo mode."""
+        """Release demo video/image capture and exit demo mode."""
         self._demo_mode = False
         self._demo_path = None
+        self._demo_image = None
         if self._demo_cap is not None:
             self._demo_cap.release()
             self._demo_cap = None
@@ -164,15 +185,19 @@ class ScrcpyManager:
         return self._read_scrcpy_frame()
 
     def _read_demo_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self._demo_cap is None:
-            return (False, None)
-
-        # Pace playback smoothly according to video FPS.
+        # Pace playback smoothly according to video/image FPS.
         now = time.perf_counter()
         min_interval = 1.0 / min(self._demo_fps, 60.0)
         elapsed = now - self._last_demo_frame_ts
         if self._last_demo_frame_ts > 0 and elapsed < min_interval:
             time.sleep(min_interval - elapsed)
+
+        if self._demo_image is not None:
+            self._last_demo_frame_ts = time.perf_counter()
+            return (True, self._demo_image.copy())
+
+        if self._demo_cap is None:
+            return (False, None)
 
         ok, frame = self._demo_cap.read()
         if not ok or frame is None:

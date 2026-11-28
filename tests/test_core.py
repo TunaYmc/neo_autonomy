@@ -68,6 +68,32 @@ class TestPDController(unittest.TestCase):
         self.assertEqual(out.norm_area_err, 0.0)
         self.assertEqual(out.touch_x, 1000)
         self.assertEqual(out.touch_y, 400)
+        self.assertIsNone(out.left_touch_x)
+
+    def test_circle_mode_orbit_roll_yaw_pitch(self) -> None:
+        self.pd.set_mode("CIRCLE")
+        self.pd.set_orbit_direction(-1)
+        self.pd.set_orbit_speed(0.30)  # 30% of 140px = -42px roll
+        out = self.pd.compute(
+            target_cx=740.0,  # +100px right of center -> positive yaw
+            current_area=8000.0,  # smaller -> move closer (+pitch)
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.016,
+            left_joy_cx=240.0,
+            left_joy_cy=400.0,
+        )
+        self.assertAlmostEqual(out.roll_offset, -42.0)
+        self.assertGreater(out.yaw_offset, 0.0)
+        self.assertGreater(out.pitch_offset, 0.0)
+        self.assertEqual(out.touch_x, 958)
+        self.assertLess(out.touch_y, 400)
+        self.assertIsNotNone(out.left_touch_x)
+        assert out.left_touch_x is not None
+        self.assertGreater(out.left_touch_x, 240)
+        self.assertEqual(out.left_touch_y, 400)
 
 
 class TestADBBridgeScaling(unittest.TestCase):
@@ -79,6 +105,32 @@ class TestADBBridgeScaling(unittest.TestCase):
         dx, dy = adb.map_frame_to_device(640.0, 288.0, 1280, 576)
         self.assertEqual(dx, 1400)
         self.assertEqual(dy, 630)
+
+    def test_getevent_parse_and_dual_touch_slots(self) -> None:
+        sample = (
+            "add device 1: /dev/input/event2\n"
+            "  name: \"fts_ts\"\n"
+            "  events:\n"
+            "    ABS (0003): 0035  : value 0, min 0, max 1259, fuzz 0, flat 0, resolution 0\n"
+            "              0036  : value 0, min 0, max 2799, fuzz 0, flat 0, resolution 0\n"
+        )
+        parsed = ADBBridge.parse_getevent_output(sample)
+        self.assertEqual(parsed, ("/dev/input/event2", 1259, 2799))
+
+        adb = ADBBridge()
+        adb.set_touch_device("/dev/input/event2", 1259, 2799)
+        raw_center = adb.map_frame_to_mt_raw(640.0, 288.0, 1280, 576)
+        self.assertEqual(raw_center, (630, 1400))
+
+        dual_cmds = adb.build_dual_touch_commands((100, 200), (900, 1200), is_initial=True)
+        self.assertIn("sendevent /dev/input/event2 3 47 0", dual_cmds)
+        self.assertIn("sendevent /dev/input/event2 3 47 1", dual_cmds)
+        self.assertIn("sendevent /dev/input/event2 3 57 100", dual_cmds)
+        self.assertIn("sendevent /dev/input/event2 3 57 101", dual_cmds)
+
+        rel_cmds = adb.build_dual_release_commands()
+        self.assertEqual(rel_cmds.count("3 57 -1"), 2)
+        self.assertIn("1 330 0", rel_cmds)
 
 
 class TestHealthGuard(unittest.TestCase):
@@ -102,6 +154,13 @@ class TestHealthGuard(unittest.TestCase):
 
     def test_valid_right_joystick_click_accepted(self) -> None:
         self.assertIsNone(self.guard.validate_joystick_click(1050.0, 420.0, 1280, 576))
+
+    def test_left_joystick_click_validation(self) -> None:
+        self.assertIsNone(self.guard.validate_left_joystick_click(220.0, 420.0, 1280, 576))
+        alert = self.guard.validate_left_joystick_click(900.0, 420.0, 1280, 576)
+        self.assertIsNotNone(alert)
+        assert alert is not None
+        self.assertEqual(alert.severity, "warning")
 
     def test_frame_freeze_alert_after_timeout(self) -> None:
         self.guard.mark_frame_received(now=10.0)

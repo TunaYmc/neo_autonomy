@@ -86,12 +86,39 @@ class HealthGuard:
         if on_left_half or near_edge:
             return Alert(
                 severity="warning",
-                title="Yanlış Joystick Bölgesi!",
+                title="Yanlış Sağ Joystick Bölgesi!",
                 instruction=(
                     "Yanlış bölge! Sağ joystick ekranın sağ alt tarafında "
                     "olmalıdır, lütfen tekrar tıklayın."
                 ),
                 voice_msg="Yanlış bölge, sağ alt taraftaki joystick merkezine tıklayın",
+            )
+        return None
+
+    def validate_left_joystick_click(
+        self, x: float, y: float, frame_w: int, frame_h: int
+    ) -> Optional[Alert]:
+        """Reject left-joystick calibration clicks on the right half or edges."""
+        if frame_w <= 0 or frame_h <= 0:
+            return None
+
+        margin = self.config.joystick_edge_margin_px
+        on_right_half = x >= (frame_w * self.config.joystick_min_x_ratio)
+        near_edge = (
+            x < margin
+            or x > (frame_w - margin)
+            or y < margin
+            or y > (frame_h - margin)
+        )
+        if on_right_half or near_edge:
+            return Alert(
+                severity="warning",
+                title="Yanlış Sol Joystick Bölgesi!",
+                instruction=(
+                    "Yanlış bölge! Sol joystick ekranın sol alt tarafında "
+                    "olmalıdır, lütfen tekrar tıklayın."
+                ),
+                voice_msg="Yanlış bölge, sol alt taraftaki joystick merkezine tıklayın",
             )
         return None
 

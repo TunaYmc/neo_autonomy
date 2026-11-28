@@ -27,6 +27,8 @@ class WizardPanel(QWidget):
     toggle_tracking_requested = Signal()
     safe_mode_changed = Signal(bool)
     pd_params_changed = Signal(float, float, float, float)  # kp_roll, kp_pitch, kd_scale, speed_pct
+    flight_mode_changed = Signal(str)  # "FOLLOW" or "CIRCLE"
+    orbit_params_changed = Signal(int, float)  # direction (+1/-1), speed_pct (0.15..0.60)
 
     def __init__(self, config: Optional[AppConfig] = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -64,6 +66,62 @@ class WizardPanel(QWidget):
         alert_layout.addWidget(self.alert_body)
         root.addWidget(self.alert_frame)
 
+        # 1b. Flight Mode Selector Card (Follow vs Circle/Orbit)
+        mode_card = QFrame()
+        mode_card.setStyleSheet(
+            "QFrame { background: #141B29; border: 1px solid #2D3B55; border-radius: 10px; }"
+        )
+        mode_layout = QVBoxLayout(mode_card)
+        mode_layout.setContentsMargins(10, 8, 10, 8)
+        mode_layout.setSpacing(6)
+
+        mode_title = QLabel("Uçuş Modu Seçimi")
+        mode_title.setStyleSheet("font-weight: bold; font-size: 12px; color: #38BDF8; border: none;")
+        mode_layout.addWidget(mode_title)
+
+        mode_btn_row = QHBoxLayout()
+        self.follow_mode_btn = QPushButton("Takip (Follow)")
+        self.follow_mode_btn.setCheckable(True)
+        self.follow_mode_btn.setChecked(True)
+        self.circle_mode_btn = QPushButton("Etrafında Dön (Circle)")
+        self.circle_mode_btn.setCheckable(True)
+        self.follow_mode_btn.clicked.connect(lambda: self._select_flight_mode("FOLLOW"))
+        self.circle_mode_btn.clicked.connect(lambda: self._select_flight_mode("CIRCLE"))
+        mode_btn_row.addWidget(self.follow_mode_btn)
+        mode_btn_row.addWidget(self.circle_mode_btn)
+        mode_layout.addLayout(mode_btn_row)
+
+        # Circle-only controls (Direction & Orbit Speed)
+        self.orbit_controls = QWidget()
+        self.orbit_controls.setVisible(False)
+        orbit_l = QVBoxLayout(self.orbit_controls)
+        orbit_l.setContentsMargins(0, 4, 0, 0)
+        orbit_l.setSpacing(6)
+
+        dir_row = QHBoxLayout()
+        self.orbit_left_btn = QPushButton("↺ Sola Dön")
+        self.orbit_left_btn.setCheckable(True)
+        self.orbit_right_btn = QPushButton("↻ Sağa Dön")
+        self.orbit_right_btn.setCheckable(True)
+        self.orbit_right_btn.setChecked(True)
+        self.orbit_left_btn.clicked.connect(lambda: self._select_orbit_dir(-1))
+        self.orbit_right_btn.clicked.connect(lambda: self._select_orbit_dir(1))
+        dir_row.addWidget(self.orbit_left_btn)
+        dir_row.addWidget(self.orbit_right_btn)
+        orbit_l.addLayout(dir_row)
+
+        self.orbit_speed_slider, self.orbit_speed_lbl = self._add_slider(
+            orbit_l,
+            "Dönüş Hızı (%)",
+            int(self.config.orbit_min_speed_pct * 100),
+            int(self.config.orbit_max_speed_pct * 100),
+            int(self.config.orbit_speed_pct_default * 100),
+        )
+        self.orbit_speed_slider.valueChanged.connect(self._emit_orbit_params)
+        mode_layout.addWidget(self.orbit_controls)
+        root.addWidget(mode_card)
+        self._update_mode_button_styles("FOLLOW", 1)
+
         # 2. Step Cards (4-Stage FSM)
         self.step1_card = self._make_step_card(
             "ADIM 1: Donanım Bağlantısı",
@@ -78,9 +136,10 @@ class WizardPanel(QWidget):
         root.addWidget(self.step1_card)
 
         self.step2_card = self._make_step_card(
-            "ADIM 2: Sağ Joystick Kalibrasyonu",
+            "ADIM 2: Sanal Joystick Kalibrasyonu",
             "Telefonu yatay tutun ve DJI Fly'ı açın. Sol görüntüdeki SAĞ SANAL JOYSTICK merkezine bir kez tıklayın.",
         )
+        self.step2_desc_lbl = self.step2_card.findChild(QLabel, "StepDesc")
         self.recalibrate_btn = QPushButton("Sıfırla / Yeniden Kalibre Et")
         self.recalibrate_btn.setStyleSheet(
             "QPushButton { background: #1E293B; color: #E2E8F0; border: 1px solid #475569; "
@@ -189,6 +248,7 @@ class WizardPanel(QWidget):
         title_lbl.setStyleSheet("font-weight: bold; font-size: 13px; color: #F8FAFC;")
 
         desc_lbl = QLabel(desc)
+        desc_lbl.setObjectName("StepDesc")
         desc_lbl.setWordWrap(True)
         desc_lbl.setStyleSheet("font-size: 11.5px; color: #CBD5E1;")
 
@@ -332,6 +392,51 @@ class WizardPanel(QWidget):
             self.speed_slider.setEnabled(True)
         self.safe_mode_changed.emit(checked)
         self._emit_pd_params()
+
+    def _select_flight_mode(self, mode: str) -> None:
+        is_circle = mode == "CIRCLE"
+        self.follow_mode_btn.setChecked(not is_circle)
+        self.circle_mode_btn.setChecked(is_circle)
+        self.orbit_controls.setVisible(is_circle)
+        if is_circle:
+            self.step2_desc_lbl.setText(
+                "Circle Modu için önce SOL ALT köşedeki Sol Joystick merkezine, "
+                "ardından SAĞ ALT köşedeki Sağ Joystick merkezine tıklayın."
+            )
+        else:
+            self.step2_desc_lbl.setText(
+                "Telefonu yatay tutun ve DJI Fly'ı açın. Sol görüntüdeki SAĞ SANAL JOYSTICK merkezine bir kez tıklayın."
+            )
+        direction = 1 if self.orbit_right_btn.isChecked() else -1
+        self._update_mode_button_styles(mode, direction)
+        self.flight_mode_changed.emit(mode)
+
+    def _select_orbit_dir(self, direction: int) -> None:
+        self.orbit_left_btn.setChecked(direction < 0)
+        self.orbit_right_btn.setChecked(direction >= 0)
+        mode = "CIRCLE" if self.circle_mode_btn.isChecked() else "FOLLOW"
+        self._update_mode_button_styles(mode, direction)
+        self._emit_orbit_params()
+
+    def _emit_orbit_params(self) -> None:
+        direction = 1 if self.orbit_right_btn.isChecked() else -1
+        pct = self.orbit_speed_slider.value() / 100.0
+        self.orbit_speed_lbl.setText(f"Dönüş Hızı (%): %{self.orbit_speed_slider.value()}")
+        self.orbit_params_changed.emit(direction, pct)
+
+    def _update_mode_button_styles(self, mode: str, direction: int) -> None:
+        active_css = (
+            "QPushButton { background: #2563EB; color: #FFFFFF; font-weight: bold; "
+            "border-radius: 6px; padding: 6px; font-size: 11.5px; }"
+        )
+        idle_css = (
+            "QPushButton { background: #1E293B; color: #94A3B8; font-weight: bold; "
+            "border: 1px solid #334155; border-radius: 6px; padding: 6px; font-size: 11.5px; }"
+        )
+        self.follow_mode_btn.setStyleSheet(active_css if mode == "FOLLOW" else idle_css)
+        self.circle_mode_btn.setStyleSheet(active_css if mode == "CIRCLE" else idle_css)
+        self.orbit_left_btn.setStyleSheet(active_css if direction < 0 else idle_css)
+        self.orbit_right_btn.setStyleSheet(active_css if direction >= 0 else idle_css)
 
     def _emit_pd_params(self) -> None:
         kp_roll = self.kp_roll_slider.value() / 100.0

@@ -1,4 +1,4 @@
-"""Persistent ADB shell bridge with landscape/portrait physical screen scaling."""
+"""Persistent ADB shell bridge with single-touch and ABS_MT_SLOT multi-touch."""
 
 from __future__ import annotations
 
@@ -13,13 +13,35 @@ class ADBBridge:
     """Low-latency Android touch controller over a persistent `adb shell` pipe."""
 
     _WM_SIZE_RE = re.compile(r"(\d+)\s*x\s*(\d+)")
+    _DEVICE_HEADER_RE = re.compile(r"add device \d+:\s*(/dev/input/event\d+)")
+    _MT_X_RE = re.compile(r"(?:ABS_MT_POSITION_X|0035)\s*:.*?max\s+(\d+)")
+    _MT_Y_RE = re.compile(r"(?:ABS_MT_POSITION_Y|0036)\s*:.*?max\s+(\d+)")
+
+    # Linux input event constants for sendevent multi-touch (Type A/B Protocol B)
+    _EV_SYN = 0
+    _SYN_REPORT = 0
+    _EV_KEY = 1
+    _BTN_TOUCH = 330
+    _EV_ABS = 3
+    _ABS_MT_SLOT = 47
+    _ABS_MT_POSITION_X = 53
+    _ABS_MT_POSITION_Y = 54
+    _ABS_MT_TRACKING_ID = 57
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[str]] = None
+
+        # Single-touch state (FOLLOW mode via `input touchscreen motionevent`)
         self._touch_active: bool = False
         self._last_x: int = 0
         self._last_y: int = 0
+
+        # Multi-touch state (CIRCLE mode via `sendevent` ABS_MT_SLOT 0 & 1)
+        self._dual_touch_active: bool = False
+        self._touch_device: Optional[str] = None
+        self._abs_max_x: Optional[int] = None
+        self._abs_max_y: Optional[int] = None
 
         # Physical device dimensions normalized into long/short edges.
         self._phys_long: Optional[int] = None
@@ -76,7 +98,6 @@ class ADBBridge:
         if not matches:
             return None
 
-        # Prefer the last line (Override size if present, else Physical size).
         w_str, h_str = matches[-1]
         w, h = int(w_str), int(h_str)
         if w <= 0 or h <= 0:
@@ -92,15 +113,69 @@ class ADBBridge:
             self._phys_long = max(width, height)
             self._phys_short = min(width, height)
 
+    @classmethod
+    def parse_getevent_output(cls, output: str) -> Optional[Tuple[str, int, int]]:
+        """Parse `adb shell getevent -pl` to locate touchscreen node & ABS_MT max."""
+        current_dev: Optional[str] = None
+        max_x: Optional[int] = None
+        max_y: Optional[int] = None
+
+        for line in output.splitlines():
+            dev_match = cls._DEVICE_HEADER_RE.search(line)
+            if dev_match:
+                if current_dev and max_x is not None and max_y is not None:
+                    return (current_dev, max_x, max_y)
+                current_dev = dev_match.group(1)
+                max_x = None
+                max_y = None
+                continue
+
+            if current_dev is None:
+                continue
+
+            xm = cls._MT_X_RE.search(line)
+            if xm:
+                max_x = int(xm.group(1))
+            ym = cls._MT_Y_RE.search(line)
+            if ym:
+                max_y = int(ym.group(1))
+
+        if current_dev and max_x is not None and max_y is not None:
+            return (current_dev, max_x, max_y)
+        return None
+
+    def query_touch_device(self) -> Optional[Tuple[str, int, int]]:
+        """Detect `/dev/input/eventX` and (abs_max_x, abs_max_y) via `getevent -pl`."""
+        try:
+            res = subprocess.run(
+                ["adb", "shell", "getevent", "-pl"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return None
+
+        parsed = self.parse_getevent_output(res.stdout)
+        if parsed is not None:
+            self._touch_device, self._abs_max_x, self._abs_max_y = parsed
+        return parsed
+
+    def set_touch_device(self, device_path: str, abs_max_x: int, abs_max_y: int) -> None:
+        """Explicitly configure multi-touch device node and axis bounds."""
+        self._touch_device = device_path
+        self._abs_max_x = abs_max_x
+        self._abs_max_y = abs_max_y
+
+    @property
+    def touch_device(self) -> Optional[str]:
+        return self._touch_device
+
     def map_frame_to_device(
         self, frame_x: float, frame_y: float, frame_w: int, frame_h: int
     ) -> Tuple[int, int]:
-        """Scale scrcpy frame coordinates to physical Android touchscreen pixels.
-
-        `adb shell wm size` reports portrait dimensions (e.g., 1260x2800) while
-        DJI Fly runs in landscape. Mapping the frame's long edge to `phys_long`
-        and short edge to `phys_short` prevents inverted/skewed axes.
-        """
+        """Scale scrcpy frame coordinates to physical Android touchscreen pixels."""
         if frame_w <= 0 or frame_h <= 0:
             return (int(round(frame_x)), int(round(frame_y)))
 
@@ -117,20 +192,41 @@ class ADBBridge:
             dev_w = self._phys_short
             dev_h = self._phys_long
 
-        scale_x = dev_w / float(frame_w)
-        scale_y = dev_h / float(frame_h)
+        dev_x = int(round(frame_x * (dev_w / float(frame_w))))
+        dev_y = int(round(frame_y * (dev_h / float(frame_h))))
+        return (max(0, min(dev_w - 1, dev_x)), max(0, min(dev_h - 1, dev_y)))
 
-        dev_x = int(round(frame_x * scale_x))
-        dev_y = int(round(frame_y * scale_y))
-        dev_x = max(0, min(dev_w - 1, dev_x))
-        dev_y = max(0, min(dev_h - 1, dev_y))
-        return (dev_x, dev_y)
+    def map_frame_to_mt_raw(
+        self, frame_x: float, frame_y: float, frame_w: int, frame_h: int
+    ) -> Tuple[int, int]:
+        """Scale scrcpy frame coords to raw portrait digitizer (ABS_MT_POSITION_X/Y)."""
+        if (
+            self._abs_max_x is None
+            or self._abs_max_y is None
+            or frame_w <= 0
+            or frame_h <= 0
+        ):
+            return (int(round(frame_x)), int(round(frame_y)))
+
+        nx = max(0.0, min(1.0, frame_x / float(frame_w)))
+        ny = max(0.0, min(1.0, frame_y / float(frame_h)))
+
+        # Digitizer axes stay portrait while DJI Fly runs in landscape (ROTATION_90).
+        if frame_w >= frame_h and self._abs_max_y >= self._abs_max_x:
+            raw_x = int(round((1.0 - ny) * self._abs_max_x))
+            raw_y = int(round(nx * self._abs_max_y))
+        else:
+            raw_x = int(round(nx * self._abs_max_x))
+            raw_y = int(round(ny * self._abs_max_y))
+
+        raw_x = max(0, min(self._abs_max_x, raw_x))
+        raw_y = max(0, min(self._abs_max_y, raw_y))
+        return (raw_x, raw_y)
 
     # ------------------------------------------------------------------
     # Persistent Shell Pipe & Motion Events
     # ------------------------------------------------------------------
     def _ensure_shell_locked(self) -> bool:
-        """Open persistent `adb shell` pipe if not already alive (caller holds lock)."""
         if self._proc is not None and self._proc.poll() is None:
             return True
         try:
@@ -148,7 +244,6 @@ class ADBBridge:
             return False
 
     def _write_cmd_locked(self, cmd: str) -> bool:
-        """Write a single command line to the persistent ADB shell pipe."""
         if not self._ensure_shell_locked():
             return False
         assert self._proc is not None and self._proc.stdin is not None
@@ -194,21 +289,105 @@ class ADBBridge:
                 self._last_y = dev_y
             return (ok, dev_x, dev_y)
 
-    def release_touch(self) -> bool:
-        """Send `motionevent UP` at the last touched coordinate to hover safely."""
-        with self._lock:
-            if not self._touch_active:
-                return True
-            ok = self._write_cmd_locked(
-                f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n"
+    def build_dual_touch_commands(
+        self,
+        left_raw: Tuple[int, int],
+        right_raw: Tuple[int, int],
+        is_initial: bool,
+    ) -> str:
+        """Build batched `sendevent` commands for ABS_MT_SLOT 0 and SLOT 1."""
+        dev = self._touch_device
+        assert dev is not None
+        lx, ly = left_raw
+        rx, ry = right_raw
+        cmds = []
+
+        # Slot 0: Left Virtual Joystick (Yaw)
+        cmds.append(f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_SLOT} 0")
+        if is_initial:
+            cmds.append(
+                f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_TRACKING_ID} 100"
             )
-            self._touch_active = False
+        cmds.append(f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_POSITION_X} {lx}")
+        cmds.append(f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_POSITION_Y} {ly}")
+
+        # Slot 1: Right Virtual Joystick (Roll + Pitch)
+        cmds.append(f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_SLOT} 1")
+        if is_initial:
+            cmds.append(
+                f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_TRACKING_ID} 101"
+            )
+        cmds.append(f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_POSITION_X} {rx}")
+        cmds.append(f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_POSITION_Y} {ry}")
+
+        if is_initial:
+            cmds.append(f"sendevent {dev} {self._EV_KEY} {self._BTN_TOUCH} 1")
+
+        cmds.append(f"sendevent {dev} {self._EV_SYN} {self._SYN_REPORT} 0")
+        return "\n".join(cmds) + "\n"
+
+    def build_dual_release_commands(self) -> str:
+        """Build `sendevent` commands to release both SLOT 0 and SLOT 1."""
+        dev = self._touch_device
+        assert dev is not None
+        cmds = [
+            f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_SLOT} 0",
+            f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_TRACKING_ID} -1",
+            f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_SLOT} 1",
+            f"sendevent {dev} {self._EV_ABS} {self._ABS_MT_TRACKING_ID} -1",
+            f"sendevent {dev} {self._EV_KEY} {self._BTN_TOUCH} 0",
+            f"sendevent {dev} {self._EV_SYN} {self._SYN_REPORT} 0",
+        ]
+        return "\n".join(cmds) + "\n"
+
+    def send_dual_touch(
+        self,
+        left_xy: Tuple[float, float],
+        right_xy: Tuple[float, float],
+        frame_w: int = 0,
+        frame_h: int = 0,
+    ) -> bool:
+        """Simultaneously update Slot 0 (Left Stick) and Slot 1 (Right Stick)."""
+        if self._touch_device is None:
+            return False
+
+        if frame_w > 0 and frame_h > 0:
+            left_raw = self.map_frame_to_mt_raw(left_xy[0], left_xy[1], frame_w, frame_h)
+            right_raw = self.map_frame_to_mt_raw(
+                right_xy[0], right_xy[1], frame_w, frame_h
+            )
+        else:
+            left_raw = (int(round(left_xy[0])), int(round(left_xy[1])))
+            right_raw = (int(round(right_xy[0])), int(round(right_xy[1])))
+
+        with self._lock:
+            is_initial = not self._dual_touch_active
+            batch = self.build_dual_touch_commands(left_raw, right_raw, is_initial)
+            ok = self._write_cmd_locked(batch)
+            if ok:
+                self._dual_touch_active = True
+            return ok
+
+    def release_touch(self) -> bool:
+        """Release single-touch and both multi-touch slots so the drone hovers."""
+        with self._lock:
+            ok = True
+            if self._touch_active:
+                ok = self._write_cmd_locked(
+                    f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n"
+                )
+                self._touch_active = False
+
+            if self._dual_touch_active and self._touch_device is not None:
+                ok_mt = self._write_cmd_locked(self.build_dual_release_commands())
+                self._dual_touch_active = False
+                ok = ok and ok_mt
             return ok
 
     @property
     def is_touch_active(self) -> bool:
         with self._lock:
-            return self._touch_active
+            return self._touch_active or self._dual_touch_active
 
     def close(self) -> None:
         """Release any active touch and terminate the persistent ADB shell."""

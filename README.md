@@ -43,7 +43,7 @@ python main.py
 
 ## 3. Saha Kullanım Akışı (4 Adımlı Sihirbaz)
 
-1. **Adım 1 — Donanım Bağlantısı:** Nothing Phone 3'ü USB-C ile, Sony DualSense kontrolcüsünü Bluetooth veya USB ile MacBook'a bağlayın. Her iki rozet yeşil olduğunda sistem otomatik Adım 2'ye geçer. *(Telefon bağlı değilken test için üst çubuktaki **Demo Video Modu (.mp4 Aç)** butonunu kullanabilirsiniz.)*
+1. **Adım 1 — Donanım Bağlantısı:** Nothing Phone 3'ü USB-C ile, Sony DualSense kontrolcüsünü Bluetooth veya USB ile MacBook'a bağlayın. Her iki rozet yeşil olduğunda sistem otomatik Adım 2'ye geçer. *(Telefon bağlı değilken Follow veya Circle modunu test etmek için üst çubuktaki **Demo Modu (Video / Görsel Aç)** butonundan `.mp4/.mov` video veya `.jpg/.png` görsel seçebilirsiniz.)*
 2. **Adım 2 — Sağ Joystick Kalibrasyonu:** Telefonu yatay tutarak **DJI Fly** uygulamasını açın. Sol video ekranında sağ alt köşede görünen kesikli **Hayalet Joystick** rehberinin içindeki sanal sağ joystick merkezine bir kez tıklayın.
 3. **Adım 3 — Kalkış ve Hedef Kilidi:** DualSense ile dronu 3-4 metre yüksekliğe kaldırın, ardından ekranda takip edilecek arabanın üzerine tıklayın.
 4. **Adım 4 — Otonom Takip:** `SPACE` tuşuna basın veya **OTONOM TAKİBİ BAŞLAT** butonuna tıklayın.

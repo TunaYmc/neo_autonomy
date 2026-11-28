@@ -61,6 +61,7 @@ class AutonomyWorker(QThread):
         self._running = True
         self._is_tracking = False
         self._joystick_center: Optional[Tuple[float, float]] = None
+        self._left_joystick_center: Optional[Tuple[float, float]] = None
         self._last_frame_w = 0
         self._last_frame_h = 0
 
@@ -73,6 +74,9 @@ class AutonomyWorker(QThread):
 
     def set_joystick_center(self, center: Optional[Tuple[float, float]]) -> None:
         self._joystick_center = center
+
+    def set_left_joystick_center(self, center: Optional[Tuple[float, float]]) -> None:
+        self._left_joystick_center = center
 
     def stop_worker(self) -> None:
         self._running = False
@@ -120,6 +124,11 @@ class AutonomyWorker(QThread):
                         self.adb.release_touch()
                     else:
                         jcx, jcy = self._joystick_center
+                        ljcx, ljcy = (
+                            self._left_joystick_center
+                            if self._left_joystick_center is not None
+                            else (None, None)
+                        )
                         pd_out = self.pd.compute(
                             target_cx=track_res.locked_target.cx,
                             current_area=track_res.locked_target.area,
@@ -128,11 +137,25 @@ class AutonomyWorker(QThread):
                             joy_cx=jcx,
                             joy_cy=jcy,
                             dt=dt,
+                            left_joy_cx=ljcx,
+                            left_joy_cy=ljcy,
                         )
                         if not demo_mode:
-                            self.adb.send_touch_move(
-                                pd_out.touch_x, pd_out.touch_y, fw, fh
-                            )
+                            if (
+                                self.pd.mode == "CIRCLE"
+                                and pd_out.left_touch_x is not None
+                                and pd_out.left_touch_y is not None
+                            ):
+                                self.adb.send_dual_touch(
+                                    (pd_out.left_touch_x, pd_out.left_touch_y),
+                                    (pd_out.touch_x, pd_out.touch_y),
+                                    fw,
+                                    fh,
+                                )
+                            else:
+                                self.adb.send_touch_move(
+                                    pd_out.touch_x, pd_out.touch_y, fw, fh
+                                )
 
                 latency_ms = (time.perf_counter() - loop_start) * 1000.0
                 inst_fps = 1.0 / max(dt, 1e-4)
@@ -163,6 +186,8 @@ class AutonomyWorker(QThread):
                 phone_ok = dev_state == "device"
                 if phone_ok:
                     self.adb.query_screen_size()
+                    if self.adb.touch_device is None:
+                        self.adb.query_touch_device()
                 ds_ok = self.dualsense.is_connected()
                 self.hardware_status.emit(phone_ok, ds_ok, demo_mode)
 
@@ -211,8 +236,10 @@ class MainWindow(QMainWindow):
 
         # FSM state
         self._step: int = 1
+        self._flight_mode: str = "FOLLOW"
         self._is_tracking: bool = False
         self._joystick_center: Optional[Tuple[float, float]] = None
+        self._left_joystick_center: Optional[Tuple[float, float]] = None
         self._phone_announced: bool = False
         self._last_voice_alert: str = ""
 
@@ -248,7 +275,7 @@ class MainWindow(QMainWindow):
         top_bar = QHBoxLayout()
         top_bar.setSpacing(12)
 
-        self.demo_btn = QPushButton("Demo Video Modu (.mp4 Aç)")
+        self.demo_btn = QPushButton("Demo Modu (Video / Görsel Aç)")
         self.demo_btn.setStyleSheet(
             "QPushButton { background: #1D4ED8; color: #FFFFFF; font-weight: bold; "
             "padding: 7px 14px; border-radius: 6px; }"
@@ -300,6 +327,8 @@ class MainWindow(QMainWindow):
         self.wizard.recalibrate_requested.connect(self._on_recalibrate)
         self.wizard.toggle_tracking_requested.connect(self._toggle_tracking)
         self.wizard.pd_params_changed.connect(self._on_pd_params_changed)
+        self.wizard.flight_mode_changed.connect(self._on_flight_mode_changed)
+        self.wizard.orbit_params_changed.connect(self._on_orbit_params_changed)
         self.dualsense_override_signal.connect(self._on_dualsense_override)
 
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_tracking)
@@ -316,15 +345,18 @@ class MainWindow(QMainWindow):
     def _on_open_demo_video(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Demo Video Seç (.mp4 / .mov)",
+            "Demo Video veya Görsel Seç",
             "",
-            "Video Dosyaları (*.mp4 *.mov *.avi);;Tüm Dosyalar (*)",
+            "Medya Dosyaları (*.mp4 *.mov *.avi *.mkv *.jpg *.jpeg *.png *.webp);;"
+            "Video (*.mp4 *.mov *.avi *.mkv);;"
+            "Görsel (*.jpg *.jpeg *.png *.webp);;"
+            "Tüm Dosyalar (*)",
         )
         if not file_path:
             return
-        if self.scrcpy.start_demo_video(file_path):
+        if self.scrcpy.start_demo_media(file_path):
             self.canvas.set_critical_overlay("")
-            self.tts.speak("Demo video modu aktif. Sağ joystick merkezine tıklayın.")
+            self.tts.speak("Demo modu aktif. Joystick kalibrasyonu yapabilirsiniz.")
             if self._step == 1:
                 self._set_step(2)
 
@@ -364,6 +396,23 @@ class MainWindow(QMainWindow):
             return
 
         if self._step == 2:
+            if self._flight_mode == "CIRCLE" and fx < (fw * 0.5):
+                click_alert = self.health.validate_left_joystick_click(fx, fy, fw, fh)
+                if click_alert is not None:
+                    self.wizard.set_alert(click_alert)
+                    self.tts.speak(click_alert.voice_msg, force=True)
+                    return
+
+                self._left_joystick_center = (fx, fy)
+                self.canvas.set_left_joystick_center(self._left_joystick_center)
+                self.worker.set_left_joystick_center(self._left_joystick_center)
+                if self._joystick_center is not None:
+                    self._set_step(3)
+                    self.tts.speak("Joystickler kalibre edildi")
+                else:
+                    self.tts.speak("Sol joystick kalibre edildi, şimdi sağ joystick merkezine tıklayın")
+                return
+
             click_alert = self.health.validate_joystick_click(fx, fy, fw, fh)
             if click_alert is not None:
                 self.wizard.set_alert(click_alert)
@@ -373,8 +422,11 @@ class MainWindow(QMainWindow):
             self._joystick_center = (fx, fy)
             self.canvas.set_joystick_center(self._joystick_center)
             self.worker.set_joystick_center(self._joystick_center)
-            self._set_step(3)
-            self.tts.speak("Joystick kalibre edildi")
+            if self._flight_mode == "FOLLOW" or self._left_joystick_center is not None:
+                self._set_step(3)
+                self.tts.speak("Joystick kalibre edildi")
+            else:
+                self.tts.speak("Sağ joystick kalibre edildi, şimdi sol joystick merkezine tıklayın")
 
         elif self._step in (3, 4):
             chosen = self.tracker.select_target_at(fx, fy)
@@ -385,10 +437,26 @@ class MainWindow(QMainWindow):
     def _on_recalibrate(self) -> None:
         self._set_tracking(False)
         self._joystick_center = None
+        self._left_joystick_center = None
         self.canvas.set_joystick_center(None)
+        self.canvas.set_left_joystick_center(None)
         self.worker.set_joystick_center(None)
+        self.worker.set_left_joystick_center(None)
         self.tracker.clear_target()
         self._set_step(2)
+
+    def _on_flight_mode_changed(self, mode: str) -> None:
+        self._set_tracking(False)
+        self._flight_mode = mode
+        self.pd.set_mode(mode)
+        self.canvas.set_flight_mode(mode)
+        if mode == "CIRCLE" and self._step >= 3 and self._left_joystick_center is None:
+            self._set_step(2)
+            self.tts.speak("Circle modu seçildi. Lütfen sol joystick merkezine tıklayın")
+
+    def _on_orbit_params_changed(self, direction: int, speed_pct: float) -> None:
+        self.pd.set_orbit_direction(direction)
+        self.pd.set_orbit_speed(speed_pct)
 
     def _toggle_tracking(self) -> None:
         if self._step != 4:
