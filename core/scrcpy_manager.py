@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 import cv2
@@ -50,7 +51,9 @@ def compute_client_bounds(
 
 
 class ScrcpyManager:
-    """Manages live scrcpy window capture (macOS & Windows) and looping demo video."""
+    """Manages live scrcpy window capture (macOS & Windows) and demo video/image."""
+
+    _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
     def __init__(
         self,
@@ -70,6 +73,7 @@ class ScrcpyManager:
         self.last_frame_is_stale: bool = False
         self._last_frame_sig: Optional[np.ndarray] = None
         self._demo_cap: Optional[cv2.VideoCapture] = None
+        self._demo_image: Optional[np.ndarray] = None
         self._demo_path: Optional[str] = None
         self._demo_fps: float = 30.0
         self._last_demo_frame_ts: float = 0.0
@@ -125,8 +129,24 @@ class ScrcpyManager:
                 self._scrcpy_proc = None
 
     def start_demo_video(self, video_path: str) -> bool:
+        """Open a demo video (.mp4/.mov/.avi) or static image (.png/.jpg/.webp/.bmp)."""
         self.stop_live_scrcpy()
         self.stop_demo_video()
+
+        if Path(video_path).suffix.lower() in self._IMAGE_EXTENSIONS:
+            try:
+                raw_bytes = np.fromfile(video_path, dtype=np.uint8)
+                img = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+            except Exception:
+                img = None
+            if img is None:
+                return False
+            self._demo_image = img
+            self._demo_path = video_path
+            self._demo_mode = True
+            self.is_running = True
+            self.last_frame_is_stale = False
+            return True
 
         # Use FFmpeg backend on Windows to avoid Media Foundation COM/handle leaks
         if sys.platform == "win32":
@@ -150,6 +170,7 @@ class ScrcpyManager:
         self._demo_mode = False
         self.is_running = False
         self._demo_path = None
+        self._demo_image = None
         if self._demo_cap is not None:
             self._demo_cap.release()
             self._demo_cap = None
@@ -240,7 +261,12 @@ class ScrcpyManager:
         return self._read_scrcpy_frame()
 
     def _read_demo_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self._demo_cap is None or not self.is_running:
+        if not self.is_running:
+            return (False, None)
+        if self._demo_image is not None:
+            self.last_frame_is_stale = False
+            return (True, self._demo_image)
+        if self._demo_cap is None:
             return (False, None)
 
         ok, frame = self._demo_cap.read()

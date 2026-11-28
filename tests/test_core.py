@@ -405,6 +405,23 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         # Minimized/tiny window rejected
         self.assertIsNone(compute_client_bounds(0, 0, 20, 20, 0, 0))
 
+    def test_demo_mode_supports_static_images(self) -> None:
+        mgr = scrcpy_mod.ScrcpyManager()
+        fake_img = object()
+        sys.modules["numpy"].uint8 = int
+        sys.modules["numpy"].fromfile = lambda _p, dtype=None: b"raw"
+        sys.modules["cv2"].IMREAD_COLOR = 1
+        sys.modules["cv2"].imdecode = lambda _b, _f: fake_img
+
+        ok = mgr.start_demo_video("test_frame.png")
+        self.assertTrue(ok)
+        self.assertTrue(mgr.is_demo_mode)
+        read_ok, frame = mgr.read_frame()
+        self.assertTrue(read_ok)
+        self.assertIs(frame, fake_img)
+        mgr.stop_demo_video()
+        self.assertFalse(mgr.is_demo_mode)
+
     def test_device_selection_priority_mps_cuda_cpu(self) -> None:
         mps_torch = types.SimpleNamespace(
             backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: True)),

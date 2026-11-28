@@ -287,7 +287,7 @@ class MainWindow(QMainWindow):
         top_bar = QHBoxLayout()
         top_bar.setSpacing(12)
 
-        self.demo_btn = QPushButton("Demo Video (.mp4)")
+        self.demo_btn = QPushButton("Demo Video / Görsel")
         self.demo_btn.setStyleSheet(
             "QPushButton { background: #1F2229; color: #F5F5F7; "
             "border: 1px solid rgba(255,255,255,0.08); border-radius: 7px; "
@@ -621,9 +621,9 @@ class MainWindow(QMainWindow):
         try:
             file_path, _ = QFileDialog.getOpenFileName(
                 self,
-                "Demo Video Seç (.mp4 / .mov)",
+                "Demo Video veya Görsel Seç",
                 "",
-                "Video Dosyaları (*.mp4 *.mov *.avi);;Tüm Dosyalar (*)",
+                "Medya Dosyaları (*.mp4 *.mov *.avi *.png *.jpg *.jpeg *.webp *.bmp);;Tüm Dosyalar (*)",
             )
             if not file_path:
                 return
