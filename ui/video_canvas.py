@@ -28,6 +28,7 @@ class VideoCanvas(QWidget):
     """Minimalist 60 FPS video monitor with corner reticles, gimbal rings, and radius handle."""
 
     canvas_clicked = Signal(float, float, int, int)  # frame_x, frame_y, frame_w, frame_h
+    canvas_roi_selected = Signal(float, float, float, float, int, int)  # x1, y1, x2, y2, fw, fh
     joystick_radius_changed = Signal(str, int)  # "LEFT" or "RIGHT", radius_px
 
     def __init__(
@@ -62,8 +63,11 @@ class VideoCanvas(QWidget):
         self._latency_ms: float = 0.0
         self._critical_overlay_msg: str = ""
 
-        # Handle drag state for interactive radius resizing
+        # Handle drag state for interactive radius resizing and ROI box selection
         self._dragging_radius_side: Optional[str] = None
+        self._press_widget_pos: Optional[QPointF] = None
+        self._drag_current_widget_pos: Optional[QPointF] = None
+        self._is_dragging_roi: bool = False
 
     def set_step(self, step: int) -> None:
         self._current_step = step
@@ -220,11 +224,9 @@ class VideoCanvas(QWidget):
                 self._dragging_radius_side = handle_side
                 return
 
-            mapped = self._widget_to_frame(pos.x(), pos.y())
-            if mapped is not None:
-                self.canvas_clicked.emit(
-                    mapped[0], mapped[1], self._frame_w, self._frame_h
-                )
+            self._press_widget_pos = pos
+            self._drag_current_widget_pos = pos
+            self._is_dragging_roi = False
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
@@ -249,10 +251,54 @@ class VideoCanvas(QWidget):
                     self.joystick_radius_changed.emit(self._dragging_radius_side, new_r)
                     self.update()
             return
+
+        if self._press_widget_pos is not None and self._qimage is not None:
+            pos = event.position()
+            if math.hypot(pos.x() - self._press_widget_pos.x(), pos.y() - self._press_widget_pos.y()) >= 10.0:
+                self._is_dragging_roi = True
+                self._drag_current_widget_pos = pos
+                self.update()
+            return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        self._dragging_radius_side = None
+        if self._dragging_radius_side is not None:
+            self._dragging_radius_side = None
+            super().mouseReleaseEvent(event)
+            return
+
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self._press_widget_pos is not None
+            and self._qimage is not None
+        ):
+            press_pos = self._press_widget_pos
+            drag_pos = self._drag_current_widget_pos
+            is_roi = self._is_dragging_roi
+            self._press_widget_pos = None
+            self._drag_current_widget_pos = None
+            self._is_dragging_roi = False
+
+            if is_roi and drag_pos is not None:
+                p1 = self._widget_to_frame(press_pos.x(), press_pos.y())
+                p2 = self._widget_to_frame(drag_pos.x(), drag_pos.y())
+                if p1 is not None and p2 is not None:
+                    if abs(p2[0] - p1[0]) >= 20.0 and abs(p2[1] - p1[1]) >= 20.0:
+                        self.canvas_roi_selected.emit(
+                            min(p1[0], p2[0]),
+                            min(p1[1], p2[1]),
+                            max(p1[0], p2[0]),
+                            max(p1[1], p2[1]),
+                            self._frame_w,
+                            self._frame_h,
+                        )
+            else:
+                mapped = self._widget_to_frame(press_pos.x(), press_pos.y())
+                if mapped is not None:
+                    self.canvas_clicked.emit(
+                        mapped[0], mapped[1], self._frame_w, self._frame_h
+                    )
+            self.update()
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -295,6 +341,17 @@ class VideoCanvas(QWidget):
             painter.drawImage(self._draw_rect, self._qimage)
             self._draw_minimal_reticles(painter)
             self._draw_gimbal_rings(painter)
+            if (
+                self._is_dragging_roi
+                and self._press_widget_pos is not None
+                and self._drag_current_widget_pos is not None
+            ):
+                sel_rect = QRectF(
+                    self._press_widget_pos, self._drag_current_widget_pos
+                ).normalized()
+                painter.setPen(QPen(QColor("#0A84FF"), 1.5, Qt.PenStyle.DashLine))
+                painter.setBrush(QColor(10, 132, 255, 25))
+                painter.drawRect(sel_rect)
             self._draw_status_capsule(painter)
 
         # Outer 1.5px status border
@@ -416,9 +473,14 @@ class VideoCanvas(QWidget):
                 painter.drawLine(QPointF(c.x(), c.y() - 7), QPointF(c.x(), c.y() + 7))
 
                 painter.setFont(QFont("Menlo", 10, QFont.Weight.DemiBold))
+                label_txt = (
+                    "ROI"
+                    if det.label == "ROI"
+                    else f"ID {det.track_id:02d} • {int(round(det.conf * 100))}%"
+                )
                 painter.drawText(
                     QPointF(r.left(), max(16.0, r.top() - 6)),
-                    f"ID {det.track_id:02d} • {int(round(det.conf * 100))}%",
+                    label_txt,
                 )
 
         if self._locked_target is None and self._coasting_pt is not None:

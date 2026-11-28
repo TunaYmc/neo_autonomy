@@ -483,6 +483,47 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertTrue(res.target_lost)
         self.assertFalse(res.is_coasting)
 
+    def test_expanded_coco_classes_and_roi_selection(self) -> None:
+        cfg = AppConfig()
+        self.assertEqual(cfg.yolo_classes, (0, 1, 2, 3, 5, 7, 8))
+
+        vt = VisionTracker(cfg, load_model=False)
+        moto = vision_mod.Detection(
+            track_id=12, cls_id=3, label="Motorsiklet", conf=0.88, x1=300, y1=200, x2=380, y2=320
+        )
+        # ROI overlapping > 50% with motorcycle locks onto ByteTrack ID 12
+        locked = vt.select_roi(295, 195, 385, 325, detections=[moto])
+        self.assertIsNotNone(locked)
+        self.assertEqual(vt.locked_track_id, 12)
+        self.assertFalse(vt._roi_mode)
+
+        # ROI over empty region falls back to CSRT tracker
+        class _FakeCSRT:
+            def init(self, _f, _b) -> None:
+                pass
+
+            def update(self, _f):
+                return (True, (50, 50, 80, 60))
+
+        class _FakeFrame:
+            shape = (400, 600, 3)
+
+        orig_csrt = getattr(sys.modules["cv2"], "TrackerCSRT_create", None)
+        sys.modules["cv2"].TrackerCSRT_create = lambda: _FakeCSRT()
+        try:
+            roi_det = vt.select_roi(50, 50, 130, 110, detections=[], frame=_FakeFrame())
+        finally:
+            if orig_csrt is None:
+                delattr(sys.modules["cv2"], "TrackerCSRT_create")
+            else:
+                sys.modules["cv2"].TrackerCSRT_create = orig_csrt
+
+        self.assertIsNotNone(roi_det)
+        assert roi_det is not None
+        self.assertEqual(roi_det.label, "ROI")
+        self.assertTrue(vt._roi_mode)
+        self.assertAlmostEqual(vt.target_area or 0.0, 4800.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,9 +83,18 @@ class TrackResult:
 
 
 class VisionTracker:
-    """Thread-safe YOLOv8n + ByteTrack tracker with occlusion coasting and Auto Re-ID."""
+    """Thread-safe YOLOv8n + ByteTrack tracker with occlusion coasting, Re-ID, and CSRT ROI."""
 
-    _CLASS_NAMES = {2: "Arac", 3: "Motosiklet", 7: "Kamyon"}
+    _CLASS_NAMES = {
+        0: "Insan",
+        1: "Bisiklet",
+        2: "Arac",
+        3: "Motorsiklet",
+        5: "Otobus",
+        7: "Kamyon",
+        8: "Tekne",
+    }
+    _ROI_TRACK_ID = 9999
 
     def __init__(self, config: Optional[AppConfig] = None, load_model: bool = True) -> None:
         self.config = config or AppConfig()
@@ -101,6 +110,11 @@ class VisionTracker:
         self._last_seen_ts: Optional[float] = None
         self._last_detections: List[Detection] = []
         self._last_box_w: float = 80.0
+        self._last_frame: Optional[np.ndarray] = None
+
+        # Optional CSRT visual ROI tracker when user draws a box over non-YOLO objects
+        self._roi_mode: bool = False
+        self._csrt_tracker = None
 
         # Two-stage EMA smoothing + velocity state for Target Coasting
         self.alpha_pos: float = self.config.ema_alpha_pos
@@ -142,7 +156,7 @@ class VisionTracker:
                 self.target_area = (frame_w * frame_h) * (clamped / 100.0)
 
     def clear_target(self) -> None:
-        """Reset locked target ID, EMA state, velocity, and failsafe timer."""
+        """Reset locked target ID, CSRT ROI state, EMA state, velocity, and failsafe timer."""
         with self._lock:
             self.locked_track_id = None
             self.target_area = None
@@ -153,11 +167,22 @@ class VisionTracker:
             self._smooth_area = None
             self._vel_x = 0.0
             self._vel_y = 0.0
+            self._roi_mode = False
+            self._csrt_tracker = None
+
+    @staticmethod
+    def _create_csrt_tracker():
+        if hasattr(cv2, "TrackerCSRT_create"):
+            return cv2.TrackerCSRT_create()
+        legacy = getattr(cv2, "legacy", None)
+        if legacy is not None and hasattr(legacy, "TrackerCSRT_create"):
+            return legacy.TrackerCSRT_create()
+        return None
 
     def select_target_at(
         self, x: float, y: float, detections: Optional[List[Detection]] = None
     ) -> Optional[Detection]:
-        """Lock onto the vehicle bounding box containing (x, y)."""
+        """Lock onto the vehicle/object bounding box containing (x, y)."""
         with self._lock:
             candidates = detections if detections is not None else list(self._last_detections)
             hits = [
@@ -169,6 +194,8 @@ class VisionTracker:
                 return None
 
             chosen = min(hits, key=lambda d: d.area)
+            self._roi_mode = False
+            self._csrt_tracker = None
             self.locked_track_id = chosen.track_id
             self.target_area = chosen.area
             self._locked_cls_id = chosen.cls_id
@@ -181,8 +208,118 @@ class VisionTracker:
             self._last_seen_ts = time.monotonic()
             return chosen
 
+    def select_roi(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        detections: Optional[List[Detection]] = None,
+        frame: Optional[np.ndarray] = None,
+    ) -> Optional[Detection]:
+        """Lock onto an overlapping (>50%) YOLO detection, or start CSRT ROI tracking."""
+        rx1, rx2 = min(x1, x2), max(x1, x2)
+        ry1, ry2 = min(y1, y2), max(y1, y2)
+        rw, rh = rx2 - rx1, ry2 - ry1
+        roi_area = rw * rh
+        if rw < 20.0 or rh < 20.0 or roi_area <= 0.0:
+            return None
+
+        with self._lock:
+            candidates = detections if detections is not None else list(self._last_detections)
+            best_det: Optional[Detection] = None
+            best_overlap = 0.50
+            for det in candidates:
+                ix1 = max(rx1, det.x1)
+                iy1 = max(ry1, det.y1)
+                ix2 = min(rx2, det.x2)
+                iy2 = min(ry2, det.y2)
+                if ix2 <= ix1 or iy2 <= iy1:
+                    continue
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                overlap = max(inter / roi_area, inter / max(1.0, det.area))
+                if overlap > best_overlap:
+                    best_overlap = overlap
+                    best_det = det
+
+            if best_det is not None:
+                self._roi_mode = False
+                self._csrt_tracker = None
+                self.locked_track_id = best_det.track_id
+                self.target_area = best_det.area
+                self._locked_cls_id = best_det.cls_id
+                self._last_box_w = max(20.0, best_det.width)
+                self._smooth_cx = best_det.cx
+                self._smooth_cy = best_det.cy
+                self._smooth_area = best_det.area
+                self._vel_x = 0.0
+                self._vel_y = 0.0
+                self._last_seen_ts = time.monotonic()
+                return best_det
+
+            src_frame = frame if frame is not None else self._last_frame
+            if src_frame is None:
+                return None
+            tracker = self._create_csrt_tracker()
+            if tracker is None:
+                return None
+
+            fh, fw = src_frame.shape[:2]
+            bx = max(0, min(fw - 2, int(round(rx1))))
+            by = max(0, min(fh - 2, int(round(ry1))))
+            bw = max(2, min(fw - bx, int(round(rw))))
+            bh = max(2, min(fh - by, int(round(rh))))
+            tracker.init(src_frame, (bx, by, bw, bh))
+
+            self._csrt_tracker = tracker
+            self._roi_mode = True
+            self.locked_track_id = self._ROI_TRACK_ID
+            self.target_area = float(bw * bh)
+            self._locked_cls_id = -1
+            self._last_box_w = float(bw)
+            self._smooth_cx = bx + bw * 0.5
+            self._smooth_cy = by + bh * 0.5
+            self._smooth_area = float(bw * bh)
+            self._vel_x = 0.0
+            self._vel_y = 0.0
+            self._last_seen_ts = time.monotonic()
+            return Detection(
+                track_id=self._ROI_TRACK_ID,
+                cls_id=-1,
+                label="ROI",
+                conf=1.0,
+                x1=float(bx),
+                y1=float(by),
+                x2=float(bx + bw),
+                y2=float(by + bh),
+            )
+
     def update(self, frame: np.ndarray, now: Optional[float] = None) -> TrackResult:
-        """Downscale >640px frames, run YOLOv8n (imgsz=480) + ByteTrack, and rescale boxes."""
+        """Run CSRT ROI tracker (if active) or YOLOv8n (imgsz=480) + ByteTrack."""
+        with self._lock:
+            self._last_frame = frame
+            roi_active = self._roi_mode and self._csrt_tracker is not None
+            csrt = self._csrt_tracker
+
+        if roi_active and csrt is not None:
+            ok, bbox = csrt.update(frame)
+            detections_roi: List[Detection] = []
+            if ok:
+                bx, by, bw, bh = [float(v) for v in bbox]
+                detections_roi.append(
+                    Detection(
+                        track_id=self._ROI_TRACK_ID,
+                        cls_id=-1,
+                        label="ROI",
+                        conf=1.0,
+                        x1=bx,
+                        y1=by,
+                        x2=bx + bw,
+                        y2=by + bh,
+                    )
+                )
+            return self.evaluate_detections(detections_roi, now=now)
+
         if self._model is None:
             self.load_model()
         assert self._model is not None

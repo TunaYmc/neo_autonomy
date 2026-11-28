@@ -335,6 +335,7 @@ class MainWindow(QMainWindow):
 
     def _wire_signals(self) -> None:
         self.canvas.canvas_clicked.connect(self._on_canvas_clicked)
+        self.canvas.canvas_roi_selected.connect(self._on_canvas_roi_selected)
         self.canvas.joystick_radius_changed.connect(self._on_joystick_radius_changed)
         self.wizard.joystick_radius_changed.connect(self._on_joystick_radius_changed)
         self.wizard.calibrate_side_requested.connect(self._on_calibrate_side_requested)
@@ -681,6 +682,16 @@ class MainWindow(QMainWindow):
 
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_target_at(fx, fy)
+            if chosen is not None:
+                self._set_step(4)
+
+    def _on_canvas_roi_selected(
+        self, x1: float, y1: float, x2: float, y2: float, fw: int, fh: int
+    ) -> None:
+        if self.health.check_orientation(fw, fh) is not None:
+            return
+        if self._step in (3, 4) and self._flight_mode != "MANUAL":
+            chosen = self.tracker.select_roi(x1, y1, x2, y2)
             if chosen is not None:
                 self._set_step(4)
 
