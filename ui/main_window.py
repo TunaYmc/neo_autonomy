@@ -271,38 +271,44 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(8)
 
-        # --- Top Control Bar ---
+        # --- Top macOS Unified Toolbar ---
         top_bar = QHBoxLayout()
-        top_bar.setSpacing(12)
+        top_bar.setSpacing(10)
 
         self.demo_btn = QPushButton("Demo Modu (Video / Görsel Aç)")
         self.demo_btn.setStyleSheet(
-            "QPushButton { background: #1D4ED8; color: #FFFFFF; font-weight: bold; "
-            "padding: 7px 14px; border-radius: 6px; }"
-            "QPushButton:hover { background: #2563EB; }"
+            "QPushButton { background: #0A84FF; color: #FFFFFF; font-weight: 600; "
+            "padding: 7px 14px; border-radius: 8px; border: none; font-size: 12.5px; }"
+            "QPushButton:hover { background: #0070E0; }"
         )
         self.demo_btn.clicked.connect(self._on_open_demo_video)
         top_bar.addWidget(self.demo_btn)
 
-        self.tts_cb = QCheckBox("Sesli Rehber Açık")
+        self.tts_cb = QCheckBox("Sesli Rehber")
         self.tts_cb.setChecked(True)
-        self.tts_cb.setStyleSheet("QCheckBox { color: #E2E8F0; font-weight: bold; }")
+        self.tts_cb.setStyleSheet(
+            "QCheckBox { color: #E5E5EA; font-weight: 500; font-size: 12.5px; padding-left: 6px; }"
+        )
         self.tts_cb.toggled.connect(self.tts.set_enabled)
         top_bar.addWidget(self.tts_cb)
 
         top_bar.addStretch(1)
 
+        pill_css = (
+            "background: #1C1C1E; border: 1px solid #2C2C2E; border-radius: 7px; "
+            "padding: 4px 10px; font-weight: 600; font-size: 12px;"
+        )
         self.fps_lbl = QLabel("FPS: 0.0")
-        self.fps_lbl.setStyleSheet("color: #38BDF8; font-weight: bold; font-size: 13px;")
+        self.fps_lbl.setStyleSheet(f"color: #0A84FF; {pill_css}")
         self.latency_lbl = QLabel("Gecikme: 0.0 ms")
-        self.latency_lbl.setStyleSheet("color: #A7F3D0; font-weight: bold; font-size: 13px;")
+        self.latency_lbl.setStyleSheet(f"color: #30D158; {pill_css}")
         top_bar.addWidget(self.fps_lbl)
         top_bar.addWidget(self.latency_lbl)
         main_layout.addLayout(top_bar)
 
-        # --- Center Split: 68% Video Canvas / 32% Wizard Panel ---
+        # --- Center Split: 68% Video Canvas / 32% Wizard Inspector ---
         body_layout = QHBoxLayout()
-        body_layout.setSpacing(10)
+        body_layout.setSpacing(12)
 
         self.canvas = VideoCanvas(self.config)
         self.wizard = WizardPanel(self.config)
@@ -312,12 +318,12 @@ class MainWindow(QMainWindow):
         main_layout.addLayout(body_layout, stretch=1)
 
         # --- Bottom Emergency Stop Bar ---
-        self.estop_btn = QPushButton("ACİL DURDUR / HAVADA SABİT KAL (ESC)")
-        self.estop_btn.setMinimumHeight(48)
+        self.estop_btn = QPushButton("Acil Durdur · Havada Sabit Kal (ESC)")
+        self.estop_btn.setMinimumHeight(46)
         self.estop_btn.setStyleSheet(
-            "QPushButton { background: #DC2626; color: #FFFFFF; font-size: 15px; "
-            "font-weight: bold; border-radius: 8px; }"
-            "QPushButton:hover { background: #B91C1C; }"
+            "QPushButton { background: #FF453A; color: #FFFFFF; font-size: 14px; "
+            "font-weight: 700; border-radius: 10px; border: none; }"
+            "QPushButton:hover { background: #E0352B; }"
         )
         self.estop_btn.clicked.connect(self.emergency_stop)
         main_layout.addWidget(self.estop_btn)

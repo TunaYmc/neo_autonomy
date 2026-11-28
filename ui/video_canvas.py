@@ -151,7 +151,13 @@ class VideoCanvas(QWidget):
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#0B0F17"))
+        painter.fillRect(self.rect(), QColor("#0D0D0F"))
+
+        # Subtle Apple Pro-App viewport container
+        viewport = self.rect().adjusted(1, 1, -1, -1)
+        painter.setPen(QPen(QColor(255, 255, 255, 20), 1))
+        painter.setBrush(QColor("#121214"))
+        painter.drawRoundedRect(viewport, 14, 14)
 
         if self._qimage is None:
             self._draw_quick_connect_card(painter)
@@ -169,45 +175,63 @@ class VideoCanvas(QWidget):
             self._draw_critical_overlay(painter)
 
     def _draw_quick_connect_card(self, painter: QPainter) -> None:
-        """Draw 3-step beginner-friendly quick connection card when no feed exists."""
-        card_w = min(560, self.width() - 48)
-        card_h = 280
+        """Draw Apple-styled 3-step onboarding sheet when no feed exists."""
+        card_w = min(520, self.width() - 48)
+        card_h = 300
         x = (self.width() - card_w) * 0.5
         y = (self.height() - card_h) * 0.5
         card = QRectF(x, y, card_w, card_h)
 
-        painter.setBrush(QColor("#141B29"))
-        painter.setPen(QPen(QColor("#2D3B55"), 2))
-        painter.drawRoundedRect(card, 16, 16)
+        painter.setBrush(QColor("#1C1C1E"))
+        painter.setPen(QPen(QColor(255, 255, 255, 24), 1))
+        painter.drawRoundedRect(card, 18, 18)
 
-        painter.setPen(QColor("#38BDF8"))
-        painter.setFont(QFont("SF Pro Display", 16, QFont.Weight.Bold))
+        painter.setPen(QColor("#F5F5F7"))
+        painter.setFont(QFont("SF Pro Display", 17, QFont.Weight.DemiBold))
         painter.drawText(
-            QRectF(x + 24, y + 20, card_w - 48, 36),
+            QRectF(x + 28, y + 24, card_w - 56, 32),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "Hızlı Başlangıç — 3 Adımda Bağlan",
+            "Uçuşa Hazırlık",
+        )
+
+        painter.setPen(QColor("#98989D"))
+        painter.setFont(QFont("SF Pro Text", 12))
+        painter.drawText(
+            QRectF(x + 28, y + 54, card_w - 56, 22),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "Telefonu bağladığınızda canlı kamera görüntüsü burada açılır.",
         )
 
         steps = [
-            "1. Nothing Phone 3'ü USB-C kablosuyla MacBook'a takın.",
-            "2. Ekranda çıkan 'USB Hata Ayıklamaya İzin Ver' onayını verin.",
-            "3. Telefonu yatay çevirip DJI Fly uygulamasını açın.",
+            ("1", "Nothing Phone 3'ü USB-C ile MacBook'a takın."),
+            ("2", "Ekrandaki 'USB Hata Ayıklamaya İzin Ver' onayını verin."),
+            ("3", "Telefonu yatay çevirip DJI Fly uygulamasını açın."),
         ]
-        painter.setPen(QColor("#E2E8F0"))
-        painter.setFont(QFont("SF Pro Display", 13))
-        for idx, line in enumerate(steps):
+        for idx, (num, line) in enumerate(steps):
+            row_y = y + 96 + idx * 48
+            badge_rect = QRectF(x + 28, row_y + 4, 24, 24)
+            painter.setBrush(QColor("#0A84FF"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(badge_rect)
+
+            painter.setPen(QColor("#FFFFFF"))
+            painter.setFont(QFont("SF Pro Text", 11, QFont.Weight.Bold))
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, num)
+
+            painter.setPen(QColor("#E5E5EA"))
+            painter.setFont(QFont("SF Pro Text", 13))
             painter.drawText(
-                QRectF(x + 28, y + 76 + idx * 46, card_w - 56, 36),
+                QRectF(x + 64, row_y, card_w - 92, 32),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 line,
             )
 
-        painter.setPen(QColor("#94A3B8"))
-        painter.setFont(QFont("SF Pro Display", 11))
+        painter.setPen(QColor("#8E8E93"))
+        painter.setFont(QFont("SF Pro Text", 11.5))
         painter.drawText(
-            QRectF(x + 24, y + card_h - 46, card_w - 48, 28),
+            QRectF(x + 28, y + card_h - 42, card_w - 56, 24),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "İpucu: Telefon bağlı değilse üstten 'Demo Modu (Video / Görsel Aç)' seçebilirsiniz.",
+            "Test için üst çubuktan Demo Modu (Video / Görsel Aç) seçebilirsiniz.",
         )
 
     def _draw_detections(self, painter: QPainter) -> None:
@@ -219,36 +243,58 @@ class VideoCanvas(QWidget):
             box = QRectF(tl, br)
 
             if locked_id is not None and det.track_id == locked_id:
-                pen = QPen(QColor("#00FF66"), 3.5)
-                painter.setPen(pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRect(box)
+                # Apple Green precision corner brackets + subtle fill
+                green = QColor("#30D158")
+                painter.setBrush(QColor(48, 209, 88, 22))
+                painter.setPen(QPen(QColor(48, 209, 88, 120), 1.5))
+                painter.drawRoundedRect(box, 6, 6)
 
-                # Center crosshair on locked target
+                corner = min(18.0, box.width() * 0.25, box.height() * 0.25)
+                painter.setPen(QPen(green, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                # Top-left, top-right, bottom-left, bottom-right brackets
+                for cx, cy, dx, dy in (
+                    (box.left(), box.top(), 1, 1),
+                    (box.right(), box.top(), -1, 1),
+                    (box.left(), box.bottom(), 1, -1),
+                    (box.right(), box.bottom(), -1, -1),
+                ):
+                    painter.drawLine(QPointF(cx, cy), QPointF(cx + dx * corner, cy))
+                    painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + dy * corner))
+
+                # Center reticle on locked target
                 c = self._frame_to_widget(det.cx, det.cy)
-                painter.drawLine(QPointF(c.x() - 12, c.y()), QPointF(c.x() + 12, c.y()))
-                painter.drawLine(QPointF(c.x(), c.y() - 12), QPointF(c.x(), c.y() + 12))
+                painter.setPen(QPen(green, 2))
+                painter.drawLine(QPointF(c.x() - 10, c.y()), QPointF(c.x() + 10, c.y()))
+                painter.drawLine(QPointF(c.x(), c.y() - 10), QPointF(c.x(), c.y() + 10))
 
                 # Dynamic error vector line from frame center to locked target
                 frame_center = self._frame_to_widget(
                     self._frame_w * 0.5, self._frame_h * 0.5
                 )
-                err_pen = QPen(QColor("#00FF66"), 2, Qt.PenStyle.DashLine)
-                painter.setPen(err_pen)
+                painter.setPen(QPen(QColor(48, 209, 88, 190), 1.8, Qt.PenStyle.DashLine))
                 painter.drawLine(frame_center, c)
 
-                painter.setFont(QFont("SF Pro Display", 11, QFont.Weight.Bold))
+                # Pill tag above locked box
+                tag_rect = QRectF(box.left(), max(8.0, box.top() - 24), 132, 20)
+                painter.setBrush(QColor(28, 28, 30, 220))
+                painter.setPen(QPen(green, 1))
+                painter.drawRoundedRect(tag_rect, 6, 6)
+                painter.setPen(QColor("#FFFFFF"))
+                painter.setFont(QFont("SF Pro Text", 10, QFont.Weight.DemiBold))
                 painter.drawText(
-                    QPointF(box.left(), max(16.0, box.top() - 6)),
-                    f"KİLİTLİ #{det.track_id} ({det.label})",
+                    tag_rect,
+                    Qt.AlignmentFlag.AlignCenter,
+                    f"Kilitli #{det.track_id} · {det.label}",
                 )
             else:
-                painter.setPen(QPen(QColor("#FFD600"), 1.6))
+                amber = QColor("#FFD60A")
+                painter.setPen(QPen(QColor(255, 214, 10, 170), 1.4))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRect(box)
-                painter.setFont(QFont("SF Pro Display", 10))
+                painter.drawRoundedRect(box, 4, 4)
+                painter.setPen(amber)
+                painter.setFont(QFont("SF Pro Text", 10))
                 painter.drawText(
-                    QPointF(box.left(), max(14.0, box.top() - 4)),
+                    QPointF(box.left() + 2, max(14.0, box.top() - 5)),
                     f"#{det.track_id} {det.label}",
                 )
 
@@ -265,13 +311,13 @@ class VideoCanvas(QWidget):
                 lx = self._frame_w * self.config.ghost_left_joystick_center_ratio[0]
                 ly = self._frame_h * self.config.ghost_left_joystick_center_ratio[1]
                 self._draw_ghost_ring(
-                    painter, lx, ly, radius_w, "Sol Joystick genellikle buradadır", "#A855F7"
+                    painter, lx, ly, radius_w, "Sol Joystick genellikle buradadır", "#BF5AF2"
                 )
             if self._joystick_center is None:
                 rx = self._frame_w * self.config.ghost_joystick_center_ratio[0]
                 ry = self._frame_h * self.config.ghost_joystick_center_ratio[1]
                 self._draw_ghost_ring(
-                    painter, rx, ry, radius_w, "Sağ Joystick genellikle buradadır", "#38BDF8"
+                    painter, rx, ry, radius_w, "Sağ Joystick genellikle buradadır", "#0A84FF"
                 )
 
         # Calibrated Left Joystick (CIRCLE mode)
@@ -288,7 +334,7 @@ class VideoCanvas(QWidget):
                 else None
             )
             self._draw_calibrated_stick(
-                painter, ljx, ljy, radius_w, l_touch, QColor(168, 85, 247, 190), QColor(168, 85, 247, 30)
+                painter, ljx, ljy, radius_w, l_touch, QColor(191, 90, 242, 200), QColor(191, 90, 242, 28)
             )
 
         # Calibrated Right Joystick
@@ -300,7 +346,7 @@ class VideoCanvas(QWidget):
                 else None
             )
             self._draw_calibrated_stick(
-                painter, rjx, rjy, radius_w, r_touch, QColor(56, 189, 248, 190), QColor(56, 189, 248, 30)
+                painter, rjx, rjy, radius_w, r_touch, QColor(10, 132, 255, 200), QColor(10, 132, 255, 28)
             )
 
     def _draw_ghost_ring(
@@ -353,11 +399,11 @@ class VideoCanvas(QWidget):
             painter.drawEllipse(tp, 8, 8)
 
     def _draw_critical_overlay(self, painter: QPainter) -> None:
-        painter.fillRect(self.rect(), QColor(185, 28, 28, 175))
+        painter.fillRect(self.rect(), QColor(255, 69, 58, 185))
         painter.setPen(QColor("#FFFFFF"))
-        painter.setFont(QFont("SF Pro Display", 18, QFont.Weight.Bold))
+        painter.setFont(QFont("SF Pro Display", 17, QFont.Weight.DemiBold))
         painter.drawText(
-            self.rect().adjusted(32, 32, -32, -32),
+            self.rect().adjusted(36, 36, -36, -36),
             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
             self._critical_overlay_msg,
         )
