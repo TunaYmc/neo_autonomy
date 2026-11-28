@@ -1,0 +1,55 @@
+"""Global configuration constants and tunable parameters for neo_autonomy."""
+
+from dataclasses import dataclass, field
+from typing import Tuple
+
+
+@dataclass
+class AppConfig:
+    """Centralized configuration for flight control, vision, safety, and UI."""
+
+    # --- scrcpy & Window Capture ---
+    scrcpy_window_title: str = "DJI_NEO_FEED"
+    scrcpy_max_size: int = 1280
+    scrcpy_bitrate: str = "4M"
+
+    # --- Vision / YOLOv8n + ByteTrack ---
+    yolo_model_path: str = "yolov8n.pt"
+    yolo_tracker: str = "bytetrack.yaml"
+    # COCO classes: 2 = car, 3 = motorcycle, 7 = truck
+    yolo_classes: Tuple[int, ...] = (2, 3, 7)
+    yolo_conf_threshold: float = 0.25
+    target_lost_timeout_sec: float = 0.40
+
+    # --- PD Controller Defaults ---
+    kp_roll: float = 0.35
+    kd_roll: float = 0.08
+    kp_pitch: float = 220.0
+    kd_pitch: float = 35.0
+    deadzone_x_px: float = 18.0
+    deadzone_area_ratio: float = 0.04
+    joystick_max_radius_px: int = 140
+
+    # --- Beginner Safe Mode ---
+    safe_mode_enabled_default: bool = True
+    safe_mode_speed_limit: float = 0.50
+    min_speed_limit: float = 0.20
+    max_speed_limit: float = 1.00
+
+    # --- DualSense Emergency Override ---
+    dualsense_poll_hz: int = 100
+    dualsense_deadzone: float = 0.15
+
+    # --- HealthGuard Thresholds ---
+    frame_freeze_timeout_sec: float = 0.50
+    low_battery_pct: int = 15
+    joystick_min_x_ratio: float = 0.50
+    joystick_edge_margin_px: int = 24
+    health_poll_interval_sec: float = 1.0
+
+    # --- UI & Loop Timing ---
+    target_fps: int = 60
+    tts_cooldown_sec: float = 2.0
+    ghost_joystick_center_ratio: Tuple[float, float] = field(
+        default_factory=lambda: (0.82, 0.72)
+    )

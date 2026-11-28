@@ -1,0 +1,207 @@
+"""YOLOv8n (Apple Silicon MPS / CPU) + ByteTrack vehicle detection and target lock.
+
+Note: On first run, `ultralytics` automatically downloads `yolov8n.pt` (~6 MB)
+if it is not already cached locally.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import numpy as np
+import torch
+from ultralytics import YOLO
+
+from config import AppConfig
+
+
+@dataclass
+class Detection:
+    """Single tracked vehicle bounding box."""
+
+    track_id: int
+    cls_id: int
+    label: str
+    conf: float
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+    @property
+    def cx(self) -> float:
+        return (self.x1 + self.x2) * 0.5
+
+    @property
+    def cy(self) -> float:
+        return (self.y1 + self.y2) * 0.5
+
+    @property
+    def width(self) -> float:
+        return max(0.0, self.x2 - self.x1)
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.y2 - self.y1)
+
+    @property
+    def area(self) -> float:
+        return self.width * self.height
+
+
+@dataclass
+class TrackResult:
+    """Frame tracking output including locked target and failsafe state."""
+
+    detections: List[Detection]
+    locked_target: Optional[Detection]
+    target_lost: bool
+    missing_duration_sec: float
+
+
+class VisionTracker:
+    """Detects vehicles with YOLOv8n + ByteTrack and manages target lock & failsafe."""
+
+    _CLASS_NAMES = {2: "Arac", 3: "Motosiklet", 7: "Kamyon"}
+
+    def __init__(self, config: Optional[AppConfig] = None, load_model: bool = True) -> None:
+        self.config = config or AppConfig()
+        self.device = self._select_device()
+        self._model: Optional[YOLO] = None
+
+        self.locked_track_id: Optional[int] = None
+        self.target_area: Optional[float] = None
+        self._last_seen_ts: Optional[float] = None
+        self._last_detections: List[Detection] = []
+
+        if load_model:
+            self.load_model()
+
+    @staticmethod
+    def _select_device() -> str:
+        """Use Apple Silicon MPS when available, otherwise fall back to CPU."""
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+
+    def load_model(self) -> None:
+        """Load YOLOv8n weights (auto-downloaded by ultralytics on first run)."""
+        if self._model is None:
+            self._model = YOLO(self.config.yolo_model_path)
+
+    def clear_target(self) -> None:
+        """Reset locked target ID and failsafe timer."""
+        self.locked_track_id = None
+        self.target_area = None
+        self._last_seen_ts = None
+
+    def select_target_at(
+        self, x: float, y: float, detections: Optional[List[Detection]] = None
+    ) -> Optional[Detection]:
+        """Lock onto the vehicle bounding box containing (x, y)."""
+        candidates = detections if detections is not None else self._last_detections
+        hits = [
+            det
+            for det in candidates
+            if det.x1 <= x <= det.x2 and det.y1 <= y <= det.y2
+        ]
+        if not hits:
+            return None
+
+        # Prefer the smallest box if boxes overlap, so inner vehicles win.
+        chosen = min(hits, key=lambda d: d.area)
+        self.locked_track_id = chosen.track_id
+        self.target_area = chosen.area
+        self._last_seen_ts = time.monotonic()
+        return chosen
+
+    def update(self, frame: np.ndarray, now: Optional[float] = None) -> TrackResult:
+        """Run YOLOv8n + ByteTrack on a BGR frame and evaluate target lock."""
+        if self._model is None:
+            self.load_model()
+        assert self._model is not None
+
+        results = self._model.track(
+            frame,
+            persist=True,
+            tracker=self.config.yolo_tracker,
+            classes=list(self.config.yolo_classes),
+            conf=self.config.yolo_conf_threshold,
+            device=self.device,
+            verbose=False,
+        )
+
+        detections: List[Detection] = []
+        if results and len(results) > 0 and results[0].boxes is not None:
+            boxes = results[0].boxes
+            xyxy_arr = boxes.xyxy.cpu().numpy() if boxes.xyxy is not None else []
+            cls_arr = boxes.cls.cpu().numpy() if boxes.cls is not None else []
+            conf_arr = boxes.conf.cpu().numpy() if boxes.conf is not None else []
+            id_arr = (
+                boxes.id.cpu().numpy()
+                if boxes.id is not None
+                else np.arange(len(xyxy_arr))
+            )
+
+            for i in range(len(xyxy_arr)):
+                x1, y1, x2, y2 = [float(v) for v in xyxy_arr[i]]
+                cls_id = int(cls_arr[i])
+                conf = float(conf_arr[i])
+                track_id = int(id_arr[i])
+                detections.append(
+                    Detection(
+                        track_id=track_id,
+                        cls_id=cls_id,
+                        label=self._CLASS_NAMES.get(cls_id, "Arac"),
+                        conf=conf,
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                    )
+                )
+
+        return self.evaluate_detections(detections, now=now)
+
+    def evaluate_detections(
+        self, detections: List[Detection], now: Optional[float] = None
+    ) -> TrackResult:
+        """Match locked_track_id against detections and run 0.4s failsafe timer."""
+        self._last_detections = detections
+        current_ts = time.monotonic() if now is None else now
+
+        if self.locked_track_id is None:
+            return TrackResult(
+                detections=detections,
+                locked_target=None,
+                target_lost=False,
+                missing_duration_sec=0.0,
+            )
+
+        locked_target = next(
+            (d for d in detections if d.track_id == self.locked_track_id),
+            None,
+        )
+
+        if locked_target is not None:
+            self._last_seen_ts = current_ts
+            return TrackResult(
+                detections=detections,
+                locked_target=locked_target,
+                target_lost=False,
+                missing_duration_sec=0.0,
+            )
+
+        if self._last_seen_ts is None:
+            self._last_seen_ts = current_ts
+
+        missing_sec = current_ts - self._last_seen_ts
+        target_lost = missing_sec >= self.config.target_lost_timeout_sec
+        return TrackResult(
+            detections=detections,
+            locked_target=None,
+            target_lost=target_lost,
+            missing_duration_sec=missing_sec,
+        )
