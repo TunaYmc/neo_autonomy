@@ -836,6 +836,46 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         tracker = vt._create_csrt_tracker()
         self.assertIsNotNone(tracker)
 
+    def test_kalman_2d_and_hybrid_visual_fallback(self) -> None:
+        vt_mod = sys.modules[VisionTracker.__module__]
+        kf = vt_mod._Kalman2D()
+        kf.init_state(100.0, 200.0)
+        kf.update(110.0, 200.0, dt=0.1)
+        px, py = kf.predict(0.1)
+        self.assertGreater(px, 105.0)
+        self.assertAlmostEqual(py, 200.0, delta=5.0)
+
+        # Hybrid fallback holds lock when visual tracker tracks 75% core (< 2.2s)
+        class _FakeVisualTracker:
+            def init(self, _f, _b) -> None:
+                pass
+
+            def update(self, _f):
+                return (True, (132.5, 95.0, 75.0, 90.0))
+
+        class _FakeFrame:
+            shape = (300, 400, 3)
+
+        vt = VisionTracker(load_model=False)
+        chair = vt_mod.Detection(
+            track_id=5, cls_id=56, label="Sandalye", conf=0.8,
+            x1=120.0, y1=80.0, x2=220.0, y2=200.0,
+        )
+        vt.evaluate_detections([chair], now=1.0)
+        vt.select_target_at(170.0, 140.0)
+        vt._last_seen_ts = 1.0
+        vt._last_frame = _FakeFrame()
+        vt._hybrid_tracker = _FakeVisualTracker()
+
+        # Visual fallback holds lock at t=1.5s (< 2.2s)
+        res_vis = vt.evaluate_detections([], now=1.5)
+        self.assertFalse(res_vis.target_lost)
+        self.assertIsNotNone(res_vis.locked_target)
+
+        # After > 2.2s without YOLO, safety failsafe triggers target_lost
+        res_lost = vt.evaluate_detections([], now=4.0)
+        self.assertTrue(res_lost.target_lost)
+
     def test_macos_bounds_and_sdl_env_isolation(self) -> None:
         import os
         import core.scrcpy_manager as sm_mod
