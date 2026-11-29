@@ -605,6 +605,39 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertTrue(vt._roi_mode)
         self.assertAlmostEqual(vt.target_area or 0.0, 4800.0)
 
+    def test_class_lock_ignores_incompatible_classes(self) -> None:
+        Detection = sys.modules[VisionTracker.__module__].Detection
+        vt = VisionTracker(load_model=False)
+        car = Detection(
+            track_id=10, cls_id=2, label="Arac", conf=0.9,
+            x1=100.0, y1=100.0, x2=200.0, y2=200.0,
+        )
+        res0 = vt.evaluate_detections([car], now=1.0)
+        self.assertIsNone(res0.locked_target)
+
+        chosen = vt.select_target_at(150.0, 150.0)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(vt.target_class_id, 2)
+
+        # Person (cls_id=0) near predicted car position must be ignored by Re-ID
+        person_near = Detection(
+            track_id=11, cls_id=0, label="Kisi", conf=0.9,
+            x1=102.0, y1=102.0, x2=202.0, y2=202.0,
+        )
+        res1 = vt.evaluate_detections([person_near], now=1.2)
+        self.assertIsNone(res1.locked_target)
+        self.assertTrue(res1.is_coasting)
+
+        # Compatible vehicle class (truck cls_id=7) near predicted pos IS accepted
+        truck_near = Detection(
+            track_id=12, cls_id=7, label="Kamyon", conf=0.85,
+            x1=104.0, y1=104.0, x2=204.0, y2=204.0,
+        )
+        res2 = vt.evaluate_detections([person_near, truck_near], now=1.3)
+        self.assertIsNotNone(res2.locked_target)
+        assert res2.locked_target is not None
+        self.assertEqual(res2.locked_target.track_id, 12)
+
     def test_macos_bounds_and_sdl_env_isolation(self) -> None:
         import os
         import core.scrcpy_manager as sm_mod

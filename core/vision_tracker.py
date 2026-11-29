@@ -106,6 +106,7 @@ class VisionTracker:
 
         self.locked_track_id: Optional[int] = None
         self.target_area: Optional[float] = None
+        self.target_class_id: Optional[int] = None
         self._locked_cls_id: Optional[int] = None
         self._last_seen_ts: Optional[float] = None
         self._last_detections: List[Detection] = []
@@ -163,6 +164,7 @@ class VisionTracker:
         with self._lock:
             self.locked_track_id = None
             self.target_area = None
+            self.target_class_id = None
             self._locked_cls_id = None
             self._last_seen_ts = None
             self._smooth_cx = None
@@ -201,6 +203,7 @@ class VisionTracker:
             self._csrt_tracker = None
             self.locked_track_id = chosen.track_id
             self.target_area = chosen.area
+            self.target_class_id = chosen.cls_id
             self._locked_cls_id = chosen.cls_id
             self._last_box_w = max(20.0, chosen.width)
             self._smooth_cx = chosen.cx
@@ -250,6 +253,7 @@ class VisionTracker:
                 self._csrt_tracker = None
                 self.locked_track_id = best_det.track_id
                 self.target_area = best_det.area
+                self.target_class_id = best_det.cls_id
                 self._locked_cls_id = best_det.cls_id
                 self._last_box_w = max(20.0, best_det.width)
                 self._smooth_cx = best_det.cx
@@ -278,6 +282,7 @@ class VisionTracker:
             self._roi_mode = True
             self.locked_track_id = self._ROI_TRACK_ID
             self.target_area = float(bw * bh)
+            self.target_class_id = None
             self._locked_cls_id = -1
             self._last_box_w = float(bw)
             self._smooth_cx = bx + bw * 0.5
@@ -380,6 +385,22 @@ class VisionTracker:
 
         return self.evaluate_detections(detections, now=now)
 
+    _COMPAT_CLASS_GROUPS = (
+        {2, 5, 7},  # car, bus, truck
+        {1, 3},     # bicycle, motorcycle
+    )
+
+    def _is_class_compatible(self, cls_id: int) -> bool:
+        """Accept only the locked class ID or its compatible vehicle group."""
+        if self.target_class_id is None or self.target_class_id < 0:
+            return True
+        if cls_id == self.target_class_id:
+            return True
+        return any(
+            self.target_class_id in grp and cls_id in grp
+            for grp in self._COMPAT_CLASS_GROUPS
+        )
+
     def _try_reid_locked(
         self,
         detections: List[Detection],
@@ -398,6 +419,8 @@ class VisionTracker:
             if det.track_id < 0:
                 continue
             if det.cls_id not in self.config.yolo_classes:
+                continue
+            if not self._is_class_compatible(det.cls_id):
                 continue
             area_ratio = det.area / self._smooth_area
             if area_ratio < 0.45 or area_ratio > 1.85:
@@ -454,7 +477,9 @@ class VisionTracker:
                 (
                     d
                     for d in detections
-                    if d.track_id >= 0 and d.track_id == self.locked_track_id
+                    if d.track_id >= 0
+                    and d.track_id == self.locked_track_id
+                    and self._is_class_compatible(d.cls_id)
                 ),
                 None,
             )
