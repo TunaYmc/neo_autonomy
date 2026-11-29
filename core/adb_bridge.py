@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import Optional, Tuple
 
 
@@ -46,6 +47,9 @@ class ADBBridge:
         self._touch_active: bool = False
         self._last_x: int = 0
         self._last_y: int = 0
+        self._last_motionevent_ts: float = 0.0
+        self._logged_first_touch: bool = False
+        self._logged_no_sendevent: bool = False
 
         # Multi-touch state (CIRCLE mode via `sendevent` ABS_MT_SLOT 0 & 1)
         self._dual_touch_active: bool = False
@@ -166,6 +170,24 @@ class ADBBridge:
             return (current_dev, max_x, max_y)
         return None
 
+    @staticmethod
+    def _is_touch_device_writable(device_path: str) -> bool:
+        """Check whether `adb shell` (non-root shell UID) has write access to device_path."""
+        try:
+            res = subprocess.run(
+                ["adb", "shell", f"test -w {device_path} && echo OK"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+                check=False,
+                creationflags=_win_no_window_flags(),
+            )
+            return "OK" in (res.stdout or "")
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return False
+
     def query_touch_device(self) -> Optional[Tuple[str, int, int]]:
         """Detect `/dev/input/eventX` and (abs_max_x, abs_max_y) via `getevent -pl`."""
         try:
@@ -184,7 +206,16 @@ class ADBBridge:
 
         parsed = self.parse_getevent_output(res.stdout)
         if parsed is not None:
-            self._touch_device, self._abs_max_x, self._abs_max_y = parsed
+            dev_path, max_x, max_y = parsed
+            if not self._is_touch_device_writable(dev_path):
+                if not self._logged_no_sendevent:
+                    self._logged_no_sendevent = True
+                    print(
+                        f"[ADB-TOUCH] {dev_path} yazma izni yok (root gerekli); "
+                        "`input touchscreen motionevent` modu kullanilacak."
+                    )
+                return None
+            self._touch_device, self._abs_max_x, self._abs_max_y = dev_path, max_x, max_y
         return parsed
 
     def set_touch_device(self, device_path: str, abs_max_x: int, abs_max_y: int) -> None:
@@ -318,6 +349,18 @@ class ADBBridge:
     # ------------------------------------------------------------------
     # Persistent Shell Pipe & Motion Events
     # ------------------------------------------------------------------
+    @staticmethod
+    def _drain_stderr(pipe) -> None:
+        if pipe is None:
+            return
+        try:
+            for line in iter(pipe.readline, ""):
+                msg = line.strip()
+                if msg:
+                    print(f"[ADB-ERR] {msg}")
+        except Exception:
+            pass
+
     def _ensure_shell_locked(self) -> bool:
         if self._proc is not None and self._proc.poll() is None:
             return True
@@ -326,13 +369,18 @@ class ADBBridge:
                 ["adb", "shell"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
                 creationflags=_win_no_window_flags(),
             )
+            threading.Thread(
+                target=self._drain_stderr,
+                args=(self._proc.stderr,),
+                daemon=True,
+            ).start()
             return True
         except (FileNotFoundError, subprocess.SubprocessError):
             self._proc = None
@@ -378,6 +426,13 @@ class ADBBridge:
 
         with self._lock:
             action = "MOVE" if self._touch_active else "DOWN"
+            now = time.monotonic()
+            if action == "MOVE":
+                if dev_x == self._last_x and dev_y == self._last_y:
+                    return (True, dev_x, dev_y)
+                if (now - self._last_motionevent_ts) < 0.065:
+                    return (True, self._last_x, self._last_y)
+
             ok = self._write_cmd_locked(
                 f"input touchscreen motionevent {action} {dev_x} {dev_y}\n"
             )
@@ -385,6 +440,10 @@ class ADBBridge:
                 self._touch_active = True
                 self._last_x = dev_x
                 self._last_y = dev_y
+                self._last_motionevent_ts = now
+                if not self._logged_first_touch:
+                    self._logged_first_touch = True
+                    print(f"[ADB-TOUCH] Ilk dokunma gonderildi: {action} ({dev_x}, {dev_y})")
             return (ok, dev_x, dev_y)
 
     def build_dual_touch_commands(

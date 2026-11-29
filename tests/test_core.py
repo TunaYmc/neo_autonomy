@@ -291,6 +291,51 @@ class TestADBBridgeScaling(unittest.TestCase):
         self.assertAlmostEqual(cfg.joystick_outer_ring_height_ratio, 0.185)
         self.assertAlmostEqual(cfg.joystick_max_drag_height_ratio, 0.165)
 
+    def test_non_writable_touch_device_falls_back_to_motionevent_and_throttles(self) -> None:
+        adb = ADBBridge()
+        sample = (
+            "add device 1: /dev/input/event2\n"
+            "  events:\n"
+            "    ABS (0003): 0035  : value 0, min 0, max 1259\n"
+            "              0036  : value 0, min 0, max 2799\n"
+        )
+        orig_run = adb_mod.subprocess.run
+        adb_mod.subprocess.run = lambda *a, **kw: types.SimpleNamespace(stdout=sample)
+        orig_writable = adb._is_touch_device_writable
+        adb._is_touch_device_writable = lambda _p: False  # non-root shell
+        try:
+            self.assertIsNone(adb.query_touch_device())
+            self.assertIsNone(adb.touch_device)
+        finally:
+            adb_mod.subprocess.run = orig_run
+            adb._is_touch_device_writable = orig_writable
+
+        written: list[str] = []
+
+        class _FakeStdin:
+            def write(self, s: str) -> None:
+                written.append(s)
+
+            def flush(self) -> None:
+                pass
+
+        class _FakeProc:
+            stdin = _FakeStdin()
+
+            @staticmethod
+            def poll():
+                return None
+
+        adb._proc = _FakeProc()  # type: ignore[assignment]
+        ok1, _, _ = adb.send_touch_move(500.0, 400.0)
+        ok2, _, _ = adb.send_touch_move(510.0, 400.0)  # throttled (<65ms)
+        self.assertTrue(ok1 and ok2)
+        self.assertEqual(len(written), 1)
+        self.assertIn("DOWN 500 400", written[0])
+        adb.release_touch()
+        self.assertEqual(len(written), 2)
+        self.assertIn("UP 500 400", written[1])
+
 
 class TestHealthGuard(unittest.TestCase):
     def setUp(self) -> None:
