@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
+    QGraphicsOpacityEffect,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -36,15 +38,20 @@ QFrame#SegmentedBar {
 QPushButton#SegBtn {
     background: transparent;
     color: #A1A1AA;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 6px;
     padding: 5px 8px;
     font-size: 11px;
     font-weight: 500;
 }
+QPushButton#SegBtn:hover {
+    background: rgba(255, 255, 255, 0.05);
+    color: #E4E4E7;
+}
 QPushButton#SegBtn:checked {
-    background: #282C35;
-    color: #F5F5F7;
+    background: rgba(10, 132, 255, 0.22);
+    color: #FFFFFF;
+    border: 1px solid rgba(10, 132, 255, 0.65);
     font-weight: 600;
 }
 QPushButton#ActionBtn {
@@ -79,6 +86,11 @@ QPushButton#StepStepBtn {
     font-weight: 600;
 }
 QPushButton#StepStepBtn:hover { background: #282C35; }
+QPushButton#StepStepBtn:disabled {
+    color: #52525B;
+    background: #14161A;
+    border-color: rgba(255, 255, 255, 0.04);
+}
 QSlider::groove:horizontal {
     height: 3px;
     background: rgba(255, 255, 255, 0.12);
@@ -152,19 +164,44 @@ class WizardPanel(QWidget):
         s_layout.setContentsMargins(12, 10, 12, 10)
         s_layout.setSpacing(5)
 
-        dots_row = QHBoxLayout()
-        dots_row.setSpacing(10)
-        self.dot_phone = self._make_dot_item(dots_row, "Telefon")
-        self.dot_ds = self._make_dot_item(dots_row, "DualSense")
-        self.dot_orient = self._make_dot_item(dots_row, "Yatay")
-        self.dot_compute, self.lbl_compute = self._make_dot_item_with_label(dots_row, "GPU")
-        self.dot_touch, self.lbl_touch = self._make_dot_item_with_label(dots_row, "Tek Joy.")
-        dots_row.addStretch(1)
-        s_layout.addLayout(dots_row)
+        dots_grid = QGridLayout()
+        dots_grid.setContentsMargins(0, 0, 0, 0)
+        dots_grid.setHorizontalSpacing(10)
+        dots_grid.setVerticalSpacing(4)
+
+        def _wrap_dot(w_dot: QLabel, w_lbl: QLabel) -> QWidget:
+            box = QWidget()
+            hl = QHBoxLayout(box)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(5)
+            hl.addWidget(w_dot)
+            hl.addWidget(w_lbl)
+            hl.addStretch(1)
+            return box
+
+        row_tmp = QHBoxLayout()
+        self.dot_phone, lbl_phone = self._make_dot_item_with_label(row_tmp, "Telefon")
+        self.dot_ds, lbl_ds = self._make_dot_item_with_label(row_tmp, "DualSense")
+        self.dot_orient, lbl_orient = self._make_dot_item_with_label(row_tmp, "Yatay")
+        self.dot_compute, self.lbl_compute = self._make_dot_item_with_label(row_tmp, "GPU")
+        self.dot_touch, self.lbl_touch = self._make_dot_item_with_label(row_tmp, "Tek Joy.")
+
+        dots_grid.addWidget(_wrap_dot(self.dot_phone, lbl_phone), 0, 0)
+        dots_grid.addWidget(_wrap_dot(self.dot_ds, lbl_ds), 0, 1)
+        dots_grid.addWidget(_wrap_dot(self.dot_orient, lbl_orient), 0, 2)
+        dots_grid.addWidget(_wrap_dot(self.dot_compute, self.lbl_compute), 1, 0)
+        dots_grid.addWidget(_wrap_dot(self.dot_touch, self.lbl_touch), 1, 1)
+        s_layout.addLayout(dots_grid)
 
         self.alert_line = QLabel("Sistem hazır.")
         self.alert_line.setWordWrap(True)
         self.alert_line.setStyleSheet("font-size: 11px; color: #A1A1AA; border: none;")
+        self._alert_fx = QGraphicsOpacityEffect(self.alert_line)
+        self._alert_fx.setOpacity(1.0)
+        self.alert_line.setGraphicsEffect(self._alert_fx)
+        self._alert_anim = QPropertyAnimation(self._alert_fx, b"opacity", self)
+        self._alert_anim.setDuration(160)
+        self._alert_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         s_layout.addWidget(self.alert_line)
 
         self.ds_telemetry_lbl = QLabel("DS4/DS5: L(0.00, 0.00) R(0.00, 0.00)")
@@ -482,6 +519,10 @@ class WizardPanel(QWidget):
         c = color_map.get(alert.severity, "#A1A1AA")
         self.alert_line.setStyleSheet(f"font-size: 11px; color: {c}; border: none;")
         self.alert_line.setText(f"{alert.title}: {alert.instruction}")
+        self._alert_anim.stop()
+        self._alert_anim.setStartValue(0.35)
+        self._alert_anim.setEndValue(1.0)
+        self._alert_anim.start()
 
     def set_manual_flight_active(self, active: bool) -> None:
         if active:

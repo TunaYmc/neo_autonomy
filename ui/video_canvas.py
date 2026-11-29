@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import List, Optional, Tuple
 
 import cv2
@@ -70,6 +71,12 @@ class VideoCanvas(QWidget):
         self._drag_current_widget_pos: Optional[QPointF] = None
         self._is_dragging_roi: bool = False
 
+        # Purposeful HUD motion state (no extra QTimer; driven by frame updates)
+        self._last_locked_id: Optional[int] = None
+        self._lock_flash_ts: float = 0.0
+        self._disp_left_touch: Optional[Tuple[float, float]] = None
+        self._disp_right_touch: Optional[Tuple[float, float]] = None
+
     def set_step(self, step: int) -> None:
         self._current_step = step
         self.update()
@@ -126,6 +133,10 @@ class VideoCanvas(QWidget):
         coasting_pt: Optional[Tuple[float, float]] = None,
     ) -> None:
         self._detections = detections
+        new_locked_id = locked_target.track_id if locked_target is not None else None
+        if new_locked_id is not None and new_locked_id != self._last_locked_id:
+            self._lock_flash_ts = time.perf_counter()
+        self._last_locked_id = new_locked_id
         self._locked_target = locked_target
         self._coasting_pt = coasting_pt
         self._pd_output = pd_output
@@ -362,9 +373,12 @@ class VideoCanvas(QWidget):
                 painter.drawRect(sel_rect)
             self._draw_status_capsule(painter)
 
-        # Outer 1.5px status border
+        # Outer 1.5px status border with subtle active tracking pulse
+        now_t = time.perf_counter()
+        pulse = 0.5 + 0.5 * math.sin(now_t * 4.2)
         if self._is_tracking:
-            border_pen = QPen(QColor("#0A84FF"), 1.5)
+            border_alpha = int(185 + 70 * pulse)
+            border_pen = QPen(QColor(10, 132, 255, border_alpha), 1.5)
         else:
             border_pen = QPen(QColor(255, 255, 255, 31), 1.0)
         painter.setPen(border_pen)
@@ -385,10 +399,14 @@ class VideoCanvas(QWidget):
         painter.setPen(QPen(QColor(255, 255, 255, 20), 1))
         painter.drawRoundedRect(card, 10, 10)
 
-        # 1.5px monochrome USB-link icon
+        # 1.5px monochrome USB-link icon + subtle standby link pulse
+        pulse = 0.5 + 0.5 * math.sin(time.perf_counter() * 3.0)
         painter.setPen(QPen(QColor("#0A84FF"), 1.5))
         painter.drawRoundedRect(QRectF(x + 24, y + 24, 18, 12), 2, 2)
         painter.drawLine(QPointF(x + 42, y + 30), QPointF(x + 50, y + 30))
+        painter.setBrush(QColor(10, 132, 255, int(90 + 165 * pulse)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QPointF(card.right() - 26, y + 30), 3.5 + 1.5 * pulse, 3.5 + 1.5 * pulse)
 
         painter.setPen(QColor("#F5F5F7"))
         painter.setFont(QFont("SF Pro Text", 14, QFont.Weight.DemiBold))
@@ -453,18 +471,30 @@ class VideoCanvas(QWidget):
 
     def _draw_minimal_reticles(self, painter: QPainter) -> None:
         locked_id = self._locked_target.track_id if self._locked_target else None
+        now_t = time.perf_counter()
+        pulse = 0.5 + 0.5 * math.sin(now_t * 5.0)
+        flash_dt = now_t - self._lock_flash_ts
+        flash_expand = max(0.0, (1.0 - flash_dt / 0.28)) * 10.0 if flash_dt < 0.28 else 0.0
 
         for det in self._detections:
             tl = self._frame_to_widget(det.x1, det.y1)
             br = self._frame_to_widget(det.x2, det.y2)
             r = QRectF(tl, br)
             is_locked = locked_id is not None and det.track_id == locked_id
+            is_visual = "(Gorsel)" in det.label
 
-            color = QColor("#0A84FF") if is_locked else QColor(255, 255, 255, 115)
-            width = 1.5 if is_locked else 1.0
+            if is_locked:
+                if flash_expand > 0.0:
+                    r = r.adjusted(-flash_expand, -flash_expand, flash_expand, flash_expand)
+                color = QColor("#FF9F0A") if is_visual else QColor(10, 132, 255, int(195 + 60 * pulse))
+                width = 2.0
+            else:
+                color = QColor(255, 255, 255, 115)
+                width = 1.0
             corner = min(14.0, r.width() * 0.25, r.height() * 0.25)
 
-            painter.setPen(QPen(color, width))
+            pen_style = Qt.PenStyle.DashLine if (is_locked and is_visual) else Qt.PenStyle.SolidLine
+            painter.setPen(QPen(color, width, pen_style))
             # Top-left, Top-right, Bottom-left, Bottom-right corner brackets
             painter.drawLine(QPointF(r.left(), r.top()), QPointF(r.left() + corner, r.top()))
             painter.drawLine(QPointF(r.left(), r.top()), QPointF(r.left(), r.top() + corner))
@@ -477,6 +507,7 @@ class VideoCanvas(QWidget):
 
             if is_locked:
                 c = self._frame_to_widget(det.cx, det.cy)
+                painter.setPen(QPen(color, 1.5))
                 painter.drawLine(QPointF(c.x() - 7, c.y()), QPointF(c.x() + 7, c.y()))
                 painter.drawLine(QPointF(c.x(), c.y() - 7), QPointF(c.x(), c.y() + 7))
 
@@ -484,7 +515,7 @@ class VideoCanvas(QWidget):
                 label_txt = (
                     "ROI"
                     if det.label == "ROI"
-                    else f"ID {det.track_id:02d} • {int(round(det.conf * 100))}%"
+                    else f"ID {det.track_id:02d} • {det.label} • {int(round(det.conf * 100))}%"
                 )
                 painter.drawText(
                     QPointF(r.left(), max(16.0, r.top() - 6)),
@@ -493,10 +524,10 @@ class VideoCanvas(QWidget):
 
         if self._locked_target is None and self._coasting_pt is not None:
             cp = self._frame_to_widget(self._coasting_pt[0], self._coasting_pt[1])
-            coast_pen = QPen(QColor("#FF9F0A"), 1.5, Qt.PenStyle.DashLine)
+            coast_pen = QPen(QColor(255, 159, 10, int(150 + 105 * pulse)), 1.5, Qt.PenStyle.DashLine)
             painter.setPen(coast_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(cp, 18.0, 18.0)
+            painter.drawEllipse(cp, 16.0 + 4.0 * pulse, 16.0 + 4.0 * pulse)
             painter.drawLine(QPointF(cp.x() - 10, cp.y()), QPointF(cp.x() + 10, cp.y()))
             painter.drawLine(QPointF(cp.x(), cp.y() - 10), QPointF(cp.x(), cp.y() + 10))
             painter.setFont(QFont("Menlo", 10, QFont.Weight.DemiBold))
@@ -559,14 +590,16 @@ class VideoCanvas(QWidget):
                 l_touch = None
                 l_color = QColor("#0A84FF")
 
+            self._disp_left_touch = self._lerp_pt(self._disp_left_touch, l_touch)
             self._draw_gimbal_ring(
                 painter,
                 self._left_joystick_center[0],
                 self._left_joystick_center[1],
                 self._left_radius_px * scale,
-                l_touch,
+                self._disp_left_touch,
                 l_color,
                 outer_radius_w=outer_ring_w,
+                enabled=self._left_joystick_enabled,
             )
 
         if self._joystick_center is not None:
@@ -586,15 +619,27 @@ class VideoCanvas(QWidget):
                 r_touch = None
                 r_color = QColor("#0A84FF")
 
+            self._disp_right_touch = self._lerp_pt(self._disp_right_touch, r_touch)
             self._draw_gimbal_ring(
                 painter,
                 self._joystick_center[0],
                 self._joystick_center[1],
                 self._right_radius_px * scale,
-                r_touch,
+                self._disp_right_touch,
                 r_color,
                 outer_radius_w=outer_ring_w,
+                enabled=True,
             )
+
+    @staticmethod
+    def _lerp_pt(
+        prev: Optional[Tuple[float, float]], target: Optional[Tuple[float, float]]
+    ) -> Optional[Tuple[float, float]]:
+        if target is None:
+            return None
+        if prev is None:
+            return target
+        return (prev[0] + 0.40 * (target[0] - prev[0]), prev[1] + 0.40 * (target[1] - prev[1]))
 
     def _draw_ghost_ring(
         self, painter: QPainter, fx: float, fy: float, radius_w: float, label: str
@@ -620,14 +665,17 @@ class VideoCanvas(QWidget):
         touch_pt: Optional[Tuple[float, float]],
         stick_color: Optional[QColor] = None,
         outer_radius_w: Optional[float] = None,
+        enabled: bool = True,
     ) -> None:
         jp = self._frame_to_widget(jcx, jcy)
         if outer_radius_w is not None and outer_radius_w > 0:
-            painter.setPen(QPen(QColor(255, 255, 255, 45), 1.0, Qt.PenStyle.DashLine))
+            outer_alpha = 45 if enabled else 18
+            painter.setPen(QPen(QColor(255, 255, 255, outer_alpha), 1.0, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(jp, outer_radius_w, outer_radius_w)
 
-        painter.setPen(QPen(QColor(255, 255, 255, 85), 1.0))
+        ring_alpha = 85 if enabled else 28
+        painter.setPen(QPen(QColor(255, 255, 255, ring_alpha), 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(jp, radius_w, radius_w)
 
@@ -635,11 +683,12 @@ class VideoCanvas(QWidget):
         painter.drawLine(QPointF(jp.x() - 6, jp.y()), QPointF(jp.x() + 6, jp.y()))
         painter.drawLine(QPointF(jp.x(), jp.y() - 6), QPointF(jp.x(), jp.y() + 6))
 
-        # Circumference resize handle (right edge)
-        hp = QPointF(jp.x() + radius_w, jp.y())
-        painter.setBrush(QColor("#F5F5F7"))
-        painter.setPen(QPen(QColor("#0D0E11"), 1.0))
-        painter.drawEllipse(hp, 4.0, 4.0)
+        if enabled:
+            # Circumference resize handle (right edge)
+            hp = QPointF(jp.x() + radius_w, jp.y())
+            painter.setBrush(QColor("#F5F5F7"))
+            painter.setPen(QPen(QColor("#0D0E11"), 1.0))
+            painter.drawEllipse(hp, 4.0, 4.0)
 
         # Live stick vector
         if touch_pt is not None:
