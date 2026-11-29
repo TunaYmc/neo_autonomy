@@ -336,6 +336,56 @@ class TestADBBridgeScaling(unittest.TestCase):
         self.assertEqual(len(written), 2)
         self.assertIn("UP 500 400", written[1])
 
+    def test_scrcpy_control_socket_dual_touch_and_release(self) -> None:
+        import struct
+
+        adb = ADBBridge()
+        adb.set_physical_screen_size(1260, 2800)
+
+        sent_chunks: list[bytes] = []
+
+        class _FakeSock:
+            def sendall(self, data: bytes) -> None:
+                sent_chunks.append(data)
+
+            def close(self) -> None:
+                pass
+
+        adb._scrcpy_ctrl_sock = _FakeSock()  # type: ignore[assignment]
+        self.assertTrue(adb.supports_dual_touch)
+
+        ok1 = adb.send_dual_touch((338.0, 432.0), (1006.0, 432.0), 1280, 576)
+        self.assertTrue(ok1)
+        self.assertEqual(len(sent_chunks), 1)
+        self.assertEqual(len(sent_chunks[0]), 64)  # 2 * 32-byte INJECT_TOUCH_EVENT
+
+        t0, a0, pid0, x0, y0, w0, h0, pr0, _, _ = struct.unpack(
+            ">BBqiiHHHii", sent_chunks[0][:32]
+        )
+        t1, a1, pid1, x1, y1, w1, h1, pr1, _, _ = struct.unpack(
+            ">BBqiiHHHii", sent_chunks[0][32:64]
+        )
+        self.assertEqual((t0, a0, pid0, w0, h0, pr0), (2, 0, 0, 2800, 1260, 0xFFFF))
+        self.assertEqual((t1, a1, pid1, w1, h1, pr1), (2, 0, 1, 2800, 1260, 0xFFFF))
+        self.assertAlmostEqual(x0, 739, delta=2)
+        self.assertAlmostEqual(x1, 2201, delta=2)
+
+        ok2 = adb.send_dual_touch((350.0, 420.0), (1020.0, 420.0), 1280, 576)
+        self.assertTrue(ok2)
+        a0_m = struct.unpack(">BBqiiHHHii", sent_chunks[1][:32])[1]
+        self.assertEqual(a0_m, 2)  # ACTION_MOVE
+
+        self.assertTrue(adb.release_touch())
+        t0_u, a0_u, pid0_u, _, _, _, _, pr0_u, _, _ = struct.unpack(
+            ">BBqiiHHHii", sent_chunks[2][:32]
+        )
+        t1_u, a1_u, pid1_u, _, _, _, _, pr1_u, _, _ = struct.unpack(
+            ">BBqiiHHHii", sent_chunks[2][32:64]
+        )
+        self.assertEqual((t0_u, a0_u, pid0_u, pr0_u), (2, 1, 0, 0))
+        self.assertEqual((t1_u, a1_u, pid1_u, pr1_u), (2, 1, 1, 0))
+        adb._scrcpy_ctrl_sock = None
+
 
 class TestHealthGuard(unittest.TestCase):
     def setUp(self) -> None:

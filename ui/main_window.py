@@ -190,6 +190,8 @@ class HealthPollWorker:
                     self._adb.query_screen_rotation()
                     if self._adb.touch_device is None:
                         self._adb.query_touch_device()
+                    if not self._adb.supports_dual_touch:
+                        self._adb.start_scrcpy_control_bridge()
             ds_ok = self._dualsense.is_connected()
             landscape_ok = self._health.is_landscape(fw, fh)
             status = (phone_ok or demo, ds_ok, demo, landscape_ok, self._tracker.device)
@@ -911,7 +913,7 @@ class MainWindow(QMainWindow):
             fh,
         )
 
-        if self.adb.touch_device is not None:
+        if self.adb.supports_dual_touch:
             self.adb.send_dual_touch(left_xy, right_xy, fw, fh)
         else:
             self.adb.send_touch_move(right_xy[0], right_xy[1], fw, fh)

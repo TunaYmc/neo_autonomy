@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import atexit
+import os
+import random
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Optional, Tuple
 
 
@@ -51,11 +56,18 @@ class ADBBridge:
         self._logged_first_touch: bool = False
         self._logged_no_sendevent: bool = False
 
-        # Multi-touch state (CIRCLE mode via `sendevent` ABS_MT_SLOT 0 & 1)
+        # Multi-touch state (CIRCLE mode via `sendevent` or `scrcpy-server` control socket)
         self._dual_touch_active: bool = False
         self._touch_device: Optional[str] = None
         self._abs_max_x: Optional[int] = None
         self._abs_max_y: Optional[int] = None
+        self._scrcpy_ctrl_proc: Optional[subprocess.Popen[str]] = None
+        self._scrcpy_ctrl_sock: Optional[socket.socket] = None
+        self._scrcpy_ctrl_port: Optional[int] = None
+        self._scrcpy_ctrl_failed: bool = False
+        self._scrcpy_last_left: Tuple[int, int] = (0, 0)
+        self._scrcpy_last_right: Tuple[int, int] = (0, 0)
+        self._scrcpy_last_dims: Tuple[int, int] = (2800, 1260)
 
         # Physical device dimensions normalized into long/short edges.
         self._phys_long: Optional[int] = None
@@ -259,6 +271,10 @@ class ADBBridge:
     @property
     def touch_device(self) -> Optional[str]:
         return self._touch_device
+
+    @property
+    def supports_dual_touch(self) -> bool:
+        return self._touch_device is not None or self._scrcpy_ctrl_sock is not None
 
     @staticmethod
     def get_normalized_joystick_centers(
@@ -497,6 +513,242 @@ class ADBBridge:
         ]
         return "\n".join(cmds) + "\n"
 
+    # ------------------------------------------------------------------
+    # scrcpy-server Control Socket (Non-Root 2-Finger Multi-Touch)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def build_scrcpy_touch_packet(
+        action: int,
+        pointer_id: int,
+        x: int,
+        y: int,
+        screen_w: int,
+        screen_h: int,
+        pressure: int,
+    ) -> bytes:
+        """Pack 32-byte scrcpy INJECT_TOUCH_EVENT (type=2) binary message."""
+        return struct.pack(
+            ">BBqiiHHHii",
+            2,
+            action & 0xFF,
+            int(pointer_id),
+            int(x),
+            int(y),
+            max(1, min(0xFFFF, int(screen_w))),
+            max(1, min(0xFFFF, int(screen_h))),
+            max(0, min(0xFFFF, int(pressure))),
+            0,
+            0,
+        )
+
+    @staticmethod
+    def _find_scrcpy_server_and_version() -> Optional[Tuple[str, str]]:
+        """Locate local `scrcpy-server` binary and query `scrcpy --version`."""
+        scrcpy_bin = shutil.which("scrcpy")
+        if not scrcpy_bin:
+            return None
+
+        candidates = []
+        env_srv = os.environ.get("SCRCPY_SERVER_PATH")
+        if env_srv:
+            candidates.append(Path(env_srv))
+        bin_path = Path(scrcpy_bin).resolve()
+        candidates.append(bin_path.parent / "scrcpy-server")
+        candidates.append(bin_path.parent.parent / "share" / "scrcpy" / "scrcpy-server")
+        candidates.append(bin_path.parent.parent / "Cellar" / "scrcpy")
+        # WinGet / Scoop symlink fallback: check original shutil.which path parent too
+        orig_parent = Path(scrcpy_bin).parent
+        candidates.append(orig_parent / "scrcpy-server")
+
+        server_path: Optional[Path] = None
+        for cand in candidates:
+            if cand.is_file():
+                server_path = cand
+                break
+        if server_path is None:
+            return None
+
+        version = "3.1"
+        try:
+            ver_res = subprocess.run(
+                [scrcpy_bin, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+                check=False,
+                creationflags=_win_no_window_flags(),
+            )
+            m = re.search(r"scrcpy\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)", ver_res.stdout or "")
+            if m:
+                version = m.group(1)
+        except (FileNotFoundError, subprocess.SubprocessError):
+            pass
+        return (str(server_path), version)
+
+    @staticmethod
+    def _drain_ctrl_sock(sock: socket.socket) -> None:
+        try:
+            while sock.recv(1024):
+                pass
+        except OSError:
+            pass
+
+    def _cleanup_scrcpy_control_locked(self) -> None:
+        if self._scrcpy_ctrl_sock is not None:
+            try:
+                self._scrcpy_ctrl_sock.close()
+            except OSError:
+                pass
+            self._scrcpy_ctrl_sock = None
+        if self._scrcpy_ctrl_port is not None:
+            try:
+                subprocess.run(
+                    ["adb", "forward", "--remove", f"tcp:{self._scrcpy_ctrl_port}"],
+                    capture_output=True,
+                    timeout=1.5,
+                    check=False,
+                    creationflags=_win_no_window_flags(),
+                )
+            except (FileNotFoundError, subprocess.SubprocessError):
+                pass
+            self._scrcpy_ctrl_port = None
+        if self._scrcpy_ctrl_proc is not None:
+            try:
+                self._scrcpy_ctrl_proc.terminate()
+                self._scrcpy_ctrl_proc.wait(timeout=1.0)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    self._scrcpy_ctrl_proc.kill()
+                except OSError:
+                    pass
+            self._scrcpy_ctrl_proc = None
+
+    def start_scrcpy_control_bridge(self) -> bool:
+        """Start lightweight control-only `scrcpy-server` for non-root 2-finger touch."""
+        with self._lock:
+            if self._scrcpy_ctrl_sock is not None:
+                return True
+            if self._scrcpy_ctrl_failed:
+                return False
+
+        found = self._find_scrcpy_server_and_version()
+        if found is None:
+            with self._lock:
+                self._scrcpy_ctrl_failed = True
+            return False
+
+        server_path, version = found
+        try:
+            push_res = subprocess.run(
+                ["adb", "push", server_path, "/data/local/tmp/scrcpy-ctrl-server.jar"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+                creationflags=_win_no_window_flags(),
+            )
+            if push_res.returncode != 0:
+                with self._lock:
+                    self._scrcpy_ctrl_failed = True
+                return False
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_s:
+                tmp_s.bind(("127.0.0.1", 0))
+                port = int(tmp_s.getsockname()[1])
+
+            scid = f"{random.randint(1, 0x7FFFFFFF):08x}"
+            fwd_res = subprocess.run(
+                ["adb", "forward", f"tcp:{port}", f"localabstract:scrcpy_{scid}"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+                creationflags=_win_no_window_flags(),
+            )
+            if fwd_res.returncode != 0:
+                with self._lock:
+                    self._scrcpy_ctrl_failed = True
+                return False
+
+            cmd = [
+                "adb",
+                "shell",
+                "CLASSPATH=/data/local/tmp/scrcpy-ctrl-server.jar",
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server",
+                version,
+                f"scid={scid}",
+                "log_level=error",
+                "video=false",
+                "audio=false",
+                "control=true",
+                "tunnel_forward=true",
+                "send_device_meta=false",
+                "send_frame_meta=false",
+                "send_dummy_byte=true",
+                "cleanup=true",
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_win_no_window_flags(),
+            )
+            threading.Thread(
+                target=self._drain_stderr,
+                args=(proc.stderr,),
+                daemon=True,
+            ).start()
+
+            sock: Optional[socket.socket] = None
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                try:
+                    cand_sock = socket.create_connection(("127.0.0.1", port), timeout=0.4)
+                    dummy = cand_sock.recv(1)
+                    if len(dummy) == 1:
+                        cand_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock = cand_sock
+                        break
+                    cand_sock.close()
+                except OSError:
+                    time.sleep(0.08)
+
+            if sock is None:
+                with self._lock:
+                    self._scrcpy_ctrl_proc = proc
+                    self._scrcpy_ctrl_port = port
+                    self._cleanup_scrcpy_control_locked()
+                    self._scrcpy_ctrl_failed = True
+                return False
+
+            threading.Thread(
+                target=self._drain_ctrl_sock,
+                args=(sock,),
+                daemon=True,
+            ).start()
+            with self._lock:
+                self._scrcpy_ctrl_proc = proc
+                self._scrcpy_ctrl_port = port
+                self._scrcpy_ctrl_sock = sock
+            print(f"[ADB-TOUCH] scrcpy kontrol koprusu hazir (v{version}, 2-parmak multi-touch aktif)")
+            return True
+        except Exception as exc:
+            print(f"[ADB-ERR] scrcpy kontrol koprusu baslatilamadi: {exc}")
+            with self._lock:
+                self._cleanup_scrcpy_control_locked()
+                self._scrcpy_ctrl_failed = True
+            return False
+
     def send_dual_touch(
         self,
         left_xy: Tuple[float, float],
@@ -505,8 +757,53 @@ class ADBBridge:
         frame_h: int = 0,
     ) -> bool:
         """Simultaneously update Slot 0 (Left Stick) and Slot 1 (Right Stick)."""
-        if self._touch_device is None:
+        if self._touch_device is None and self._scrcpy_ctrl_sock is None:
             return False
+
+        if self._touch_device is None:
+            if frame_w > 0 and frame_h > 0:
+                lx, ly = self.map_frame_to_device(left_xy[0], left_xy[1], frame_w, frame_h)
+                rx, ry = self.map_frame_to_device(right_xy[0], right_xy[1], frame_w, frame_h)
+                if self._phys_long is not None and self._phys_short is not None:
+                    dev_w, dev_h = (
+                        (self._phys_long, self._phys_short)
+                        if frame_w >= frame_h
+                        else (self._phys_short, self._phys_long)
+                    )
+                else:
+                    dev_w, dev_h = frame_w, frame_h
+            else:
+                lx, ly = int(round(left_xy[0])), int(round(left_xy[1]))
+                rx, ry = int(round(right_xy[0])), int(round(right_xy[1]))
+                dev_w, dev_h = self._scrcpy_last_dims
+
+            with self._lock:
+                sock = self._scrcpy_ctrl_sock
+                if sock is None:
+                    return False
+                if self._touch_active:
+                    self._write_cmd_locked(
+                        f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n"
+                    )
+                    self._touch_active = False
+
+                action = 2 if self._dual_touch_active else 0  # MOVE=2, DOWN=0
+                p0 = self.build_scrcpy_touch_packet(action, 0, lx, ly, dev_w, dev_h, 0xFFFF)
+                p1 = self.build_scrcpy_touch_packet(action, 1, rx, ry, dev_w, dev_h, 0xFFFF)
+                try:
+                    sock.sendall(p0 + p1)
+                    self._dual_touch_active = True
+                    self._scrcpy_last_left = (lx, ly)
+                    self._scrcpy_last_right = (rx, ry)
+                    self._scrcpy_last_dims = (dev_w, dev_h)
+                    if not self._logged_first_touch:
+                        self._logged_first_touch = True
+                        print(f"[ADB-TOUCH] Ilk 2-parmak dokunma gonderildi: L({lx},{ly}) R({rx},{ry})")
+                    return True
+                except OSError:
+                    self._cleanup_scrcpy_control_locked()
+                    self._dual_touch_active = False
+                    return False
 
         if frame_w > 0 and frame_h > 0:
             left_raw = self.map_frame_to_mt_raw(left_xy[0], left_xy[1], frame_w, frame_h)
@@ -541,10 +838,23 @@ class ADBBridge:
                 )
                 self._touch_active = False
 
-            if self._dual_touch_active and self._touch_device is not None:
-                ok_mt = self._write_cmd_locked(self.build_dual_release_commands())
-                self._dual_touch_active = False
-                ok = ok and ok_mt
+            if self._dual_touch_active:
+                if self._touch_device is not None:
+                    ok_mt = self._write_cmd_locked(self.build_dual_release_commands())
+                    self._dual_touch_active = False
+                    ok = ok and ok_mt
+                elif self._scrcpy_ctrl_sock is not None:
+                    lx, ly = self._scrcpy_last_left
+                    rx, ry = self._scrcpy_last_right
+                    dw, dh = self._scrcpy_last_dims
+                    u0 = self.build_scrcpy_touch_packet(1, 0, lx, ly, dw, dh, 0)
+                    u1 = self.build_scrcpy_touch_packet(1, 1, rx, ry, dw, dh, 0)
+                    try:
+                        self._scrcpy_ctrl_sock.sendall(u0 + u1)
+                    except OSError:
+                        self._cleanup_scrcpy_control_locked()
+                        ok = False
+                    self._dual_touch_active = False
             return ok
 
     @property
@@ -556,6 +866,7 @@ class ADBBridge:
         """Release any active touch and terminate the persistent ADB shell."""
         self.release_touch()
         with self._lock:
+            self._cleanup_scrcpy_control_locked()
             if self._proc is not None:
                 try:
                     if self._proc.stdin:
