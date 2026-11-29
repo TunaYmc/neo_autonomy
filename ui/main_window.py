@@ -127,12 +127,13 @@ class HealthPollWorker:
         self._frame_w = 0
         self._frame_h = 0
 
-        self._latest_status: Tuple[bool, bool, bool, bool, str] = (
+        self._latest_status: Tuple[bool, bool, bool, bool, str, bool] = (
             False,
             False,
             False,
             False,
             tracker.device,
+            False,
         )
         self._latest_alert: Alert = Alert("warning", "Görüntü Bekleniyor", "scrcpy akışı henüz başlamadı.")
 
@@ -151,7 +152,7 @@ class HealthPollWorker:
             self._frame_w = frame_w
             self._frame_h = frame_h
 
-    def get_latest(self) -> Tuple[Tuple[bool, bool, bool, bool, str], Alert]:
+    def get_latest(self) -> Tuple[Tuple[bool, bool, bool, bool, str, bool], Alert]:
         with self._lock:
             return (self._latest_status, self._latest_alert)
 
@@ -194,7 +195,8 @@ class HealthPollWorker:
                         self._adb.start_scrcpy_control_bridge()
             ds_ok = self._dualsense.is_connected()
             landscape_ok = self._health.is_landscape(fw, fh)
-            status = (phone_ok or demo, ds_ok, demo, landscape_ok, self._tracker.device)
+            dual_touch = self._adb.supports_dual_touch
+            status = (phone_ok or demo, ds_ok, demo, landscape_ok, self._tracker.device, dual_touch)
 
             alert = self._health.evaluate_device_health(
                 device_state=dev_state,
@@ -462,6 +464,8 @@ class MainWindow(QMainWindow):
             self._save_calibration_profile()
 
     def _on_joystick_radius_changed(self, side: str, new_radius: int) -> None:
+        if side == "LEFT" and not (self.scrcpy.is_demo_mode or self.adb.supports_dual_touch):
+            return
         self._has_custom_radii = True
         if side == "LEFT":
             self._apply_radii(new_radius, self._right_radius_px, save=True)
@@ -665,10 +669,15 @@ class MainWindow(QMainWindow):
             self._last_frame_h,
             is_streaming=is_streaming,
         )
-        (phone_ok, ds_ok, is_demo, landscape_ok, compute_dev), alert = (
+        (phone_ok, ds_ok, is_demo, landscape_ok, compute_dev, dual_touch), alert = (
             self.health_worker.get_latest()
         )
-        self.wizard.set_status_dots(phone_ok, ds_ok, landscape_ok, compute_dev)
+        left_allowed = is_demo or dual_touch
+        self.wizard.set_status_dots(
+            phone_ok, ds_ok, landscape_ok, compute_dev, dual_touch=dual_touch
+        )
+        self.wizard.set_left_joystick_enabled(left_allowed)
+        self.canvas.set_left_joystick_enabled(left_allowed)
         if self._is_tracking and alert.severity == "critical":
             self._set_tracking(False)
             self.adb.release_touch()
@@ -728,6 +737,11 @@ class MainWindow(QMainWindow):
             self.status_timer.start()
 
     def _on_calibrate_side_requested(self, side: str) -> None:
+        if side == "LEFT" and not (self.scrcpy.is_demo_mode or self.adb.supports_dual_touch):
+            self._calibrating_side = None
+            self.canvas.set_calibrating_side(None)
+            self.wizard.set_calibrating_side(None)
+            return
         self._calibrating_side = side or None
         self.canvas.set_calibrating_side(self._calibrating_side)
 
@@ -737,8 +751,9 @@ class MainWindow(QMainWindow):
             self.wizard.set_alert(orient_alert)
             return
 
-        # Explicit Left/Right Joystick button selection works in any mode/step
-        if self._calibrating_side == "LEFT" or (self._step == 2 and fx < (fw * 0.5)):
+        dual_allowed = self.scrcpy.is_demo_mode or self.adb.supports_dual_touch
+        # Explicit Left/Right Joystick button selection works when dual-touch is supported
+        if dual_allowed and (self._calibrating_side == "LEFT" or (self._step == 2 and fx < (fw * 0.5))):
             click_alert = self.health.validate_left_joystick_click(fx, fy, fw, fh)
             if click_alert is not None:
                 self.wizard.set_alert(click_alert)
@@ -767,7 +782,9 @@ class MainWindow(QMainWindow):
             self.wizard.set_calibrating_side(None)
             self._save_calibration_profile()
             if self._step == 2 and (
-                self._flight_mode == "FOLLOW" or self._left_joystick_center is not None
+                not dual_allowed
+                or self._flight_mode == "FOLLOW"
+                or self._left_joystick_center is not None
             ):
                 self._set_step(3)
             return
@@ -819,7 +836,12 @@ class MainWindow(QMainWindow):
                     instruction="Manuel kontrol için DualSense bağlayın (otonom modlar kol olmadan çalışır).",
                 )
             )
-        if mode in ("CIRCLE", "MANUAL") and self._step >= 3 and self._left_joystick_center is None:
+        if (
+            (self.scrcpy.is_demo_mode or self.adb.supports_dual_touch)
+            and mode in ("CIRCLE", "MANUAL")
+            and self._step >= 3
+            and self._left_joystick_center is None
+        ):
             self._set_step(2)
 
     def _on_orbit_params_changed(self, direction: int, speed_pct: float) -> None:

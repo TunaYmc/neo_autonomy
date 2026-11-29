@@ -55,6 +55,7 @@ class VideoCanvas(QWidget):
         self._left_joystick_center: Optional[Tuple[float, float]] = None
         self._right_radius_px: int = self.config.joystick_max_radius_px
         self._left_radius_px: int = self.config.joystick_max_radius_px
+        self._left_joystick_enabled: bool = True
         self._pd_output: Optional[PDOutput] = None
         self._is_tracking: bool = False
         self._is_manual_active: bool = False
@@ -89,6 +90,9 @@ class VideoCanvas(QWidget):
         self._left_radius_px = left_radius
         self._right_radius_px = right_radius
         self.update()
+
+    def set_left_joystick_enabled(self, enabled: bool) -> None:
+        self._left_joystick_enabled = enabled
 
     def set_tracking_active(self, active: bool) -> None:
         self._is_tracking = active
@@ -190,6 +194,8 @@ class VideoCanvas(QWidget):
             ("LEFT", self._left_joystick_center, self._left_radius_px),
             ("RIGHT", self._joystick_center, self._right_radius_px),
         ):
+            if side == "LEFT" and not self._left_joystick_enabled:
+                continue
             if center is None:
                 continue
             hp = self._frame_to_widget(center[0] + rad, center[1])
@@ -205,6 +211,8 @@ class VideoCanvas(QWidget):
             ("LEFT", self._left_joystick_center),
             ("RIGHT", self._joystick_center),
         ):
+            if side == "LEFT" and not self._left_joystick_enabled:
+                continue
             if center is None:
                 continue
             d = math.hypot(fx - center[0], fy - center[1])

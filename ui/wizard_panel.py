@@ -133,6 +133,7 @@ class WizardPanel(QWidget):
         self._flight_mode: str = "FOLLOW"
         self._left_radius_px: int = self.config.joystick_max_radius_px
         self._right_radius_px: int = self.config.joystick_max_radius_px
+        self._left_rad_controls: tuple[QPushButton, QPushButton] | tuple[()] = ()
         self._last_alert_key: Optional[tuple[str, str, str]] = None
 
         self.setStyleSheet(_PANEL_QSS)
@@ -157,6 +158,7 @@ class WizardPanel(QWidget):
         self.dot_ds = self._make_dot_item(dots_row, "DualSense")
         self.dot_orient = self._make_dot_item(dots_row, "Yatay")
         self.dot_compute, self.lbl_compute = self._make_dot_item_with_label(dots_row, "GPU")
+        self.dot_touch, self.lbl_touch = self._make_dot_item_with_label(dots_row, "Tek Joy.")
         dots_row.addStretch(1)
         s_layout.addLayout(dots_row)
 
@@ -400,6 +402,8 @@ class WizardPanel(QWidget):
         row.addWidget(val_lbl)
         row.addWidget(plus_btn)
         layout.addLayout(row)
+        if side == "LEFT":
+            self._left_rad_controls = (minus_btn, plus_btn)
         return val_lbl
 
     def _add_slider(
@@ -432,6 +436,7 @@ class WizardPanel(QWidget):
         dualsense_ok: bool,
         landscape_ok: bool,
         compute_device: str,
+        dual_touch: bool = False,
     ) -> None:
         self._set_dot(self.dot_phone, "#30D158" if phone_ok else "#FF453A")
         self._set_dot(self.dot_ds, "#30D158" if dualsense_ok else "#71717A")
@@ -439,6 +444,24 @@ class WizardPanel(QWidget):
         dev_upper = compute_device.upper()
         self.lbl_compute.setText(dev_upper)
         self._set_dot(self.dot_compute, "#30D158" if dev_upper in ("MPS", "CUDA") else "#FF9F0A")
+        if dual_touch:
+            self.lbl_touch.setText("Çift Joy.")
+            self._set_dot(self.dot_touch, "#30D158")
+        elif phone_ok:
+            self.lbl_touch.setText("Tek Joy.")
+            self._set_dot(self.dot_touch, "#FF9F0A")
+        else:
+            self.lbl_touch.setText("Tek Joy.")
+            self._set_dot(self.dot_touch, "#71717A")
+
+    def set_left_joystick_enabled(self, enabled: bool) -> None:
+        """Enable or lock Left Joystick calibration/radius controls (single vs dual touch)."""
+        self.cal_left_btn.setEnabled(enabled)
+        for btn in self._left_rad_controls:
+            btn.setEnabled(enabled)
+        if not enabled and self.cal_left_btn.isChecked():
+            self.cal_left_btn.setChecked(False)
+            self.set_calibrating_side(None)
 
     @staticmethod
     def _set_dot(dot: QLabel, color_hex: str) -> None:
