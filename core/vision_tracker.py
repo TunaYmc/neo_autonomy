@@ -82,6 +82,56 @@ class TrackResult:
     reacquired: bool = False
 
 
+class _TemplateROITracker:
+    """Pure OpenCV fallback ROI tracker using local-window matchTemplate."""
+
+    def __init__(self) -> None:
+        self._tmpl: Optional[np.ndarray] = None
+        self._bbox: Tuple[int, int, int, int] = (0, 0, 0, 0)
+
+    def init(self, frame: np.ndarray, bbox: Tuple[int, int, int, int]) -> None:
+        x, y, w, h = [int(v) for v in bbox]
+        fh, fw = frame.shape[:2]
+        x = max(0, min(fw - 2, x))
+        y = max(0, min(fh - 2, y))
+        w = max(2, min(fw - x, w))
+        h = max(2, min(fh - y, h))
+        self._bbox = (x, y, w, h)
+        self._tmpl = frame[y : y + h, x : x + w].copy()
+
+    def update(self, frame: np.ndarray) -> Tuple[bool, Tuple[int, int, int, int]]:
+        if self._tmpl is None:
+            return (False, self._bbox)
+        fh, fw = frame.shape[:2]
+        x, y, w, h = self._bbox
+        if w <= 1 or h <= 1 or w >= fw or h >= fh:
+            return (False, self._bbox)
+
+        pad_x = max(32, w)
+        pad_y = max(32, h)
+        sx1 = max(0, x - pad_x)
+        sy1 = max(0, y - pad_y)
+        sx2 = min(fw, x + w + pad_x)
+        sy2 = min(fh, y + h + pad_y)
+        search = frame[sy1:sy2, sx1:sx2]
+        if search.shape[0] < h or search.shape[1] < w:
+            return (False, self._bbox)
+
+        res = cv2.matchTemplate(search, self._tmpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if max_val < 0.45:
+            return (False, self._bbox)
+
+        nx = sx1 + int(max_loc[0])
+        ny = sy1 + int(max_loc[1])
+        self._bbox = (nx, ny, w, h)
+        if max_val >= 0.75:
+            patch = frame[ny : ny + h, nx : nx + w]
+            if patch.shape == self._tmpl.shape:
+                self._tmpl = cv2.addWeighted(self._tmpl, 0.85, patch, 0.15, 0.0)
+        return (True, self._bbox)
+
+
 class VisionTracker:
     """Thread-safe YOLOv8n + ByteTrack tracker with occlusion coasting, Re-ID, and CSRT ROI."""
 
@@ -93,6 +143,7 @@ class VisionTracker:
         5: "Otobus",
         7: "Kamyon",
         8: "Tekne",
+        56: "Sandalye",
     }
     _ROI_TRACK_ID = 9999
 
@@ -192,7 +243,9 @@ class VisionTracker:
         legacy = getattr(cv2, "legacy", None)
         if legacy is not None and hasattr(legacy, "TrackerCSRT_create"):
             return legacy.TrackerCSRT_create()
-        return None
+        if hasattr(cv2, "TrackerMIL_create"):
+            return cv2.TrackerMIL_create()
+        return _TemplateROITracker()
 
     def select_target_at(
         self, x: float, y: float, detections: Optional[List[Detection]] = None

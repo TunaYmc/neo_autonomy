@@ -16,8 +16,8 @@ class AppConfig:
     # --- Vision / YOLOv8n + ByteTrack & EMA Filtering ---
     yolo_model_path: str = "yolov8n.pt"
     yolo_tracker: str = "bytetrack.yaml"
-    # COCO classes: 0=person, 1=bicycle, 2=car, 3=motorcycle, 5=bus, 7=truck, 8=boat
-    yolo_classes: Tuple[int, ...] = (0, 1, 2, 3, 5, 7, 8)
+    # COCO classes: 0=person, 1=bicycle, 2=car, 3=motorcycle, 5=bus, 7=truck, 8=boat, 56=chair
+    yolo_classes: Tuple[int, ...] = (0, 1, 2, 3, 5, 7, 8, 56)
     yolo_conf_threshold: float = 0.25
     target_lost_timeout_sec: float = 1.20
     coasting_velocity_decay: float = 2.0

@@ -661,7 +661,7 @@ class TestCrossPlatformHelpers(unittest.TestCase):
 
     def test_expanded_coco_classes_and_roi_selection(self) -> None:
         cfg = AppConfig()
-        self.assertEqual(cfg.yolo_classes, (0, 1, 2, 3, 5, 7, 8))
+        self.assertEqual(cfg.yolo_classes, (0, 1, 2, 3, 5, 7, 8, 56))
 
         vt = VisionTracker(cfg, load_model=False)
         moto = vision_mod.Detection(
@@ -766,6 +766,14 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         vt.select_target_at(400.0, 200.0)
         self.assertAlmostEqual(vt.base_target_area or 0.0, 40000.0)
         self.assertAlmostEqual(vt.target_area or 0.0, 40000.0)
+
+    def test_chair_class_enabled_and_roi_tracker_fallback_available(self) -> None:
+        cfg = AppConfig()
+        self.assertIn(56, cfg.yolo_classes)
+        vt = VisionTracker(cfg, load_model=False)
+        self.assertEqual(vt._CLASS_NAMES.get(56), "Sandalye")
+        tracker = vt._create_csrt_tracker()
+        self.assertIsNotNone(tracker)
 
     def test_macos_bounds_and_sdl_env_isolation(self) -> None:
         import os
