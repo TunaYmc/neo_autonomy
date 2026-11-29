@@ -674,16 +674,6 @@ class MainWindow(QMainWindow):
             self.adb.release_touch()
             self.canvas.set_critical_overlay(alert.instruction)
             self.wizard.set_alert(alert)
-        elif self._is_tracking and not ds_ok and not is_demo:
-            ds_alert = Alert(
-                severity="critical",
-                title="DualSense Bağlantısı Koptu!",
-                instruction="Uçuş sırasında kumanda bağlantısı kesildi. Otonom takip durduruldu.",
-            )
-            self._set_tracking(False)
-            self.adb.release_touch()
-            self.canvas.set_critical_overlay(ds_alert.instruction)
-            self.wizard.set_alert(ds_alert)
         elif not (ds_active and not self._is_tracking):
             self.wizard.set_alert(alert)
 
@@ -694,7 +684,7 @@ class MainWindow(QMainWindow):
             self._scrcpy_started = True
             self.scrcpy.start_live_scrcpy()
 
-        if self._step == 1 and (is_demo or (phone_ok and ds_ok)):
+        if self._step == 1 and (is_demo or phone_ok):
             self._set_step(3 if self._joystick_center is not None else 2)
 
     # ------------------------------------------------------------------
@@ -821,6 +811,14 @@ class MainWindow(QMainWindow):
         self.canvas.set_flight_mode(mode)
         if mode in ("FOLLOW", "CIRCLE"):
             self.pd.set_mode(mode)
+        if mode == "MANUAL" and not self.dualsense.is_connected():
+            self.wizard.set_alert(
+                Alert(
+                    severity="warning",
+                    title="DualSense Bağlı Değil",
+                    instruction="Manuel kontrol için DualSense bağlayın (otonom modlar kol olmadan çalışır).",
+                )
+            )
         if mode in ("CIRCLE", "MANUAL") and self._step >= 3 and self._left_joystick_center is None:
             self._set_step(2)
 

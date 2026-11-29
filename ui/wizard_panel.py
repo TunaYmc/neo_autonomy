@@ -112,7 +112,7 @@ class WizardPanel(QWidget):
     calibrate_side_requested = Signal(str)  # "LEFT", "RIGHT", or ""
 
     _STEP_TEXT = {
-        1: "Nothing Phone 3 ve DualSense kontrolcüsünü bağlayın.",
+        1: "Nothing Phone 3'ü bağlayın (DualSense opsiyonel).",
         2: "Video üzerinde çubuk merkezine tıklayın ve tekerlekle çapı eşleyin.",
         3: "Dronu 3-4 m kaldırın ve ekrandaki aracın üzerine tıklayın.",
         4: "Takibi başlatmak için SPACE, devralmak için çubuğa dokunun.",
@@ -434,7 +434,7 @@ class WizardPanel(QWidget):
         compute_device: str,
     ) -> None:
         self._set_dot(self.dot_phone, "#30D158" if phone_ok else "#FF453A")
-        self._set_dot(self.dot_ds, "#30D158" if dualsense_ok else "#FF453A")
+        self._set_dot(self.dot_ds, "#30D158" if dualsense_ok else "#71717A")
         self._set_dot(self.dot_orient, "#30D158" if landscape_ok else "#FF9F0A")
         dev_upper = compute_device.upper()
         self.lbl_compute.setText(dev_upper)
