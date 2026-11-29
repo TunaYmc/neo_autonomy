@@ -787,6 +787,14 @@ class ADBBridge:
                     )
                     self._touch_active = False
 
+                if (
+                    self._dual_touch_active
+                    and (lx, ly) == self._scrcpy_last_left
+                    and (rx, ry) == self._scrcpy_last_right
+                    and (dev_w, dev_h) == self._scrcpy_last_dims
+                ):
+                    return True
+
                 action = 2 if self._dual_touch_active else 0  # MOVE=2, DOWN=0
                 p0 = self.build_scrcpy_touch_packet(action, 0, lx, ly, dev_w, dev_h, 0xFFFF)
                 p1 = self.build_scrcpy_touch_packet(action, 1, rx, ry, dev_w, dev_h, 0xFFFF)

@@ -205,6 +205,67 @@ class TestPDController(unittest.TestCase):
         self.assertGreater(out.left_touch_x, 240)
         self.assertEqual(out.left_touch_y, 330)  # 400 + (-0.50 * 140) = 330
 
+    def test_soft_deadzone_height_weighted_distance_and_yaw_pitch_decoupling(self) -> None:
+        # 1. Soft deadzone: crossing 18px by 1px gives err_x = 1.0 (not 19.0)
+        out_edge = self.pd.compute(
+            target_cx=640.0 + 19.0,
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.05,
+        )
+        self.assertAlmostEqual(out_edge.err_x, 1.0)
+
+        # 2. Height-weighted distance suppresses width-only perspective distortion
+        self.pd.reset()
+        out_width_only = self.pd.compute(
+            target_cx=640.0,
+            current_area=13000.0,  # width grew 30%, height unchanged
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.05,
+            current_height=100.0,
+            target_height=100.0,
+        )
+        # 0.75 * 0 + 0.25 * (-0.30) = -0.075 -> inside 15% deadzone -> 0 pitch
+        self.assertAlmostEqual(out_width_only.norm_area_err, 0.0)
+
+        # 3. Active yaw attenuates pitch (Yaw-Pitch decoupling)
+        self.pd.reset()
+        out_no_yaw = None
+        for _ in range(20):
+            out_no_yaw = self.pd.compute(
+                target_cx=640.0,
+                current_area=5000.0,
+                target_area=10000.0,
+                frame_width=1280,
+                joy_cx=1000.0,
+                joy_cy=400.0,
+                dt=0.05,
+                left_joy_cx=240.0,
+                left_joy_cy=400.0,
+            )
+        self.pd.reset()
+        out_with_yaw = None
+        for _ in range(20):
+            out_with_yaw = self.pd.compute(
+                target_cx=1200.0,  # strong yaw turn
+                current_area=5000.0,
+                target_area=10000.0,
+                frame_width=1280,
+                joy_cx=1000.0,
+                joy_cy=400.0,
+                dt=0.05,
+                left_joy_cx=240.0,
+                left_joy_cy=400.0,
+            )
+        assert out_no_yaw is not None and out_with_yaw is not None
+        self.assertLess(abs(out_with_yaw.pitch_offset), abs(out_no_yaw.pitch_offset))
+
 
 class TestADBBridgeScaling(unittest.TestCase):
     def test_portrait_wm_size_maps_to_landscape_frame(self) -> None:

@@ -78,6 +78,7 @@ class TrackResult:
     smooth_cx: Optional[float] = None
     smooth_cy: Optional[float] = None
     smooth_area: Optional[float] = None
+    smooth_height: Optional[float] = None
     is_coasting: bool = False
     reacquired: bool = False
 
@@ -158,6 +159,8 @@ class VisionTracker:
         self.locked_track_id: Optional[int] = None
         self.target_area: Optional[float] = None
         self.base_target_area: Optional[float] = None
+        self.target_height: Optional[float] = None
+        self.base_target_height: Optional[float] = None
         self.target_class_id: Optional[int] = None
         self._locked_cls_id: Optional[int] = None
         self._last_seen_ts: Optional[float] = None
@@ -175,6 +178,7 @@ class VisionTracker:
         self._smooth_cx: Optional[float] = None
         self._smooth_cy: Optional[float] = None
         self._smooth_area: Optional[float] = None
+        self._smooth_height: Optional[float] = None
         self._vel_x: float = 0.0
         self._vel_y: float = 0.0
 
@@ -212,12 +216,15 @@ class VisionTracker:
                 self.target_area = (frame_w * frame_h) * (clamped / 100.0)
 
     def set_relative_distance_offset(self, offset: int) -> None:
-        """Scale target_area relative to initial lock area X (-50=0.5x .. 0=1.0x .. +50=2.0x)."""
+        """Scale target_area & target_height relative to initial lock X (-50=0.5x .. +50=2.0x)."""
         with self._lock:
             if self.base_target_area is None or self.base_target_area <= 0.0:
                 return
             clamped = max(-50, min(50, int(offset)))
-            self.target_area = self.base_target_area * (2.0 ** (clamped / 50.0))
+            scale = 2.0 ** (clamped / 50.0)
+            self.target_area = self.base_target_area * scale
+            if self.base_target_height is not None and self.base_target_height > 0.0:
+                self.target_height = self.base_target_height * math.sqrt(scale)
 
     def clear_target(self) -> None:
         """Reset locked target ID, CSRT ROI state, EMA state, velocity, and failsafe timer."""
@@ -225,12 +232,15 @@ class VisionTracker:
             self.locked_track_id = None
             self.target_area = None
             self.base_target_area = None
+            self.target_height = None
+            self.base_target_height = None
             self.target_class_id = None
             self._locked_cls_id = None
             self._last_seen_ts = None
             self._smooth_cx = None
             self._smooth_cy = None
             self._smooth_area = None
+            self._smooth_height = None
             self._vel_x = 0.0
             self._vel_y = 0.0
             self._roi_mode = False
@@ -267,12 +277,15 @@ class VisionTracker:
             self.locked_track_id = chosen.track_id
             self.base_target_area = chosen.area
             self.target_area = chosen.area
+            self.base_target_height = chosen.height
+            self.target_height = chosen.height
             self.target_class_id = chosen.cls_id
             self._locked_cls_id = chosen.cls_id
             self._last_box_w = max(20.0, chosen.width)
             self._smooth_cx = chosen.cx
             self._smooth_cy = chosen.cy
             self._smooth_area = chosen.area
+            self._smooth_height = chosen.height
             self._vel_x = 0.0
             self._vel_y = 0.0
             self._last_seen_ts = time.monotonic()
@@ -318,12 +331,15 @@ class VisionTracker:
                 self.locked_track_id = best_det.track_id
                 self.base_target_area = best_det.area
                 self.target_area = best_det.area
+                self.base_target_height = best_det.height
+                self.target_height = best_det.height
                 self.target_class_id = best_det.cls_id
                 self._locked_cls_id = best_det.cls_id
                 self._last_box_w = max(20.0, best_det.width)
                 self._smooth_cx = best_det.cx
                 self._smooth_cy = best_det.cy
                 self._smooth_area = best_det.area
+                self._smooth_height = best_det.height
                 self._vel_x = 0.0
                 self._vel_y = 0.0
                 self._last_seen_ts = time.monotonic()
@@ -348,12 +364,15 @@ class VisionTracker:
             self.locked_track_id = self._ROI_TRACK_ID
             self.base_target_area = float(bw * bh)
             self.target_area = self.base_target_area
+            self.base_target_height = float(bh)
+            self.target_height = float(bh)
             self.target_class_id = None
             self._locked_cls_id = -1
             self._last_box_w = float(bw)
             self._smooth_cx = bx + bw * 0.5
             self._smooth_cy = by + bh * 0.5
             self._smooth_area = float(bw * bh)
+            self._smooth_height = float(bh)
             self._vel_x = 0.0
             self._vel_y = 0.0
             self._last_seen_ts = time.monotonic()
@@ -502,6 +521,7 @@ class VisionTracker:
             self._smooth_cx = target.cx
             self._smooth_cy = target.cy
             self._smooth_area = target.area
+            self._smooth_height = target.height
             self._vel_x = 0.0
             self._vel_y = 0.0
         else:
@@ -510,6 +530,8 @@ class VisionTracker:
             self._smooth_cx = ap * target.cx + (1.0 - ap) * prev_cx
             self._smooth_cy = ap * target.cy + (1.0 - ap) * prev_cy
             self._smooth_area = aa * target.area + (1.0 - aa) * self._smooth_area
+            prev_h = self._smooth_height if self._smooth_height is not None else target.height
+            self._smooth_height = aa * target.height + (1.0 - aa) * prev_h
 
             if self._last_seen_ts is not None:
                 dt = current_ts - self._last_seen_ts
@@ -560,6 +582,7 @@ class VisionTracker:
                     smooth_cx=self._smooth_cx,
                     smooth_cy=self._smooth_cy,
                     smooth_area=self._smooth_area,
+                    smooth_height=self._smooth_height,
                 )
 
             if self._last_seen_ts is None:
@@ -594,6 +617,7 @@ class VisionTracker:
                     smooth_cx=self._smooth_cx,
                     smooth_cy=self._smooth_cy,
                     smooth_area=self._smooth_area,
+                    smooth_height=self._smooth_height,
                     is_coasting=False,
                     reacquired=True,
                 )

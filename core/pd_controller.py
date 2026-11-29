@@ -60,10 +60,12 @@ class PDController:
         self._prev_err_x: Optional[float] = None
         self._prev_norm_area_err: Optional[float] = None
 
-        # Slew-rate limiter state (previous frame stick offsets)
+        # Slew-rate limiter & derivative low-pass filter state
         self._prev_roll_offset: float = 0.0
         self._prev_pitch_offset: float = 0.0
         self._prev_yaw_offset: float = 0.0
+        self._filt_d_err_x: float = 0.0
+        self._filt_d_area_err: float = 0.0
 
         # Circle soft-ramp state (2.0s ramp-up, 0.8s ramp-down)
         self._circle_elapsed_sec: float = 0.0
@@ -77,6 +79,8 @@ class PDController:
         self._prev_roll_offset = 0.0
         self._prev_pitch_offset = 0.0
         self._prev_yaw_offset = 0.0
+        self._filt_d_err_x = 0.0
+        self._filt_d_area_err = 0.0
         self._circle_elapsed_sec = 0.0
         self._ramping_down = False
         self._ramp_down_elapsed_sec = 0.0
@@ -158,6 +162,13 @@ class PDController:
         p = min(1.0, self._circle_elapsed_sec / dur)
         return 0.5 * (1.0 - math.cos(math.pi * p))
 
+    @staticmethod
+    def _soft_deadzone(value: float, deadzone: float) -> float:
+        """Continuous deadzone without step-jump discontinuity at the threshold."""
+        if abs(value) <= deadzone:
+            return 0.0
+        return math.copysign(abs(value) - deadzone, value)
+
     def compute(
         self,
         target_cx: float,
@@ -171,49 +182,47 @@ class PDController:
         left_joy_cy: Optional[float] = None,
         user_lx: float = 0.0,
         user_ly: float = 0.0,
+        current_height: Optional[float] = None,
+        target_height: Optional[float] = None,
     ) -> PDOutput:
         """Compute coordinated AI Roll+Yaw, Pitch, and cooperative Left-Stick Trim/Throttle."""
         safe_dt = max(dt, 1e-4)
         right_max_offset = self.right_max_radius * self.speed_limit_pct
         left_max_offset = self.left_max_radius * self.speed_limit_pct
 
-        # --- Horizontal Error (err_x) ---
+        # --- Horizontal Error (err_x) with continuous soft deadzone & D low-pass ---
         raw_err_x = target_cx - (frame_width / 2.0)
-        err_x = 0.0 if abs(raw_err_x) < self.deadzone_x_px else raw_err_x
-        d_err_x = 0.0 if self._prev_err_x is None else (err_x - self._prev_err_x) / safe_dt
+        err_x = self._soft_deadzone(raw_err_x, self.deadzone_x_px)
+        raw_d_err_x = 0.0 if self._prev_err_x is None else (err_x - self._prev_err_x) / safe_dt
+        self._filt_d_err_x = (0.35 * raw_d_err_x) + (0.65 * self._filt_d_err_x)
+        d_err_x = self._filt_d_err_x
         self._prev_err_x = err_x
 
-        # --- Asymmetric Distance / Radius Error (norm_area_err -> Pitch) ---
-        if target_area > 0.0:
-            raw_norm_area_err = (target_area - current_area) / target_area
-        else:
-            raw_norm_area_err = 0.0
-
-        norm_area_err = (
-            0.0
-            if abs(raw_norm_area_err) < self.deadzone_area_ratio
-            else raw_norm_area_err
+        # --- Height-Weighted Distance Error (75% height + 25% area) ---
+        raw_area_err = (
+            (target_area - current_area) / target_area if target_area > 0.0 else 0.0
         )
-        d_norm_area_err = (
+        if (
+            current_height is not None
+            and target_height is not None
+            and target_height > 0.0
+        ):
+            raw_height_err = (target_height - current_height) / target_height
+            raw_dist_err = (0.75 * raw_height_err) + (0.25 * raw_area_err)
+        else:
+            raw_dist_err = raw_area_err
+
+        norm_area_err = self._soft_deadzone(raw_dist_err, self.deadzone_area_ratio)
+        raw_d_area = (
             0.0
             if self._prev_norm_area_err is None
             else (norm_area_err - self._prev_norm_area_err) / safe_dt
         )
+        self._filt_d_area_err = (0.35 * raw_d_area) + (0.65 * self._filt_d_area_err)
+        d_norm_area_err = self._filt_d_area_err
         self._prev_norm_area_err = norm_area_err
 
-        # Scale backward gain by 0.65x so slight approach glides smoothly instead of jerking back
-        kp_pitch_eff = (
-            self.kp_pitch * self.backward_pitch_gain_scale
-            if norm_area_err < 0.0
-            else self.kp_pitch
-        )
-        pitch_raw = (kp_pitch_eff * norm_area_err) + (self.kd_pitch * d_norm_area_err)
-        pitch_expo = self._apply_expo(pitch_raw, right_max_offset)
-        pitch_offset = self._apply_slew_limit(
-            pitch_expo, self._prev_pitch_offset, safe_dt, self.right_max_radius
-        )
-        self._prev_pitch_offset = pitch_offset
-
+        yaw_activity_ratio = 0.0
         if self.mode == "CIRCLE" and left_joy_cx is not None and left_joy_cy is not None:
             ramp = self._circle_ramp_factor(safe_dt)
             roll_target = (
@@ -237,6 +246,7 @@ class PDController:
                 yaw_target, self._prev_yaw_offset, safe_dt, self.left_max_radius
             )
             self._prev_yaw_offset = yaw_ai
+            yaw_activity_ratio = min(1.0, abs(yaw_ai) / max(1.0, left_max_offset))
 
             # Cooperative user Left-Stick Yaw trim + pure manual Throttle (AI throttle = 0.0)
             yaw_offset = self._clamp(
@@ -262,6 +272,7 @@ class PDController:
                     yaw_expo, self._prev_yaw_offset, safe_dt, self.left_max_radius
                 )
                 self._prev_yaw_offset = yaw_ai
+                yaw_activity_ratio = min(1.0, abs(yaw_ai) / max(1.0, left_max_offset))
 
                 yaw_offset = self._clamp(
                     yaw_ai + (user_lx * self.left_max_radius),
@@ -277,6 +288,20 @@ class PDController:
                 self._prev_yaw_offset = 0.0
                 left_touch_x = None
                 left_touch_y = None
+
+        # Yaw-Pitch decoupling: suppress pitch surge while actively yawing
+        pitch_decouple = 1.0 - (0.65 * yaw_activity_ratio)
+        kp_pitch_eff = (
+            self.kp_pitch * self.backward_pitch_gain_scale
+            if norm_area_err < 0.0
+            else self.kp_pitch
+        )
+        pitch_raw = ((kp_pitch_eff * norm_area_err) + (self.kd_pitch * d_norm_area_err)) * pitch_decouple
+        pitch_expo = self._apply_expo(pitch_raw, right_max_offset)
+        pitch_offset = self._apply_slew_limit(
+            pitch_expo, self._prev_pitch_offset, safe_dt, self.right_max_radius
+        )
+        self._prev_pitch_offset = pitch_offset
 
         touch_x = int(round(joy_cx + roll_offset))
         touch_y = int(round(joy_cy - pitch_offset))

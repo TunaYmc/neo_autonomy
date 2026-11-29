@@ -568,6 +568,15 @@ class MainWindow(QMainWindow):
                         if track_res.smooth_area is not None
                         else track_res.locked_target.area  # type: ignore[union-attr]
                     )
+                    target_height_now = (
+                        track_res.smooth_height
+                        if track_res.smooth_height is not None
+                        else (
+                            track_res.locked_target.height
+                            if track_res.locked_target is not None
+                            else None
+                        )
+                    )
                     pd_out = self.pd.compute(
                         target_cx=target_cx,
                         current_area=target_area_now,
@@ -580,6 +589,8 @@ class MainWindow(QMainWindow):
                         left_joy_cy=ljcy,
                         user_lx=lx,
                         user_ly=ly,
+                        current_height=target_height_now,
+                        target_height=self.tracker.target_height,
                     )
                     if not demo_mode:
                         right_xy = self._clamp_frame_touch(
