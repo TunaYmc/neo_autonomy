@@ -285,14 +285,14 @@ class WizardPanel(QWidget):
         self.profile_desc_lbl.setStyleSheet("font-size: 11px; color: #71717A; border: none;")
         m_layout.addWidget(self.profile_desc_lbl)
 
-        # 2 Core Sliders: Takip Mesafesi (5..30%) & Maksimum Hız (20..100%)
+        # 2 Core Sliders: Takip Mesafesi (-50..+50, center 0=X) & Maksimum Hız (20..100%)
         self.distance_slider, self.distance_lbl = self._add_slider(
             m_layout,
             "Takip Mesafesi",
-            5,
-            30,
-            self.config.follow_distance_pct_default,
-            self._format_distance_label(self.config.follow_distance_pct_default),
+            -50,
+            50,
+            0,
+            self._format_distance_label(0),
         )
         self.distance_slider.valueChanged.connect(self._on_distance_changed)
 
@@ -341,12 +341,12 @@ class WizardPanel(QWidget):
         root.addStretch(1)
 
     @staticmethod
-    def _format_distance_label(pct: int) -> str:
-        if pct <= 10:
-            return f"Uzak (%{pct})"
-        if pct <= 19:
-            return f"Orta (%{pct})"
-        return f"Yakın (%{pct})"
+    def _format_distance_label(offset: int) -> str:
+        if offset == 0:
+            return "Sabit (X)"
+        if offset > 0:
+            return f"Yakın (+{offset})"
+        return f"Uzak ({offset})"
 
     @staticmethod
     def _make_seg_btn(label: str, checked: bool) -> QPushButton:
@@ -533,11 +533,18 @@ class WizardPanel(QWidget):
         self.left_rad_lbl.setText(f"{left_radius} px")
         self.right_rad_lbl.setText(f"{right_radius} px")
 
+    def reset_distance_slider(self) -> None:
+        """Center distance slider to 0 without emitting a spurious change signal."""
+        self.distance_slider.blockSignals(True)
+        self.distance_slider.setValue(0)
+        self.distance_slider.blockSignals(False)
+        self.distance_lbl.setText(self._format_distance_label(0))
+
     def apply_saved_flight_settings(
         self, profile: str, distance_pct: int, max_speed_pct: int
     ) -> None:
-        """Restore persisted Flight Feel, Takip Mesafesi, and Maksimum Hız."""
-        self.distance_slider.setValue(max(5, min(30, int(distance_pct))))
+        """Restore persisted Flight Feel and Maksimum Hız; keep distance slider centered at 0."""
+        self.reset_distance_slider()
         self.speed_slider.setValue(max(20, min(100, int(max_speed_pct))))
         self._select_flight_profile(profile if profile in self._PROFILE_DESC else "BALANCED")
 

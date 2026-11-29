@@ -106,6 +106,7 @@ class VisionTracker:
 
         self.locked_track_id: Optional[int] = None
         self.target_area: Optional[float] = None
+        self.base_target_area: Optional[float] = None
         self.target_class_id: Optional[int] = None
         self._locked_cls_id: Optional[int] = None
         self._last_seen_ts: Optional[float] = None
@@ -159,11 +160,20 @@ class VisionTracker:
                 clamped = max(5, min(30, int(ratio_pct)))
                 self.target_area = (frame_w * frame_h) * (clamped / 100.0)
 
+    def set_relative_distance_offset(self, offset: int) -> None:
+        """Scale target_area relative to initial lock area X (-50=0.5x .. 0=1.0x .. +50=2.0x)."""
+        with self._lock:
+            if self.base_target_area is None or self.base_target_area <= 0.0:
+                return
+            clamped = max(-50, min(50, int(offset)))
+            self.target_area = self.base_target_area * (2.0 ** (clamped / 50.0))
+
     def clear_target(self) -> None:
         """Reset locked target ID, CSRT ROI state, EMA state, velocity, and failsafe timer."""
         with self._lock:
             self.locked_track_id = None
             self.target_area = None
+            self.base_target_area = None
             self.target_class_id = None
             self._locked_cls_id = None
             self._last_seen_ts = None
@@ -202,6 +212,7 @@ class VisionTracker:
             self._roi_mode = False
             self._csrt_tracker = None
             self.locked_track_id = chosen.track_id
+            self.base_target_area = chosen.area
             self.target_area = chosen.area
             self.target_class_id = chosen.cls_id
             self._locked_cls_id = chosen.cls_id
@@ -252,6 +263,7 @@ class VisionTracker:
                 self._roi_mode = False
                 self._csrt_tracker = None
                 self.locked_track_id = best_det.track_id
+                self.base_target_area = best_det.area
                 self.target_area = best_det.area
                 self.target_class_id = best_det.cls_id
                 self._locked_cls_id = best_det.cls_id
@@ -281,7 +293,8 @@ class VisionTracker:
             self._csrt_tracker = tracker
             self._roi_mode = True
             self.locked_track_id = self._ROI_TRACK_ID
-            self.target_area = float(bw * bh)
+            self.base_target_area = float(bw * bh)
+            self.target_area = self.base_target_area
             self.target_class_id = None
             self._locked_cls_id = -1
             self._last_box_w = float(bw)

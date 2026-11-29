@@ -783,6 +783,8 @@ class MainWindow(QMainWindow):
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_target_at(fx, fy)
             if chosen is not None:
+                self._follow_distance_pct = 0
+                self.wizard.reset_distance_slider()
                 self._set_step(4)
 
     def _on_canvas_roi_selected(
@@ -793,6 +795,8 @@ class MainWindow(QMainWindow):
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_roi(x1, y1, x2, y2)
             if chosen is not None:
+                self._follow_distance_pct = 0
+                self.wizard.reset_distance_slider()
                 self._set_step(4)
 
     def _on_recalibrate(self) -> None:
@@ -802,6 +806,10 @@ class MainWindow(QMainWindow):
         self.canvas.set_joystick_center(None)
         self.canvas.set_left_joystick_center(None)
         self.tracker.clear_target()
+        self._follow_distance_pct = 0
+        self.wizard.reset_distance_slider()
+        self._follow_distance_pct = 0
+        self.wizard.reset_distance_slider()
         self._save_calibration_profile()
         self._set_step(2)
 
@@ -839,12 +847,9 @@ class MainWindow(QMainWindow):
         if save:
             self._save_calibration_profile()
 
-    def _on_follow_distance_changed(self, pct: int) -> None:
-        self._follow_distance_pct = pct
-        self.tracker.set_target_area_ratio(
-            self._last_frame_w, self._last_frame_h, pct
-        )
-        self._save_calibration_profile()
+    def _on_follow_distance_changed(self, offset: int) -> None:
+        self._follow_distance_pct = offset
+        self.tracker.set_relative_distance_offset(offset)
 
     def _on_max_speed_changed(self, pct: int) -> None:
         self._max_speed_pct = pct
@@ -931,6 +936,8 @@ class MainWindow(QMainWindow):
         self.adb.release_touch()
         self.pd.reset()
         self.tracker.clear_target()
+        self._follow_distance_pct = 0
+        self.wizard.reset_distance_slider()
         self.wizard.set_alert(
             Alert(
                 severity="warning",

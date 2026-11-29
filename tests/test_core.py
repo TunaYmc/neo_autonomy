@@ -683,6 +683,40 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         assert res2.locked_target is not None
         self.assertEqual(res2.locked_target.track_id, 12)
 
+    def test_relative_distance_offset_scales_from_initial_lock_area(self) -> None:
+        Detection = sys.modules[VisionTracker.__module__].Detection
+        vt = VisionTracker(load_model=False)
+        car = Detection(
+            track_id=1, cls_id=2, label="Arac", conf=0.9,
+            x1=100.0, y1=100.0, x2=200.0, y2=200.0,  # area = 10000
+        )
+        vt.evaluate_detections([car], now=1.0)
+        vt.select_target_at(150.0, 150.0)
+        self.assertAlmostEqual(vt.base_target_area or 0.0, 10000.0)
+        self.assertAlmostEqual(vt.target_area or 0.0, 10000.0)
+
+        # +50 (Yakın) -> 2.0x initial area
+        vt.set_relative_distance_offset(50)
+        self.assertAlmostEqual(vt.target_area or 0.0, 20000.0)
+
+        # -50 (Uzak) -> 0.5x initial area
+        vt.set_relative_distance_offset(-50)
+        self.assertAlmostEqual(vt.target_area or 0.0, 5000.0)
+
+        # 0 (Sabit X) -> back to initial area
+        vt.set_relative_distance_offset(0)
+        self.assertAlmostEqual(vt.target_area or 0.0, 10000.0)
+
+        # Re-selecting a new target updates base_target_area to new X
+        car2 = Detection(
+            track_id=2, cls_id=2, label="Arac", conf=0.9,
+            x1=300.0, y1=100.0, x2=500.0, y2=300.0,  # area = 40000
+        )
+        vt.evaluate_detections([car2], now=2.0)
+        vt.select_target_at(400.0, 200.0)
+        self.assertAlmostEqual(vt.base_target_area or 0.0, 40000.0)
+        self.assertAlmostEqual(vt.target_area or 0.0, 40000.0)
+
     def test_macos_bounds_and_sdl_env_isolation(self) -> None:
         import os
         import core.scrcpy_manager as sm_mod
