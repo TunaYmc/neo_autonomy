@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import traceback
 from typing import Optional
 
@@ -62,10 +63,25 @@ def _global_excepthook(exc_type, exc_value, exc_tb) -> None:  # noqa: ANN001
         )
 
 
+def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
+    """Release ADB touch and log unhandled exceptions in background worker threads."""
+    if _ACTIVE_WINDOW is not None:
+        try:
+            _ACTIVE_WINDOW.adb.release_touch()
+        except Exception:
+            pass
+    tname = args.thread.name if args.thread is not None else "unknown"
+    err_text = "".join(
+        traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+    )
+    sys.stderr.write(f"[THREAD-ERR] {tname}: {err_text}\n")
+
+
 def main() -> int:
     global _ACTIVE_WINDOW
     _enable_windows_dpi_awareness()
     sys.excepthook = _global_excepthook
+    threading.excepthook = _thread_excepthook
 
     app = QApplication(sys.argv)
     _apply_dark_palette(app)

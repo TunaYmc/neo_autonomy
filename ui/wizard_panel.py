@@ -150,6 +150,8 @@ class WizardPanel(QWidget):
 
         self.setStyleSheet(_PANEL_QSS)
         self._build_ui()
+        for btn in self.findChildren(QPushButton):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.set_step(1)
 
     def _build_ui(self) -> None:

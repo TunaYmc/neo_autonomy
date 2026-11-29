@@ -56,6 +56,7 @@ if "torch" not in sys.modules:
     fake_torch = types.ModuleType("torch")
     fake_torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
     fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    fake_torch.set_num_threads = lambda _n: None
     sys.modules["torch"] = fake_torch
 if "ultralytics" not in sys.modules:
     fake_ultra = types.ModuleType("ultralytics")
@@ -875,6 +876,40 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         # After > 2.2s without YOLO, safety failsafe triggers target_lost
         res_lost = vt.evaluate_detections([], now=4.0)
         self.assertTrue(res_lost.target_lost)
+
+        # ScrcpyManager.start_live_scrcpy(minimal=False) resets _tried_minimal_fallback
+        mgr = scrcpy_mod.ScrcpyManager()
+        mgr._tried_minimal_fallback = True
+        orig_spawn = mgr._spawn_scrcpy
+        mgr._spawn_scrcpy = lambda _c: True
+        try:
+            mgr.start_live_scrcpy(minimal=False)
+            self.assertFalse(mgr._tried_minimal_fallback)
+        finally:
+            mgr._spawn_scrcpy = orig_spawn
+
+        # PDController horizontal error is normalized to 1280px reference width
+        pd = PDController(AppConfig())
+        out_1280 = pd.compute(
+            target_cx=1280.0 * 0.75,
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.05,
+        )
+        pd.reset()
+        out_1920 = pd.compute(
+            target_cx=1920.0 * 0.75,
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1920,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.05,
+        )
+        self.assertAlmostEqual(out_1280.roll_offset, out_1920.roll_offset, places=4)
 
     def test_macos_bounds_and_sdl_env_isolation(self) -> None:
         import os

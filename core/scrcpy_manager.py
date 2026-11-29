@@ -32,6 +32,22 @@ def _win_no_window_flags() -> int:
     return 0
 
 
+class _WIN32_BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
 def compute_client_bounds(
     client_left: int,
     client_top: int,
@@ -91,6 +107,7 @@ class ScrcpyManager:
         self._demo_path: Optional[str] = None
         self._demo_fps: float = 30.0
         self._last_demo_frame_ts: float = 0.0
+        self._last_demo_frame: Optional[np.ndarray] = None
 
     @staticmethod
     def is_scrcpy_installed() -> bool:
@@ -160,6 +177,8 @@ class ScrcpyManager:
         self._last_hwnd = None
         self._macos_window_id = None
         self._borderless = not minimal
+        if not minimal:
+            self._tried_minimal_fallback = False
         self._diag_count = 0
         self._last_diag_ts = time.monotonic()
 
@@ -252,6 +271,7 @@ class ScrcpyManager:
         self.is_running = False
         self._demo_path = None
         self._demo_image = None
+        self._last_demo_frame = None
         if self._demo_cap is not None:
             self._demo_cap.release()
             self._demo_cap = None
@@ -668,6 +688,16 @@ class ScrcpyManager:
         if self._demo_cap is None:
             return (False, None)
 
+        now = time.perf_counter()
+        frame_interval = 1.0 / max(1.0, self._demo_fps)
+        if (
+            self._last_demo_frame is not None
+            and self._last_demo_frame_ts > 0.0
+            and (now - self._last_demo_frame_ts) < frame_interval * 0.85
+        ):
+            self.last_frame_is_stale = False
+            return (True, self._last_demo_frame)
+
         ok, frame = self._demo_cap.read()
         if not ok or frame is None:
             # Rewind existing VideoCapture once; never recreate VideoCapture or start QTimer
@@ -679,7 +709,8 @@ class ScrcpyManager:
                 return (False, None)
             print("[DEMO-LOOP] Video basa sarildi")
 
-        self._last_demo_frame_ts = time.perf_counter()
+        self._last_demo_frame = frame
+        self._last_demo_frame_ts = now
         self.last_frame_is_stale = False
         return (True, frame)
 
@@ -689,21 +720,6 @@ class ScrcpyManager:
         """Capture scrcpy client area directly via PrintWindow (works behind MainWindow)."""
         if width <= 0 or height <= 0:
             return None
-
-        class _BITMAPINFOHEADER(ctypes.Structure):
-            _fields_ = [
-                ("biSize", wintypes.DWORD),
-                ("biWidth", wintypes.LONG),
-                ("biHeight", wintypes.LONG),
-                ("biPlanes", wintypes.WORD),
-                ("biBitCount", wintypes.WORD),
-                ("biCompression", wintypes.DWORD),
-                ("biSizeImage", wintypes.DWORD),
-                ("biXPelsPerMeter", wintypes.LONG),
-                ("biYPelsPerMeter", wintypes.LONG),
-                ("biClrUsed", wintypes.DWORD),
-                ("biClrImportant", wintypes.DWORD),
-            ]
 
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
         gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
@@ -778,8 +794,8 @@ class ScrcpyManager:
             if not ok:
                 return None
 
-            bmi = _BITMAPINFOHEADER()
-            bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi = _WIN32_BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(_WIN32_BITMAPINFOHEADER)
             bmi.biWidth = width
             bmi.biHeight = -height  # top-down DIB
             bmi.biPlanes = 1

@@ -6,6 +6,7 @@ import atexit
 import os
 import random
 import re
+import shlex
 import shutil
 import socket
 import struct
@@ -65,6 +66,7 @@ class ADBBridge:
         self._scrcpy_ctrl_sock: Optional[socket.socket] = None
         self._scrcpy_ctrl_port: Optional[int] = None
         self._scrcpy_ctrl_failed: bool = False
+        self._scrcpy_ctrl_starting: bool = False
         self._scrcpy_last_left: Tuple[int, int] = (0, 0)
         self._scrcpy_last_right: Tuple[int, int] = (0, 0)
         self._scrcpy_last_dims: Tuple[int, int] = (2800, 1260)
@@ -187,7 +189,7 @@ class ADBBridge:
         """Check whether `adb shell` (non-root shell UID) has write access to device_path."""
         try:
             res = subprocess.run(
-                ["adb", "shell", f"test -w {device_path} && echo OK"],
+                ["adb", "shell", f"test -w {shlex.quote(device_path)} && echo OK"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -274,7 +276,8 @@ class ADBBridge:
 
     @property
     def supports_dual_touch(self) -> bool:
-        return self._touch_device is not None or self._scrcpy_ctrl_sock is not None
+        with self._lock:
+            return self._touch_device is not None or self._scrcpy_ctrl_sock is not None
 
     @staticmethod
     def get_normalized_joystick_centers(
@@ -630,8 +633,17 @@ class ADBBridge:
         with self._lock:
             if self._scrcpy_ctrl_sock is not None:
                 return True
-            if self._scrcpy_ctrl_failed:
+            if self._scrcpy_ctrl_failed or self._scrcpy_ctrl_starting:
                 return False
+            self._scrcpy_ctrl_starting = True
+
+        try:
+            return self._start_scrcpy_control_bridge_impl()
+        finally:
+            with self._lock:
+                self._scrcpy_ctrl_starting = False
+
+    def _start_scrcpy_control_bridge_impl(self) -> bool:
 
         found = self._find_scrcpy_server_and_version()
         if found is None:
@@ -880,10 +892,12 @@ class ADBBridge:
                     if self._proc.stdin:
                         self._proc.stdin.write("exit\n")
                         self._proc.stdin.flush()
-                    self._proc.terminate()
-                    self._proc.wait(timeout=1.0)
+                    if hasattr(self._proc, "terminate"):
+                        self._proc.terminate()
+                    if hasattr(self._proc, "wait"):
+                        self._proc.wait(timeout=1.0)
                 except (OSError, subprocess.SubprocessError):
-                    if self._proc is not None:
+                    if self._proc is not None and hasattr(self._proc, "kill"):
                         self._proc.kill()
                 finally:
                     self._proc = None

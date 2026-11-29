@@ -126,6 +126,8 @@ class HealthPollWorker:
         self._is_streaming = False
         self._frame_w = 0
         self._frame_h = 0
+        self._adb_probed = False
+        self._rot_poll_counter = 0
 
         self._latest_status: Tuple[bool, bool, bool, bool, str, bool] = (
             False,
@@ -186,11 +188,19 @@ class HealthPollWorker:
             else:
                 dev_state = self._adb.get_device_state()
                 phone_ok = dev_state == "device"
-                if phone_ok:
-                    self._adb.query_screen_size()
-                    self._adb.query_screen_rotation()
-                    if self._adb.touch_device is None:
-                        self._adb.query_touch_device()
+                if not phone_ok:
+                    self._adb_probed = False
+                elif phone_ok:
+                    if not self._adb_probed:
+                        self._adb.query_screen_size()
+                        self._adb.query_screen_rotation()
+                        if self._adb.touch_device is None:
+                            self._adb.query_touch_device()
+                        self._adb_probed = True
+                    else:
+                        self._rot_poll_counter += 1
+                        if self._rot_poll_counter % 3 == 0:
+                            self._adb.query_screen_rotation()
                     if not self._adb.supports_dual_touch:
                         self._adb.start_scrcpy_control_bridge()
             ds_ok = self._dualsense.is_connected()
@@ -246,6 +256,9 @@ class MainWindow(QMainWindow):
         self._left_radius_px: int = self.config.joystick_max_radius_px
         self._right_radius_px: int = self.config.joystick_max_radius_px
         self._has_custom_radii: bool = False
+        self._loading_profile: bool = False
+        self._left_center_ratio: Optional[Tuple[float, float]] = None
+        self._right_center_ratio: Optional[Tuple[float, float]] = None
         self._flight_profile: str = "BALANCED"
         self._follow_distance_pct: int = self.config.follow_distance_pct_default
         self._max_speed_pct: int = int(self.config.safe_mode_speed_limit * 100)
@@ -256,6 +269,8 @@ class MainWindow(QMainWindow):
         self._fps_smooth: float = 0.0
 
         self._build_ui()
+        for btn in (self.demo_btn, self.estop_btn):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._wire_signals()
         self.wizard.set_status_dots(False, False, False, self.tracker.device)
 
@@ -391,39 +406,93 @@ class MainWindow(QMainWindow):
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
+        if not isinstance(data, dict):
+            return
 
-        left_rad = int(data.get("left_radius", self.config.joystick_max_radius_px))
-        right_rad = int(data.get("right_radius", self.config.joystick_max_radius_px))
-        if "left_radius" in data or "right_radius" in data:
-            self._has_custom_radii = True
-        self._apply_radii(left_rad, right_rad, save=False)
+        self._loading_profile = True
+        try:
+            try:
+                left_rad = int(data.get("left_radius", self.config.joystick_max_radius_px))
+                right_rad = int(data.get("right_radius", self.config.joystick_max_radius_px))
+            except (ValueError, TypeError):
+                left_rad = self.config.joystick_max_radius_px
+                right_rad = self.config.joystick_max_radius_px
+            if "left_radius" in data or "right_radius" in data:
+                self._has_custom_radii = True
+            self._apply_radii(left_rad, right_rad, save=False)
 
-        lc = data.get("left_center")
-        rc = data.get("right_center")
-        if isinstance(lc, list) and len(lc) == 2:
-            self._left_joystick_center = (float(lc[0]), float(lc[1]))
-            self.canvas.set_left_joystick_center(self._left_joystick_center)
-        if isinstance(rc, list) and len(rc) == 2:
-            self._joystick_center = (float(rc[0]), float(rc[1]))
-            self.canvas.set_joystick_center(self._joystick_center)
+            lcr = data.get("left_center_ratio")
+            rcr = data.get("right_center_ratio")
+            if isinstance(lcr, list) and len(lcr) == 2:
+                try:
+                    self._left_center_ratio = (float(lcr[0]), float(lcr[1]))
+                except (ValueError, TypeError):
+                    self._left_center_ratio = None
+            if isinstance(rcr, list) and len(rcr) == 2:
+                try:
+                    self._right_center_ratio = (float(rcr[0]), float(rcr[1]))
+                except (ValueError, TypeError):
+                    self._right_center_ratio = None
 
-        profile = str(data.get("flight_profile", "BALANCED"))
-        dist_pct = int(data.get("follow_distance_pct", self.config.follow_distance_pct_default))
-        speed_pct = int(data.get("max_speed_pct", int(self.config.safe_mode_speed_limit * 100)))
-        self._flight_profile = profile
-        self._follow_distance_pct = dist_pct
-        self._max_speed_pct = speed_pct
-        self.wizard.apply_saved_flight_settings(profile, dist_pct, speed_pct)
-        self._on_flight_profile_changed(profile, save=False)
-        self.pd.set_speed_limit(speed_pct / 100.0)
+            lc = data.get("left_center")
+            rc = data.get("right_center")
+            if isinstance(lc, list) and len(lc) == 2 and self._left_center_ratio is None:
+                try:
+                    self._left_joystick_center = (float(lc[0]), float(lc[1]))
+                    self.canvas.set_left_joystick_center(self._left_joystick_center)
+                except (ValueError, TypeError):
+                    pass
+            if isinstance(rc, list) and len(rc) == 2 and self._right_center_ratio is None:
+                try:
+                    self._joystick_center = (float(rc[0]), float(rc[1]))
+                    self.canvas.set_joystick_center(self._joystick_center)
+                except (ValueError, TypeError):
+                    pass
+
+            profile = str(data.get("flight_profile", "BALANCED"))
+            try:
+                dist_pct = int(data.get("follow_distance_pct", self.config.follow_distance_pct_default))
+            except (ValueError, TypeError):
+                dist_pct = self.config.follow_distance_pct_default
+            try:
+                speed_pct = int(data.get("max_speed_pct", int(self.config.safe_mode_speed_limit * 100)))
+            except (ValueError, TypeError):
+                speed_pct = int(self.config.safe_mode_speed_limit * 100)
+            self._flight_profile = profile
+            self._follow_distance_pct = dist_pct
+            self._max_speed_pct = speed_pct
+            self.wizard.apply_saved_flight_settings(profile, dist_pct, speed_pct)
+            self._on_flight_profile_changed(profile, save=False)
+            self.pd.set_speed_limit(speed_pct / 100.0)
+        finally:
+            self._loading_profile = False
 
     def _save_calibration_profile(self) -> None:
+        if self._loading_profile:
+            return
+        if self._last_frame_w > 0 and self._last_frame_h > 0:
+            if self._left_joystick_center is not None:
+                self._left_center_ratio = (
+                    self._left_joystick_center[0] / float(self._last_frame_w),
+                    self._left_joystick_center[1] / float(self._last_frame_h),
+                )
+            if self._joystick_center is not None:
+                self._right_center_ratio = (
+                    self._joystick_center[0] / float(self._last_frame_w),
+                    self._joystick_center[1] / float(self._last_frame_h),
+                )
         payload = {
             "left_center": list(self._left_joystick_center)
             if self._left_joystick_center is not None
             else None,
             "right_center": list(self._joystick_center)
             if self._joystick_center is not None
+            else None,
+            "left_center_ratio": list(self._left_center_ratio)
+            if self._left_center_ratio is not None
+            else None,
+            "right_center_ratio": list(self._right_center_ratio)
+            if self._right_center_ratio is not None
             else None,
             "left_radius": self._left_radius_px,
             "right_radius": self._right_radius_px,
@@ -477,10 +546,14 @@ class MainWindow(QMainWindow):
         if fw <= 0 or fh <= 0 or fh > fw:
             return
         left_def, right_def = ADBBridge.get_normalized_joystick_centers(fw, fh)
-        if self._left_joystick_center is None:
+        if self._left_center_ratio is not None:
+            left_def = (self._left_center_ratio[0] * fw, self._left_center_ratio[1] * fh)
+        if self._right_center_ratio is not None:
+            right_def = (self._right_center_ratio[0] * fw, self._right_center_ratio[1] * fh)
+        if self._left_joystick_center is None or self._left_center_ratio is not None:
             self._left_joystick_center = left_def
             self.canvas.set_left_joystick_center(left_def)
-        if self._joystick_center is None:
+        if self._joystick_center is None or self._right_center_ratio is not None:
             self._joystick_center = right_def
             self.canvas.set_joystick_center(right_def)
         if not self._has_custom_radii:
@@ -607,10 +680,21 @@ class MainWindow(QMainWindow):
                                 left_xy, right_xy, fw, fh
                             )
                             if not dual_ok:
-                                # Fallback to single-touch Right Stick so drone never stalls
-                                self.adb.send_touch_move(
-                                    right_xy[0], right_xy[1], fw, fh
-                                )
+                                if self._flight_mode == "CIRCLE":
+                                    self._set_tracking(False)
+                                    self.adb.release_touch()
+                                    self.wizard.set_alert(
+                                        Alert(
+                                            severity="critical",
+                                            title="Çift Joystick Bağlantısı Kesildi",
+                                            instruction="Circle modunda yan savrulmayı önlemek için dron durduruldu.",
+                                        )
+                                    )
+                                else:
+                                    # Fallback to single-touch Right Stick in FOLLOW mode
+                                    self.adb.send_touch_move(
+                                        right_xy[0], right_xy[1], fw, fh
+                                    )
                         else:
                             self.adb.send_touch_move(
                                 right_xy[0], right_xy[1], fw, fh
@@ -771,6 +855,8 @@ class MainWindow(QMainWindow):
                 return
 
             self._left_joystick_center = (fx, fy)
+            if fw > 0 and fh > 0:
+                self._left_center_ratio = (fx / float(fw), fy / float(fh))
             self.canvas.set_left_joystick_center(self._left_joystick_center)
             self._calibrating_side = None
             self.canvas.set_calibrating_side(None)
@@ -787,6 +873,8 @@ class MainWindow(QMainWindow):
                 return
 
             self._joystick_center = (fx, fy)
+            if fw > 0 and fh > 0:
+                self._right_center_ratio = (fx / float(fw), fy / float(fh))
             self.canvas.set_joystick_center(self._joystick_center)
             self._calibrating_side = None
             self.canvas.set_calibrating_side(None)
@@ -823,11 +911,11 @@ class MainWindow(QMainWindow):
         self._set_tracking(False)
         self._joystick_center = None
         self._left_joystick_center = None
+        self._left_center_ratio = None
+        self._right_center_ratio = None
         self.canvas.set_joystick_center(None)
         self.canvas.set_left_joystick_center(None)
         self.tracker.clear_target()
-        self._follow_distance_pct = 0
-        self.wizard.reset_distance_slider()
         self._follow_distance_pct = 0
         self.wizard.reset_distance_slider()
         self._save_calibration_profile()

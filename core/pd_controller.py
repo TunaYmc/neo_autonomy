@@ -190,8 +190,9 @@ class PDController:
         right_max_offset = self.right_max_radius * self.speed_limit_pct
         left_max_offset = self.left_max_radius * self.speed_limit_pct
 
-        # --- Horizontal Error (err_x) with continuous soft deadzone & D low-pass ---
-        raw_err_x = target_cx - (frame_width / 2.0)
+        # --- Horizontal Error (err_x normalized to 1280px reference width) ---
+        width_scale = 1280.0 / max(1.0, float(frame_width))
+        raw_err_x = (target_cx - (frame_width / 2.0)) * width_scale
         err_x = self._soft_deadzone(raw_err_x, self.deadzone_x_px)
         raw_d_err_x = 0.0 if self._prev_err_x is None else (err_x - self._prev_err_x) / safe_dt
         self._filt_d_err_x = (0.35 * raw_d_err_x) + (0.65 * self._filt_d_err_x)
