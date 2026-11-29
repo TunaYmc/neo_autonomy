@@ -226,6 +226,8 @@ class HealthPollWorker:
 class MainWindow(QMainWindow):
     """Top-level Apple Pro / Linear Dark command center window."""
 
+    thread_error_occurred = Signal(str)
+
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         super().__init__()
         self.config = config or AppConfig()
@@ -259,6 +261,8 @@ class MainWindow(QMainWindow):
         self._loading_profile: bool = False
         self._left_center_ratio: Optional[Tuple[float, float]] = None
         self._right_center_ratio: Optional[Tuple[float, float]] = None
+        self._left_radius_ratio: Optional[float] = None
+        self._right_radius_ratio: Optional[float] = None
         self._flight_profile: str = "BALANCED"
         self._follow_distance_pct: int = self.config.follow_distance_pct_default
         self._max_speed_pct: int = int(self.config.safe_mode_speed_limit * 100)
@@ -272,6 +276,7 @@ class MainWindow(QMainWindow):
         for btn in (self.demo_btn, self.estop_btn):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._wire_signals()
+        self.thread_error_occurred.connect(self._on_thread_error)
         self.wizard.set_status_dots(False, False, False, self.tracker.device)
 
         self.inference_worker = InferenceWorker(self.tracker)
@@ -433,6 +438,10 @@ class MainWindow(QMainWindow):
                     self._right_center_ratio = (float(rcr[0]), float(rcr[1]))
                 except (ValueError, TypeError):
                     self._right_center_ratio = None
+            for attr, key in (("_left_radius_ratio", "left_radius_ratio"), ("_right_radius_ratio", "right_radius_ratio")):
+                val = data.get(key)
+                if isinstance(val, (int, float)) and float(val) > 0.0:
+                    setattr(self, attr, float(val))
 
             lc = data.get("left_center")
             rc = data.get("right_center")
@@ -481,6 +490,8 @@ class MainWindow(QMainWindow):
                     self._joystick_center[0] / float(self._last_frame_w),
                     self._joystick_center[1] / float(self._last_frame_h),
                 )
+            self._left_radius_ratio = self._left_radius_px / float(self._last_frame_h)
+            self._right_radius_ratio = self._right_radius_px / float(self._last_frame_h)
         payload = {
             "left_center": list(self._left_joystick_center)
             if self._left_joystick_center is not None
@@ -496,6 +507,8 @@ class MainWindow(QMainWindow):
             else None,
             "left_radius": self._left_radius_px,
             "right_radius": self._right_radius_px,
+            "left_radius_ratio": self._left_radius_ratio,
+            "right_radius_ratio": self._right_radius_ratio,
             "flight_profile": self._flight_profile,
             "follow_distance_pct": self._follow_distance_pct,
             "max_speed_pct": self._max_speed_pct,
@@ -537,8 +550,12 @@ class MainWindow(QMainWindow):
             return
         self._has_custom_radii = True
         if side == "LEFT":
+            if self._last_frame_h > 0:
+                self._left_radius_ratio = new_radius / float(self._last_frame_h)
             self._apply_radii(new_radius, self._right_radius_px, save=True)
         else:
+            if self._last_frame_h > 0:
+                self._right_radius_ratio = new_radius / float(self._last_frame_h)
             self._apply_radii(self._left_radius_px, new_radius, save=True)
 
     def _sync_default_joystick_geometry(self, fw: int, fh: int) -> None:
@@ -566,6 +583,21 @@ class MainWindow(QMainWindow):
             )
             if drag_r != self._left_radius_px or drag_r != self._right_radius_px:
                 self._apply_radii(drag_r, drag_r, save=False)
+        elif self._left_radius_ratio is not None or self._right_radius_ratio is not None:
+            lo = self.config.min_joystick_radius_px
+            hi = self.config.max_joystick_radius_px_limit
+            lr = (
+                max(lo, min(hi, int(round(fh * self._left_radius_ratio))))
+                if self._left_radius_ratio is not None
+                else self._left_radius_px
+            )
+            rr = (
+                max(lo, min(hi, int(round(fh * self._right_radius_ratio))))
+                if self._right_radius_ratio is not None
+                else self._right_radius_px
+            )
+            if lr != self._left_radius_px or rr != self._right_radius_px:
+                self._apply_radii(lr, rr, save=False)
 
     # ------------------------------------------------------------------
     # 33ms (~30 FPS) Main Loop Tick
@@ -913,6 +945,8 @@ class MainWindow(QMainWindow):
         self._left_joystick_center = None
         self._left_center_ratio = None
         self._right_center_ratio = None
+        self._left_radius_ratio = None
+        self._right_radius_ratio = None
         self.canvas.set_joystick_center(None)
         self.canvas.set_left_joystick_center(None)
         self.tracker.clear_target()
@@ -1072,6 +1106,12 @@ class MainWindow(QMainWindow):
         self._set_tracking(False)
         self.canvas.set_critical_overlay(alert.instruction)
         self.wizard.set_alert(alert)
+
+    def _on_thread_error(self, message: str) -> None:
+        self._set_tracking(False)
+        self.adb.release_touch()
+        self.canvas.set_critical_overlay(message)
+        self.wizard.set_alert(Alert("critical", "Arka Plan Hatası", message))
 
     def emergency_stop(self) -> None:
         self._set_tracking(False)

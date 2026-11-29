@@ -65,12 +65,18 @@ def _global_excepthook(exc_type, exc_value, exc_tb) -> None:  # noqa: ANN001
 
 def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
     """Release ADB touch and log unhandled exceptions in background worker threads."""
+    tname = args.thread.name if args.thread is not None else "unknown"
     if _ACTIVE_WINDOW is not None:
         try:
             _ACTIVE_WINDOW.adb.release_touch()
         except Exception:
             pass
-    tname = args.thread.name if args.thread is not None else "unknown"
+        try:
+            _ACTIVE_WINDOW.thread_error_occurred.emit(
+                f"Arka plan iş parçacığı ({tname}) durdu: {args.exc_value}"
+            )
+        except Exception:
+            pass
     err_text = "".join(
         traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
     )

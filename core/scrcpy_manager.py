@@ -43,9 +43,143 @@ class _WIN32_BITMAPINFOHEADER(ctypes.Structure):
         ("biSizeImage", wintypes.DWORD),
         ("biXPelsPerMeter", wintypes.LONG),
         ("biYPelsPerMeter", wintypes.LONG),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
+    ("biClrUsed", wintypes.DWORD),
+    ("biClrImportant", wintypes.DWORD),
     ]
+
+
+class _WIN32_PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+_WIN32_WNDENUMPROC = (
+    ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    if sys.platform == "win32"
+    else None
+)
+_WIN32_APIS_READY: bool = False
+
+
+def _ensure_win32_apis():
+    """Configure Win32 user32/gdi32/kernel32 ctypes signatures once per process."""
+    global _WIN32_APIS_READY
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    if _WIN32_APIS_READY:
+        return user32, gdi32, kernel32
+
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    if _WIN32_WNDENUMPROC is not None:
+        user32.EnumWindows.argtypes = [_WIN32_WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetClientRect.restype = wintypes.BOOL
+    user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    user32.ClientToScreen.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    user32.PrintWindow.restype = wintypes.BOOL
+
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.BitBlt.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.DWORD,
+    ]
+    gdi32.BitBlt.restype = wintypes.BOOL
+    gdi32.GetDIBits.argtypes = [
+        wintypes.HDC,
+        wintypes.HBITMAP,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.UINT,
+    ]
+    gdi32.GetDIBits.restype = ctypes.c_int
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_WIN32_PROCESSENTRY32W),
+    ]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_WIN32_PROCESSENTRY32W),
+    ]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+
+    _WIN32_APIS_READY = True
+    return user32, gdi32, kernel32
 
 
 def compute_client_bounds(
@@ -382,69 +516,10 @@ class ScrcpyManager:
             return None
 
         try:
-            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-
-            WNDENUMPROC = ctypes.WINFUNCTYPE(
+            user32, _, kernel32 = _ensure_win32_apis()
+            WNDENUMPROC = _WIN32_WNDENUMPROC or ctypes.WINFUNCTYPE(
                 wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
             )
-            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-            user32.FindWindowW.restype = wintypes.HWND
-            user32.IsWindowVisible.argtypes = [wintypes.HWND]
-            user32.IsWindowVisible.restype = wintypes.BOOL
-            user32.IsIconic.argtypes = [wintypes.HWND]
-            user32.IsIconic.restype = wintypes.BOOL
-            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-            user32.ShowWindow.restype = wintypes.BOOL
-            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
-            user32.EnumWindows.restype = wintypes.BOOL
-            user32.GetWindowThreadProcessId.argtypes = [
-                wintypes.HWND,
-                ctypes.POINTER(wintypes.DWORD),
-            ]
-            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-            user32.GetWindowTextW.argtypes = [
-                wintypes.HWND,
-                wintypes.LPWSTR,
-                ctypes.c_int,
-            ]
-            user32.GetWindowTextW.restype = ctypes.c_int
-            user32.GetClassNameW.argtypes = [
-                wintypes.HWND,
-                wintypes.LPWSTR,
-                ctypes.c_int,
-            ]
-            user32.GetClassNameW.restype = ctypes.c_int
-            user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-            user32.GetClientRect.restype = wintypes.BOOL
-            user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-            user32.ClientToScreen.restype = wintypes.BOOL
-            user32.SetWindowPos.argtypes = [
-                wintypes.HWND,
-                wintypes.HWND,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_int,
-                wintypes.UINT,
-            ]
-            user32.SetWindowPos.restype = wintypes.BOOL
-
-            kernel32.OpenProcess.argtypes = [
-                wintypes.DWORD,
-                wintypes.BOOL,
-                wintypes.DWORD,
-            ]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.QueryFullProcessImageNameW.argtypes = [
-                wintypes.HANDLE,
-                wintypes.DWORD,
-                wintypes.LPWSTR,
-                ctypes.POINTER(wintypes.DWORD),
-            ]
-            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
 
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             img_buf = ctypes.create_unicode_buffer(512)
@@ -469,45 +544,14 @@ class ScrcpyManager:
                 """Return root_pid plus any scrcpy* PIDs via Toolhelp32 (avoids recycled PPID false matches)."""
                 pids: set[int] = {root_pid} if root_pid > 0 else set()
                 exe_map: Dict[int, str] = {}
-
-                class _PROCESSENTRY32W(ctypes.Structure):
-                    _fields_ = [
-                        ("dwSize", wintypes.DWORD),
-                        ("cntUsage", wintypes.DWORD),
-                        ("th32ProcessID", wintypes.DWORD),
-                        ("th32DefaultHeapID", ctypes.c_size_t),
-                        ("th32ModuleID", wintypes.DWORD),
-                        ("cntThreads", wintypes.DWORD),
-                        ("th32ParentProcessID", wintypes.DWORD),
-                        ("pcPriClassBase", wintypes.LONG),
-                        ("dwFlags", wintypes.DWORD),
-                        ("szExeFile", wintypes.WCHAR * 260),
-                    ]
-
                 TH32CS_SNAPPROCESS = 0x00000002
-                kernel32.CreateToolhelp32Snapshot.argtypes = [
-                    wintypes.DWORD,
-                    wintypes.DWORD,
-                ]
-                kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-                kernel32.Process32FirstW.argtypes = [
-                    wintypes.HANDLE,
-                    ctypes.POINTER(_PROCESSENTRY32W),
-                ]
-                kernel32.Process32FirstW.restype = wintypes.BOOL
-                kernel32.Process32NextW.argtypes = [
-                    wintypes.HANDLE,
-                    ctypes.POINTER(_PROCESSENTRY32W),
-                ]
-                kernel32.Process32NextW.restype = wintypes.BOOL
-
                 snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
                 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
                 if not snap or snap == INVALID_HANDLE_VALUE:
                     return pids, exe_map
                 try:
-                    pe = _PROCESSENTRY32W()
-                    pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                    pe = _WIN32_PROCESSENTRY32W()
+                    pe.dwSize = ctypes.sizeof(_WIN32_PROCESSENTRY32W)
                     if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
                         while True:
                             p = int(pe.th32ProcessID)
@@ -721,51 +765,7 @@ class ScrcpyManager:
         if width <= 0 or height <= 0:
             return None
 
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
-
-        user32.GetDC.argtypes = [wintypes.HWND]
-        user32.GetDC.restype = wintypes.HDC
-        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-        user32.ReleaseDC.restype = ctypes.c_int
-        user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
-        user32.PrintWindow.restype = wintypes.BOOL
-        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
-        gdi32.CreateCompatibleDC.restype = wintypes.HDC
-        gdi32.DeleteDC.argtypes = [wintypes.HDC]
-        gdi32.DeleteDC.restype = wintypes.BOOL
-        gdi32.CreateCompatibleBitmap.argtypes = [
-            wintypes.HDC,
-            ctypes.c_int,
-            ctypes.c_int,
-        ]
-        gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-        gdi32.SelectObject.restype = wintypes.HGDIOBJ
-        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-        gdi32.DeleteObject.restype = wintypes.BOOL
-        gdi32.BitBlt.argtypes = [
-            wintypes.HDC,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.HDC,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.DWORD,
-        ]
-        gdi32.BitBlt.restype = wintypes.BOOL
-        gdi32.GetDIBits.argtypes = [
-            wintypes.HDC,
-            wintypes.HBITMAP,
-            wintypes.UINT,
-            wintypes.UINT,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            wintypes.UINT,
-        ]
-        gdi32.GetDIBits.restype = ctypes.c_int
+        user32, gdi32, _ = _ensure_win32_apis()
 
         wnd_dc = None
         mem_dc = None
