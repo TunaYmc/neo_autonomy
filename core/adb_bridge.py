@@ -272,7 +272,11 @@ class ADBBridge:
 
         dev_x = int(round(frame_x * (dev_w / float(frame_w))))
         dev_y = int(round(frame_y * (dev_h / float(frame_h))))
-        return (max(0, min(dev_w - 1, dev_x)), max(0, min(dev_h - 1, dev_y)))
+        margin = 10 if (dev_w > 20 and dev_h > 20) else 0
+        return (
+            max(margin, min(dev_w - 1 - margin, dev_x)),
+            max(margin, min(dev_h - 1 - margin, dev_y)),
+        )
 
     def map_frame_to_mt_raw(
         self, frame_x: float, frame_y: float, frame_w: int, frame_h: int
@@ -286,8 +290,14 @@ class ADBBridge:
         ):
             return (int(round(frame_x)), int(round(frame_y)))
 
-        nx = max(0.0, min(1.0, frame_x / float(frame_w)))
-        ny = max(0.0, min(1.0, frame_y / float(frame_h)))
+        if frame_w > 20 and frame_h > 20:
+            safe_x = max(10.0, min(float(frame_w - 1) - 10.0, float(frame_x)))
+            safe_y = max(10.0, min(float(frame_h - 1) - 10.0, float(frame_y)))
+        else:
+            safe_x = float(frame_x)
+            safe_y = float(frame_y)
+        nx = max(0.0, min(1.0, safe_x / float(frame_w)))
+        ny = max(0.0, min(1.0, safe_y / float(frame_h)))
 
         # Digitizer axes stay portrait while DJI Fly runs in landscape (ROTATION_90 or ROTATION_270).
         if frame_w >= frame_h and self._abs_max_y >= self._abs_max_x:

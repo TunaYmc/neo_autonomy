@@ -167,13 +167,13 @@ class TestPDController(unittest.TestCase):
         self.assertLess(final.left_touch_x, 240)
 
     def test_custom_joystick_radii_clamped_and_scaled(self) -> None:
-        self.pd.set_joystick_radii(10, 500)  # clamps to 40..220
-        self.assertEqual(self.pd.left_max_radius, 40)
-        self.assertEqual(self.pd.right_max_radius, 220)
+        self.pd.set_joystick_radii(2, 700)  # clamps to 10..500
+        self.assertEqual(self.pd.left_max_radius, 10)
+        self.assertEqual(self.pd.right_max_radius, 500)
         out = None
-        for _ in range(50):
+        for _ in range(80):
             out = self.pd.compute(
-                target_cx=1280.0,
+                target_cx=2000.0,
                 current_area=100.0,
                 target_area=10000.0,
                 frame_width=1280,
@@ -182,8 +182,8 @@ class TestPDController(unittest.TestCase):
                 dt=0.05,
             )
         assert out is not None
-        # 50% safe limit of 220px = 110px
-        self.assertAlmostEqual(out.roll_offset, 110.0)
+        # 50% safe limit of 500px = 250px
+        self.assertAlmostEqual(out.roll_offset, 250.0)
 
     def test_follow_mode_coordinated_ai_yaw_and_cooperative_throttle(self) -> None:
         out = self.pd.compute(
@@ -635,6 +635,29 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         adb = ADBBridge()
         with self.assertRaises(ValueError):
             adb.set_touch_device("/dev/input/event2; rm -rf /", 1200, 2400)
+
+        # 10px edge safety clamp on physical device mapping
+        adb.set_physical_screen_size(1260, 2800)
+        self.assertEqual(adb.map_frame_to_device(-50.0, 9999.0, 1280, 576), (10, 1249))
+
+        # macOS start_live_scrcpy launches with 1600 max-size, 16M bitrate, 1280x576
+        launched_cmds = []
+        orig_spawn = mgr._spawn_scrcpy
+        orig_plat = sm_mod.sys.platform
+        sm_mod.sys.platform = "darwin"
+        mgr._scrcpy_proc = None
+        mgr._spawn_scrcpy = lambda cmd: (launched_cmds.append(cmd) or True)
+        try:
+            self.assertTrue(mgr.start_live_scrcpy(minimal=False))
+            self.assertEqual(len(launched_cmds), 1)
+            mac_cmd = launched_cmds[0]
+            self.assertIn("--max-size=1600", mac_cmd)
+            self.assertIn("--video-bit-rate=16M", mac_cmd)
+            self.assertIn("--window-width=1280", mac_cmd)
+            self.assertIn("--window-height=576", mac_cmd)
+        finally:
+            sm_mod.sys.platform = orig_plat
+            mgr._spawn_scrcpy = orig_spawn
 
         # _spawn_scrcpy must strip SDL_VIDEODRIVER from child env without mutating parent env
         captured_env = {}

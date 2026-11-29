@@ -108,7 +108,7 @@ class PDController:
         self.max_stick_speed_pct_per_sec = max(0.10, min(3.0, float(pct_per_sec)))
 
     def set_joystick_radii(self, left_radius: int, right_radius: int) -> None:
-        """Update calibrated pixel radii (40..220 px) for left and right sticks."""
+        """Update calibrated pixel radii (10..500 px) for left and right sticks."""
         lo = self.config.min_joystick_radius_px
         hi = self.config.max_joystick_radius_px_limit
         self.left_max_radius = max(lo, min(hi, int(left_radius)))

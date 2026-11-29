@@ -302,7 +302,7 @@ class VideoCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        """Adjust nearest calibrated joystick radius (40..220 px) via mouse wheel."""
+        """Adjust nearest calibrated joystick radius (10..500 px) via mouse wheel."""
         if self._qimage is None:
             return
         mapped = self._widget_to_frame(event.position().x(), event.position().y())

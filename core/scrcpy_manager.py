@@ -172,6 +172,18 @@ class ScrcpyManager:
                 "--max-size",
                 str(self.max_size),
             ]
+        elif sys.platform == "darwin":
+            cmd = [
+                exe,
+                f"--window-title={self.window_title}",
+                "--max-size=1600",
+                "--video-bit-rate=16M",
+                "--max-fps=30",
+                "--no-audio",
+                "--window-borderless",
+                "--window-width=1280",
+                "--window-height=576",
+            ]
         else:
             cmd = [
                 exe,
@@ -304,7 +316,7 @@ class ScrcpyManager:
         return None
 
     def _capture_window_macos(self, window_id: int) -> Optional[np.ndarray]:
-        """Capture scrcpy window directly via Quartz CGWindowListCreateImage (works behind windows & normalizes Retina)."""
+        """Capture scrcpy window directly via Quartz CGWindowListCreateImage at full Retina resolution."""
         if Quartz is None or window_id <= 0:
             return None
         try:
@@ -312,8 +324,7 @@ class ScrcpyManager:
                 Quartz.CGRectNull,
                 Quartz.kCGWindowListOptionIncludingWindow,
                 window_id,
-                Quartz.kCGWindowImageBoundsIgnoreFraming
-                | Quartz.kCGWindowImageNominalResolution,
+                Quartz.kCGWindowImageBoundsIgnoreFraming,
             )
             if img_ref is None:
                 return None

@@ -40,8 +40,8 @@ class AppConfig:
     max_stick_speed_pct_per_sec: float = 0.80
     follow_distance_pct_default: int = 14
     joystick_max_radius_px: int = 140
-    min_joystick_radius_px: int = 40
-    max_joystick_radius_px_limit: int = 220
+    min_joystick_radius_px: int = 10
+    max_joystick_radius_px_limit: int = 500
     calibration_profile_path: str = "calibration_profile.json"
 
     # --- Circle (Orbit) Mode Defaults ---

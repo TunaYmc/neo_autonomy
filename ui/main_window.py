@@ -433,7 +433,23 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
+    @staticmethod
+    def _clamp_frame_touch(
+        x: float, y: float, fw: int, fh: int, margin: float = 10.0
+    ) -> Tuple[float, float]:
+        """Keep virtual touch targets at least 10 px inside the frame edges."""
+        if fw <= 20 or fh <= 20:
+            return (float(x), float(y))
+        return (
+            max(margin, min(float(fw - 1) - margin, float(x))),
+            max(margin, min(float(fh - 1) - margin, float(y))),
+        )
+
     def _apply_radii(self, left_rad: int, right_rad: int, save: bool = True) -> None:
+        lo = self.config.min_joystick_radius_px
+        hi = self.config.max_joystick_radius_px_limit
+        left_rad = max(lo, min(hi, int(left_rad)))
+        right_rad = max(lo, min(hi, int(right_rad)))
         self._left_radius_px = left_rad
         self._right_radius_px = right_rad
         self.pd.set_joystick_radii(left_rad, right_rad)
@@ -559,24 +575,27 @@ class MainWindow(QMainWindow):
                         user_ly=ly,
                     )
                     if not demo_mode:
+                        right_xy = self._clamp_frame_touch(
+                            pd_out.touch_x, pd_out.touch_y, fw, fh
+                        )
                         if (
                             pd_out.left_touch_x is not None
                             and pd_out.left_touch_y is not None
                         ):
+                            left_xy = self._clamp_frame_touch(
+                                pd_out.left_touch_x, pd_out.left_touch_y, fw, fh
+                            )
                             dual_ok = self.adb.send_dual_touch(
-                                (pd_out.left_touch_x, pd_out.left_touch_y),
-                                (pd_out.touch_x, pd_out.touch_y),
-                                fw,
-                                fh,
+                                left_xy, right_xy, fw, fh
                             )
                             if not dual_ok:
                                 # Fallback to single-touch Right Stick so drone never stalls
                                 self.adb.send_touch_move(
-                                    pd_out.touch_x, pd_out.touch_y, fw, fh
+                                    right_xy[0], right_xy[1], fw, fh
                                 )
                         else:
                             self.adb.send_touch_move(
-                                pd_out.touch_x, pd_out.touch_y, fw, fh
+                                right_xy[0], right_xy[1], fw, fh
                             )
             elif self._is_tracking:
                 # Immediately lift touch if inference stalled or no locked/coasting target
@@ -867,14 +886,24 @@ class MainWindow(QMainWindow):
             return
 
         rjx, rjy = self._joystick_center
-        right_xy = (rjx + rx * self._right_radius_px, rjy + ry * self._right_radius_px)
+        right_xy = self._clamp_frame_touch(
+            rjx + rx * self._right_radius_px,
+            rjy + ry * self._right_radius_px,
+            fw,
+            fh,
+        )
 
         if self._left_joystick_center is not None:
             ljx, ljy = self._left_joystick_center
         else:
             ljx = fw * self.config.ghost_left_joystick_center_ratio[0]
             ljy = fh * self.config.ghost_left_joystick_center_ratio[1]
-        left_xy = (ljx + lx * self._left_radius_px, ljy + ly * self._left_radius_px)
+        left_xy = self._clamp_frame_touch(
+            ljx + lx * self._left_radius_px,
+            ljy + ly * self._left_radius_px,
+            fw,
+            fh,
+        )
 
         if self.adb.touch_device is not None:
             self.adb.send_dual_touch(left_xy, right_xy, fw, fh)
