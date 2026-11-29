@@ -253,6 +253,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._wire_signals()
+        self.wizard.set_status_dots(False, False, False, self.tracker.device)
 
         self.inference_worker = InferenceWorker(self.tracker)
         self.health_worker = HealthPollWorker(

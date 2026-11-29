@@ -481,6 +481,28 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertEqual(VisionTracker._select_device(cuda_torch), "cuda")
         self.assertEqual(VisionTracker._select_device(cpu_torch), "cpu")
 
+        # load_model() must move YOLO model to selected device via .to(self.device)
+        vt_mod = sys.modules[VisionTracker.__module__]
+        moved_to = []
+
+        class _FakeYOLO:
+            def __init__(self, _path):
+                pass
+
+            def to(self, dev):
+                moved_to.append(dev)
+                return self
+
+        orig_yolo = vt_mod.YOLO
+        vt_mod.YOLO = _FakeYOLO
+        try:
+            vt = VisionTracker(load_model=False)
+            vt.device = "mps"
+            vt.load_model()
+            self.assertEqual(moved_to, ["mps"])
+        finally:
+            vt_mod.YOLO = orig_yolo
+
     def test_inference_downscale_640px_and_coordinate_rescale(self) -> None:
         inf_w, inf_h, sx, sy = compute_inference_scale(1920, 1080, max_width=640)
         self.assertEqual((inf_w, inf_h), (640, 360))

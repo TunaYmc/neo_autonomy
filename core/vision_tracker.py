@@ -142,6 +142,9 @@ class VisionTracker:
         """Load YOLOv8n weights (auto-downloaded by ultralytics on first run)."""
         if self._model is None:
             self._model = YOLO(self.config.yolo_model_path)
+            if hasattr(self._model, "to"):
+                self._model.to(self.device)
+            print(f"[VISION] YOLOv8 cihazi: {self.device.upper()}")
 
     def set_ema_alphas(self, alpha_pos: float, alpha_area: float) -> None:
         with self._lock:
