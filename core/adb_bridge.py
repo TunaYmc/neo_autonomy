@@ -189,6 +189,10 @@ class ADBBridge:
 
     def set_touch_device(self, device_path: str, abs_max_x: int, abs_max_y: int) -> None:
         """Explicitly configure multi-touch device node and axis bounds."""
+        if not re.fullmatch(r"/dev/input/event\d+", device_path):
+            raise ValueError(f"Invalid touch device path: {device_path!r}")
+        if abs_max_x <= 0 or abs_max_y <= 0:
+            raise ValueError("Touch axis bounds must be positive")
         self._touch_device = device_path
         self._abs_max_x = abs_max_x
         self._abs_max_y = abs_max_y

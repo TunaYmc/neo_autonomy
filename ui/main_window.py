@@ -179,13 +179,17 @@ class HealthPollWorker:
                 fw = self._frame_w
                 fh = self._frame_h
 
-            dev_state = self._adb.get_device_state()
-            phone_ok = dev_state == "device"
-            if phone_ok:
-                self._adb.query_screen_size()
-                self._adb.query_screen_rotation()
-                if self._adb.touch_device is None:
-                    self._adb.query_touch_device()
+            if demo:
+                dev_state = "none"
+                phone_ok = False
+            else:
+                dev_state = self._adb.get_device_state()
+                phone_ok = dev_state == "device"
+                if phone_ok:
+                    self._adb.query_screen_size()
+                    self._adb.query_screen_rotation()
+                    if self._adb.touch_device is None:
+                        self._adb.query_touch_device()
             ds_ok = self._dualsense.is_connected()
             landscape_ok = self._health.is_landscape(fw, fh)
             status = (phone_ok or demo, ds_ok, demo, landscape_ok, self._tracker.device)
@@ -278,8 +282,16 @@ class MainWindow(QMainWindow):
         if sys.platform != "win32":
             return None
         try:
-            proc = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]
-            return int(ctypes.windll.user32.GetGuiResources(proc, 1))  # type: ignore[attr-defined]
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            u32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            k32.GetCurrentProcess.argtypes = []
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            u32.GetGuiResources.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            u32.GetGuiResources.restype = wintypes.DWORD
+            proc = k32.GetCurrentProcess()
+            return int(u32.GetGuiResources(proc, 1))
         except Exception:
             return None
 
@@ -635,10 +647,28 @@ class MainWindow(QMainWindow):
             self.health_worker.get_latest()
         )
         self.wizard.set_status_dots(phone_ok, ds_ok, landscape_ok, compute_dev)
-        if not (ds_active and not self._is_tracking):
+        if self._is_tracking and alert.severity == "critical":
+            self._set_tracking(False)
+            self.adb.release_touch()
+            self.canvas.set_critical_overlay(alert.instruction)
+            self.wizard.set_alert(alert)
+        elif self._is_tracking and not ds_ok and not is_demo:
+            ds_alert = Alert(
+                severity="critical",
+                title="DualSense Bağlantısı Koptu!",
+                instruction="Uçuş sırasında kumanda bağlantısı kesildi. Otonom takip durduruldu.",
+            )
+            self._set_tracking(False)
+            self.adb.release_touch()
+            self.canvas.set_critical_overlay(ds_alert.instruction)
+            self.wizard.set_alert(ds_alert)
+        elif not (ds_active and not self._is_tracking):
             self.wizard.set_alert(alert)
 
-        if phone_ok and not self._scrcpy_started and not is_demo:
+        if not phone_ok and self._scrcpy_started and not is_demo:
+            self._scrcpy_started = False
+            self.scrcpy.stop_live_scrcpy()
+        elif phone_ok and not self._scrcpy_started and not is_demo:
             self._scrcpy_started = True
             self.scrcpy.start_live_scrcpy()
 
@@ -654,6 +684,17 @@ class MainWindow(QMainWindow):
         self.wizard.set_step(step)
 
     def _on_open_demo_video(self) -> None:
+        if self.scrcpy.is_demo_mode:
+            self._set_tracking(False)
+            self.scrcpy.stop_demo_video()
+            self._scrcpy_started = False
+            self._last_frame_w = 0
+            self._last_frame_h = 0
+            self._fps_smooth = 0.0
+            self.demo_btn.setText("Demo Video / Görsel")
+            self.canvas.set_critical_overlay("")
+            return
+
         self.ui_timer.stop()
         self.status_timer.stop()
         try:
@@ -666,6 +707,7 @@ class MainWindow(QMainWindow):
             if not file_path:
                 return
             if self.scrcpy.start_demo_video(file_path):
+                self.demo_btn.setText("Canlı Moda Dön")
                 self.canvas.set_critical_overlay("")
                 if self._step == 1:
                     self._set_step(3 if self._joystick_center is not None else 2)
@@ -798,6 +840,7 @@ class MainWindow(QMainWindow):
         self._is_tracking = active
         self.dualsense.set_autonomous_active(active)
         if active:
+            self.health.mark_frame_received()
             self.pd.reset()
         else:
             self.adb.release_touch()

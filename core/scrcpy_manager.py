@@ -77,6 +77,7 @@ class ScrcpyManager:
         self._logged_mss_err: bool = False
         self._tried_minimal_fallback: bool = False
         self._last_hwnd: Optional[int] = None
+        self._macos_window_id: Optional[int] = None
         self._borderless: bool = True
         self._diag_count: int = 0
         self._last_diag_ts: float = 0.0
@@ -157,6 +158,7 @@ class ScrcpyManager:
         self._logged_step3 = False
         self._logged_err = False
         self._last_hwnd = None
+        self._macos_window_id = None
         self._borderless = not minimal
         self._diag_count = 0
         self._last_diag_ts = time.monotonic()
@@ -288,6 +290,8 @@ class ScrcpyManager:
                 if width > 50 and height > 80:
                     # Trim 28 pt titlebar only when bordered (minimal fallback); 0 pt when borderless
                     titlebar_pt = 0 if self._borderless else 28
+                    wid = win.get("kCGWindowNumber")
+                    self._macos_window_id = int(wid) if wid is not None else None
                     if not self._logged_step2:
                         self._logged_step2 = True
                         print(f"[SCRCPY-STEP 2] Pencere bulundu (macOS: {width}x{height - titlebar_pt})")
@@ -298,6 +302,37 @@ class ScrcpyManager:
                         "height": height - titlebar_pt,
                     }
         return None
+
+    def _capture_window_macos(self, window_id: int) -> Optional[np.ndarray]:
+        """Capture scrcpy window directly via Quartz CGWindowListCreateImage (works behind windows & normalizes Retina)."""
+        if Quartz is None or window_id <= 0:
+            return None
+        try:
+            img_ref = Quartz.CGWindowListCreateImage(
+                Quartz.CGRectNull,
+                Quartz.kCGWindowListOptionIncludingWindow,
+                window_id,
+                Quartz.kCGWindowImageBoundsIgnoreFraming
+                | Quartz.kCGWindowImageNominalResolution,
+            )
+            if img_ref is None:
+                return None
+            w = int(Quartz.CGImageGetWidth(img_ref))
+            h = int(Quartz.CGImageGetHeight(img_ref))
+            bpr = int(Quartz.CGImageGetBytesPerRow(img_ref))
+            if w <= 0 or h <= 0 or bpr < w * 4:
+                return None
+            provider = Quartz.CGImageGetDataProvider(img_ref)
+            raw_data = Quartz.CGDataProviderCopyData(provider)
+            buf = bytes(raw_data)
+            arr = np.frombuffer(buf, dtype=np.uint8).reshape((h, bpr // 4, 4))
+            bgra = arr[:, :w, :]
+            bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+            if not self._borderless and h > 28:
+                bgr = bgr[28:, :, :]
+            return np.ascontiguousarray(bgr)
+        except Exception:
+            return None
 
     def _find_bounds_windows(self) -> Optional[Dict[str, int]]:
         """Locate scrcpy HWND via FindWindowW fast-path, then EnumWindows by scrcpy* exe/PID/title."""
@@ -771,6 +806,14 @@ class ScrcpyManager:
                 )
                 if bgr is None:
                     return (False, None)
+            elif sys.platform == "darwin" and self._macos_window_id:
+                bgr = self._capture_window_macos(self._macos_window_id)
+                if bgr is None:
+                    if self._sct is None:
+                        self._sct = mss.mss()
+                    raw = self._sct.grab(bounds)
+                    bgra = np.asarray(raw, dtype=np.uint8)
+                    bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
             else:
                 if self._sct is None:
                     self._sct = mss.mss()

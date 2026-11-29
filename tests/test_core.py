@@ -606,6 +606,7 @@ class TestCrossPlatformHelpers(unittest.TestCase):
             def CGWindowListCopyWindowInfo(_opt, _wid):
                 return [
                     {
+                        "kCGWindowNumber": 777,
                         "kCGWindowName": "DJI_NEO_FEED",
                         "kCGWindowOwnerName": "scrcpy",
                         "kCGWindowBounds": {"X": 10, "Y": 20, "Width": 960, "Height": 432},
@@ -621,6 +622,7 @@ class TestCrossPlatformHelpers(unittest.TestCase):
                 mgr._find_bounds_macos(),
                 {"left": 10, "top": 20, "width": 960, "height": 432},
             )
+            self.assertEqual(mgr._macos_window_id, 777)
             mgr._borderless = False
             self.assertEqual(
                 mgr._find_bounds_macos(),
@@ -628,6 +630,11 @@ class TestCrossPlatformHelpers(unittest.TestCase):
             )
         finally:
             sm_mod.Quartz = orig_quartz
+
+        # ADBBridge.set_touch_device rejects non-event paths
+        adb = ADBBridge()
+        with self.assertRaises(ValueError):
+            adb.set_touch_device("/dev/input/event2; rm -rf /", 1200, 2400)
 
         # _spawn_scrcpy must strip SDL_VIDEODRIVER from child env without mutating parent env
         captured_env = {}
