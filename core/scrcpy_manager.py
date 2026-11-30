@@ -279,6 +279,7 @@ class ScrcpyManager:
                 stderr=subprocess.PIPE,
                 env=env,
             )
+            self.is_running = True
             print(f"[SCRCPY-STEP 1] Surec baslatildi (PID: {self._scrcpy_proc.pid})")
             threading.Thread(
                 target=self._drain_pipe,
@@ -294,6 +295,7 @@ class ScrcpyManager:
         except (FileNotFoundError, subprocess.SubprocessError) as exc:
             print(f"[SCRCPY-ERR] Baslatma hatasi: {exc}")
             self._scrcpy_proc = None
+            self.is_running = False
             return False
 
     @staticmethod
@@ -364,6 +366,7 @@ class ScrcpyManager:
     def stop_live_scrcpy(self) -> None:
         self._cached_bounds = None
         self._cached_bounds_ts = 0.0
+        self.is_running = False
         if self._scrcpy_proc is not None:
             try:
                 self._scrcpy_proc.terminate()

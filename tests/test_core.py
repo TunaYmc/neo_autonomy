@@ -1179,6 +1179,12 @@ class TestBlackBoxRecorder(unittest.TestCase):
             def poll(self):
                 return None
 
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
         orig_popen = sm_mod.subprocess.Popen
         orig_platform = sm_mod.sys.platform
         orig_find = mgr._find_bounds_macos
@@ -1195,11 +1201,14 @@ class TestBlackBoxRecorder(unittest.TestCase):
         mgr._find_bounds_windows = _fake_bounds
         try:
             self.assertTrue(mgr.start_live_scrcpy())
+            self.assertTrue(mgr.is_running)
             self.assertTrue(any("--max-fps=60" in c for c in captured_cmds[0]))
             b1 = mgr.find_scrcpy_window_bounds()
             b2 = mgr.find_scrcpy_window_bounds()
             self.assertEqual(b1, b2)
             self.assertEqual(calls["n"], 1)
+            mgr.stop_live_scrcpy()
+            self.assertFalse(mgr.is_running)
         finally:
             sm_mod.subprocess.Popen = orig_popen
             sm_mod.sys.platform = orig_platform
