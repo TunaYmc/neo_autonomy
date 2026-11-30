@@ -41,6 +41,60 @@ from ui.video_canvas import VideoCanvas
 from ui.wizard_panel import WizardPanel
 
 
+class CaptureWorker:
+    """Dedicated background thread for non-blocking live scrcpy capture (latest-frame-wins)."""
+
+    def __init__(self, scrcpy: ScrcpyManager, target_fps: int = 60) -> None:
+        self._scrcpy = scrcpy
+        self._interval = 1.0 / max(15, int(target_fps))
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._latest_ok: bool = False
+        self._latest_frame: Optional[np.ndarray] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop, name="CaptureWorkerThread", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def get_latest_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
+        with self._lock:
+            return (self._latest_ok, self._latest_frame)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if not self._scrcpy.is_running or self._scrcpy.is_demo_mode:
+                with self._lock:
+                    self._latest_ok = False
+                    self._latest_frame = None
+                self._stop_event.wait(0.03)
+                continue
+
+            t0 = time.perf_counter()
+            ok, frame = self._scrcpy.read_frame()
+            with self._lock:
+                self._latest_ok = ok
+                if ok and frame is not None:
+                    self._latest_frame = frame
+                elif not ok:
+                    self._latest_frame = None
+            elapsed = time.perf_counter() - t0
+            wait_sec = self._interval - elapsed
+            if wait_sec > 0.001:
+                self._stop_event.wait(wait_sec)
+
+
 class InferenceWorker:
     """Dedicated background thread for YOLO+ByteTrack using a single latest-frame slot."""
 
@@ -246,6 +300,8 @@ class MainWindow(QMainWindow):
             window_title=self.config.scrcpy_window_title,
             max_size=self.config.scrcpy_max_size,
             bitrate=self.config.scrcpy_bitrate,
+            max_fps=self.config.scrcpy_max_fps,
+            bounds_cache_sec=self.config.scrcpy_bounds_cache_sec,
         )
         self.tracker = VisionTracker(self.config, load_model=True)
         self.pd = PDController(self.config)
@@ -290,6 +346,7 @@ class MainWindow(QMainWindow):
         self.thread_error_occurred.connect(self._on_thread_error)
         self.wizard.set_status_dots(False, False, False, self.tracker.device)
 
+        self.capture_worker = CaptureWorker(self.scrcpy, target_fps=self.config.target_fps)
         self.inference_worker = InferenceWorker(self.tracker)
         self.health_worker = HealthPollWorker(
             self.config, self.adb, self.dualsense, self.health, self.tracker
@@ -298,11 +355,13 @@ class MainWindow(QMainWindow):
         self._load_calibration_profile()
 
         self.dualsense.start()
+        self.capture_worker.start()
         self.inference_worker.start()
         self.health_worker.start()
 
-        # Exactly 2 persistent QTimers in __init__: ui_timer (33ms) & status_timer (1000ms)
+        # Exactly 2 persistent QTimers in __init__: ui_timer (16ms / 60Hz) & status_timer (1000ms)
         self.ui_timer = QTimer(self)
+        self.ui_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.ui_timer.setInterval(self.config.ui_timer_interval_ms)
         self.ui_timer.timeout.connect(self._on_frame_tick)
         self.ui_timer.start()
@@ -634,7 +693,10 @@ class MainWindow(QMainWindow):
                 )
 
         demo_mode = self.scrcpy.is_demo_mode
-        ok, frame = self.scrcpy.read_frame()
+        if demo_mode:
+            ok, frame = self.scrcpy.read_frame()
+        else:
+            ok, frame = self.capture_worker.get_latest_frame()
 
         if ok and frame is not None:
             if not self.scrcpy.last_frame_is_stale:
@@ -1270,6 +1332,7 @@ class MainWindow(QMainWindow):
         self.status_timer.stop()
         self._save_calibration_profile()
         self.blackbox.stop_session()
+        self.capture_worker.stop()
         self.inference_worker.stop()
         self.health_worker.stop()
         self.dualsense.stop()

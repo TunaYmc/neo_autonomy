@@ -42,6 +42,7 @@ class VideoCanvas(QWidget):
         self.setMouseTracking(True)
 
         self._qimage: Optional[QImage] = None
+        self._frame_ref: Optional[np.ndarray] = None
         self._frame_w: int = 0
         self._frame_h: int = 0
         self._draw_rect: QRectF = QRectF()
@@ -143,17 +144,25 @@ class VideoCanvas(QWidget):
         self._latency_ms = latency_ms
 
         if bgr_frame is not None and bgr_frame.size > 0:
-            rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
-            h, w, ch = rgb.shape
-            self._qimage = QImage(
-                rgb.data, w, h, ch * w, QImage.Format.Format_RGB888
-            ).copy()
+            h, w = bgr_frame.shape[:2]
+            bgr_fmt = getattr(QImage.Format, "Format_BGR888", None)
+            if bgr_fmt is not None and bgr_frame.ndim == 3 and bgr_frame.shape[2] == 3:
+                buf = bgr_frame if bgr_frame.flags["C_CONTIGUOUS"] else np.ascontiguousarray(bgr_frame)
+                self._frame_ref = buf
+                self._qimage = QImage(buf.data, w, h, buf.strides[0], bgr_fmt)
+            else:
+                rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
+                self._frame_ref = rgb
+                self._qimage = QImage(
+                    rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888
+                )
             self._frame_w = w
             self._frame_h = h
         self.update()
 
     def clear_frame(self) -> None:
         self._qimage = None
+        self._frame_ref = None
         self._frame_w = 0
         self._frame_h = 0
         self._detections = []
@@ -350,14 +359,15 @@ class VideoCanvas(QWidget):
     # ------------------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(), QColor("#0D0E11"))
 
         if self._qimage is None:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             self._draw_quick_connect_card(painter)
         else:
             self._draw_rect = self._compute_draw_rect()
             painter.drawImage(self._draw_rect, self._qimage)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             self._draw_minimal_reticles(painter)
             self._draw_gimbal_rings(painter)
             if (

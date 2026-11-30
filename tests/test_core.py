@@ -1159,6 +1159,53 @@ class TestBlackBoxRecorder(unittest.TestCase):
         self.assertGreater(out.yaw_pitch_suppress, 0.0)
         self.assertEqual(out.post_slew_roll, out.roll_offset)
 
+    def test_60fps_config_and_scrcpy_bounds_cache(self) -> None:
+        sm_mod = _load_module("core_scrcpy_manager", "core/scrcpy_manager.py")
+        cfg = AppConfig()
+        self.assertEqual(cfg.target_fps, 60)
+        self.assertEqual(cfg.ui_timer_interval_ms, 16)
+        self.assertEqual(cfg.scrcpy_max_fps, 60)
+
+        mgr = sm_mod.ScrcpyManager(max_fps=60, bounds_cache_sec=0.5)
+        captured_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, cmd, **kwargs) -> None:
+                captured_cmds.append(list(cmd))
+                self.pid = 4321
+                self.stdout = None
+                self.stderr = None
+
+            def poll(self):
+                return None
+
+        orig_popen = sm_mod.subprocess.Popen
+        orig_platform = sm_mod.sys.platform
+        orig_find = mgr._find_bounds_macos
+        orig_find_win = mgr._find_bounds_windows
+        calls = {"n": 0}
+
+        def _fake_bounds():
+            calls["n"] += 1
+            return {"left": 0, "top": 0, "width": 1280, "height": 576}
+
+        sm_mod.subprocess.Popen = _FakeProc
+        sm_mod.sys.platform = "darwin"
+        mgr._find_bounds_macos = _fake_bounds
+        mgr._find_bounds_windows = _fake_bounds
+        try:
+            self.assertTrue(mgr.start_live_scrcpy())
+            self.assertTrue(any("--max-fps=60" in c for c in captured_cmds[0]))
+            b1 = mgr.find_scrcpy_window_bounds()
+            b2 = mgr.find_scrcpy_window_bounds()
+            self.assertEqual(b1, b2)
+            self.assertEqual(calls["n"], 1)
+        finally:
+            sm_mod.subprocess.Popen = orig_popen
+            sm_mod.sys.platform = orig_platform
+            mgr._find_bounds_macos = orig_find
+            mgr._find_bounds_windows = orig_find_win
+
 
 if __name__ == "__main__":
     unittest.main()

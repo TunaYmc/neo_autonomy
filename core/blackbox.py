@@ -191,7 +191,7 @@ class BlackBoxRecorder:
         self._csv_file = None
         self._csv_writer = None
 
-        pre_max = max(30, int(round(self.config.blackbox_ring_pre_sec * 30.0)))
+        pre_max = max(30, int(round(self.config.blackbox_ring_pre_sec * max(30, self.config.target_fps))))
         self._ring_buffer: Deque[Tuple[int, bytes]] = deque(maxlen=pre_max)
         self._pending_incidents: List[_PendingIncident] = []
         self._csv_batch: List[List[Any]] = []

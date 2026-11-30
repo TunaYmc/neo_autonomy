@@ -213,10 +213,14 @@ class ScrcpyManager:
         window_title: str = "DJI_NEO_FEED",
         max_size: int = 1280,
         bitrate: str = "4M",
+        max_fps: int = 60,
+        bounds_cache_sec: float = 0.5,
     ) -> None:
         self.window_title = window_title
         self.max_size = max_size
         self.bitrate = bitrate
+        self.max_fps = max(15, int(max_fps))
+        self.bounds_cache_sec = max(0.0, float(bounds_cache_sec))
 
         self._scrcpy_proc: Optional[subprocess.Popen[bytes]] = None
         self._sct: Optional[mss.mss] = None
@@ -231,6 +235,9 @@ class ScrcpyManager:
         self._borderless: bool = True
         self._diag_count: int = 0
         self._last_diag_ts: float = 0.0
+        self._cached_bounds: Optional[Dict[str, int]] = None
+        self._cached_bounds_ts: float = 0.0
+        self._last_sig_check_ts: float = 0.0
 
         self._demo_mode: bool = False
         self.is_running: bool = False
@@ -333,7 +340,7 @@ class ScrcpyManager:
                 f"--window-title={self.window_title}",
                 "--max-size=1600",
                 "--video-bit-rate=16M",
-                "--max-fps=30",
+                f"--max-fps={self.max_fps}",
                 "--no-audio",
                 "--window-borderless",
                 "--window-width=1280",
@@ -344,7 +351,7 @@ class ScrcpyManager:
                 exe,
                 f"--window-title={self.window_title}",
                 f"--max-size={self.max_size}",
-                "--max-fps=30",
+                f"--max-fps={self.max_fps}",
                 "--no-audio",
                 "--window-borderless",
                 "--window-x=0",
@@ -355,6 +362,8 @@ class ScrcpyManager:
         return self._spawn_scrcpy(cmd)
 
     def stop_live_scrcpy(self) -> None:
+        self._cached_bounds = None
+        self._cached_bounds_ts = 0.0
         if self._scrcpy_proc is not None:
             try:
                 self._scrcpy_proc.terminate()
@@ -416,11 +425,29 @@ class ScrcpyManager:
     # Platform Window Bounds Lookup
     # ------------------------------------------------------------------
     def find_scrcpy_window_bounds(self) -> Optional[Dict[str, int]]:
+        now = time.monotonic()
+        if (
+            self._cached_bounds is not None
+            and self.bounds_cache_sec > 0.0
+            and (now - self._cached_bounds_ts) < self.bounds_cache_sec
+            and self._scrcpy_proc is not None
+            and self._scrcpy_proc.poll() is None
+        ):
+            return self._cached_bounds
+
+        bounds: Optional[Dict[str, int]] = None
         if sys.platform == "darwin":
-            return self._find_bounds_macos()
-        if sys.platform == "win32":
-            return self._find_bounds_windows()
-        return None
+            bounds = self._find_bounds_macos()
+        elif sys.platform == "win32":
+            bounds = self._find_bounds_windows()
+
+        if bounds is not None:
+            self._cached_bounds = bounds
+            self._cached_bounds_ts = now
+        else:
+            self._cached_bounds = None
+            self._cached_bounds_ts = 0.0
+        return bounds
 
     def _find_bounds_macos(self) -> Optional[Dict[str, int]]:
         if self._scrcpy_proc is None:
@@ -497,7 +524,7 @@ class ScrcpyManager:
             bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
             if not self._borderless and h > 28:
                 bgr = bgr[28:, :, :]
-            return np.ascontiguousarray(bgr)
+            return bgr if bgr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(bgr)
         except Exception:
             return None
 
@@ -849,25 +876,28 @@ class ScrcpyManager:
                 raw = self._sct.grab(bounds)
                 bgra = np.asarray(raw, dtype=np.uint8)
                 bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
-            small_gray = cv2.cvtColor(
-                cv2.resize(bgr, (64, 36), interpolation=cv2.INTER_AREA),
-                cv2.COLOR_BGR2GRAY,
-            )
-            if self._last_frame_sig is not None:
-                diff = float(
-                    np.mean(
-                        np.abs(
-                            small_gray.astype(np.int16)
-                            - self._last_frame_sig.astype(np.int16)
+            now_sig = time.monotonic()
+            if (now_sig - self._last_sig_check_ts) >= 0.1:
+                self._last_sig_check_ts = now_sig
+                small_gray = cv2.cvtColor(
+                    cv2.resize(bgr, (64, 36), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2GRAY,
+                )
+                if self._last_frame_sig is not None:
+                    diff = float(
+                        np.mean(
+                            np.abs(
+                                small_gray.astype(np.int16)
+                                - self._last_frame_sig.astype(np.int16)
+                            )
                         )
                     )
-                )
-                self.last_frame_is_stale = diff < 0.05
-            else:
-                self.last_frame_is_stale = False
+                    self.last_frame_is_stale = diff < 0.05
+                else:
+                    self.last_frame_is_stale = False
+                self._last_frame_sig = small_gray
             if not self.last_frame_is_stale:
-                self.last_fresh_frame_ts = time.monotonic()
-            self._last_frame_sig = small_gray
+                self.last_fresh_frame_ts = now_sig
             if not self._logged_step3:
                 self._logged_step3 = True
                 print(f"[SCRCPY-STEP 3] Ilk kare alindi: {bgr.shape[1]}x{bgr.shape[0]}")

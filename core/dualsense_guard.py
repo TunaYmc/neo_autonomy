@@ -175,8 +175,8 @@ class DualSenseGuard:
                         self._manual_was_active = False
                         if self._on_manual_sticks is not None:
                             self._on_manual_sticks(0.0, 0.0, 0.0, 0.0, False)
-                # Re-probe every ~2 seconds (60 ticks * 33ms) for hot-plugged controllers
-                if self._poll_counter % 60 == 0:
+                # Re-probe every ~2 seconds for hot-plugged controllers
+                if self._poll_counter % 120 == 0:
                     pygame.joystick.quit()
                     pygame.joystick.init()
                     if pygame.joystick.get_count() > 0:

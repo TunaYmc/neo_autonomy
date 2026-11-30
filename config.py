@@ -12,6 +12,8 @@ class AppConfig:
     scrcpy_window_title: str = "DJI_NEO_FEED"
     scrcpy_max_size: int = 1280
     scrcpy_bitrate: str = "4M"
+    scrcpy_max_fps: int = 60
+    scrcpy_bounds_cache_sec: float = 0.5
 
     # --- Vision / YOLOv8n + ByteTrack & EMA Filtering ---
     yolo_model_path: str = "yolov8n.pt"
@@ -70,8 +72,8 @@ class AppConfig:
     health_poll_interval_sec: float = 1.0
 
     # --- UI & Loop Timing ---
-    target_fps: int = 30
-    ui_timer_interval_ms: int = 33
+    target_fps: int = 60
+    ui_timer_interval_ms: int = 16
     inference_max_width_px: int = 640
     yolo_imgsz: int = 480
     ghost_joystick_center_ratio: Tuple[float, float] = field(
