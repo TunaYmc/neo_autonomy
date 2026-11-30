@@ -22,6 +22,22 @@ class PDOutput:
     left_touch_x: Optional[int] = None
     left_touch_y: Optional[int] = None
     yaw_offset: float = 0.0
+    soft_deadzone_x: float = 0.0
+    soft_deadzone_dist: float = 0.0
+    p_roll: float = 0.0
+    d_roll: float = 0.0
+    p_pitch: float = 0.0
+    d_pitch: float = 0.0
+    p_yaw: float = 0.0
+    d_yaw: float = 0.0
+    yaw_pitch_suppress: float = 1.0
+    pre_expo_roll: float = 0.0
+    pre_expo_pitch: float = 0.0
+    pre_expo_yaw: float = 0.0
+    post_slew_roll: float = 0.0
+    post_slew_pitch: float = 0.0
+    post_slew_yaw: float = 0.0
+    saturated_axes: str = ""
 
 
 class PDController:
@@ -224,11 +240,19 @@ class PDController:
         self._prev_norm_area_err = norm_area_err
 
         yaw_activity_ratio = 0.0
+        p_roll = 0.0
+        d_roll = 0.0
+        p_yaw = 0.0
+        d_yaw = 0.0
+        pre_expo_roll = 0.0
+        pre_expo_yaw = 0.0
+        yaw_ai = 0.0
         if self.mode == "CIRCLE" and left_joy_cx is not None and left_joy_cy is not None:
             ramp = self._circle_ramp_factor(safe_dt)
             roll_target = (
                 self.orbit_direction * (self.right_max_radius * self.orbit_speed_pct) * ramp
             )
+            pre_expo_roll = roll_target
             roll_clamped = self._clamp(roll_target, right_max_offset)
             roll_offset = self._apply_slew_limit(
                 roll_clamped, self._prev_roll_offset, safe_dt, self.right_max_radius
@@ -239,9 +263,10 @@ class PDController:
             yaw_ff = -self.config.circle_feedforward_yaw_gain * (
                 roll_offset / max(1.0, float(self.right_max_radius))
             ) * float(self.left_max_radius)
-            yaw_pd = self._apply_expo(
-                (self.kp_yaw * err_x) + (self.kd_yaw * d_err_x), left_max_offset
-            )
+            p_yaw = self.kp_yaw * err_x
+            d_yaw = self.kd_yaw * d_err_x
+            pre_expo_yaw = yaw_ff + p_yaw + d_yaw
+            yaw_pd = self._apply_expo(p_yaw + d_yaw, left_max_offset)
             yaw_target = self._clamp(yaw_ff + yaw_pd, left_max_offset)
             yaw_ai = self._apply_slew_limit(
                 yaw_target, self._prev_yaw_offset, safe_dt, self.left_max_radius
@@ -259,7 +284,10 @@ class PDController:
             left_touch_x = int(round(left_joy_cx + yaw_offset))
             left_touch_y = int(round(left_joy_cy + throttle_offset))
         else:
-            roll_raw = (self.kp_roll * err_x) + (self.kd_roll * d_err_x)
+            p_roll = self.kp_roll * err_x
+            d_roll = self.kd_roll * d_err_x
+            roll_raw = p_roll + d_roll
+            pre_expo_roll = roll_raw
             roll_expo = self._apply_expo(roll_raw, right_max_offset)
             roll_offset = self._apply_slew_limit(
                 roll_expo, self._prev_roll_offset, safe_dt, self.right_max_radius
@@ -267,7 +295,10 @@ class PDController:
             self._prev_roll_offset = roll_offset
 
             if left_joy_cx is not None and left_joy_cy is not None:
-                yaw_raw = (self.kp_yaw * err_x) + (self.kd_yaw * d_err_x)
+                p_yaw = self.kp_yaw * err_x
+                d_yaw = self.kd_yaw * d_err_x
+                yaw_raw = p_yaw + d_yaw
+                pre_expo_yaw = yaw_raw
                 yaw_expo = self._apply_expo(yaw_raw, left_max_offset)
                 yaw_ai = self._apply_slew_limit(
                     yaw_expo, self._prev_yaw_offset, safe_dt, self.left_max_radius
@@ -297,12 +328,22 @@ class PDController:
             if norm_area_err < 0.0
             else self.kp_pitch
         )
-        pitch_raw = ((kp_pitch_eff * norm_area_err) + (self.kd_pitch * d_norm_area_err)) * pitch_decouple
+        p_pitch = kp_pitch_eff * norm_area_err * pitch_decouple
+        d_pitch = self.kd_pitch * d_norm_area_err * pitch_decouple
+        pitch_raw = p_pitch + d_pitch
         pitch_expo = self._apply_expo(pitch_raw, right_max_offset)
         pitch_offset = self._apply_slew_limit(
             pitch_expo, self._prev_pitch_offset, safe_dt, self.right_max_radius
         )
         self._prev_pitch_offset = pitch_offset
+
+        sat_axes: list[str] = []
+        if right_max_offset > 0.0 and abs(roll_offset) >= (right_max_offset * 0.98):
+            sat_axes.append("ROLL")
+        if right_max_offset > 0.0 and abs(pitch_offset) >= (right_max_offset * 0.98):
+            sat_axes.append("PITCH")
+        if left_max_offset > 0.0 and abs(yaw_ai) >= (left_max_offset * 0.98):
+            sat_axes.append("YAW")
 
         touch_x = int(round(joy_cx + roll_offset))
         touch_y = int(round(joy_cy - pitch_offset))
@@ -317,4 +358,20 @@ class PDController:
             left_touch_x=left_touch_x,
             left_touch_y=left_touch_y,
             yaw_offset=yaw_offset,
+            soft_deadzone_x=err_x,
+            soft_deadzone_dist=norm_area_err,
+            p_roll=p_roll,
+            d_roll=d_roll,
+            p_pitch=p_pitch,
+            d_pitch=d_pitch,
+            p_yaw=p_yaw,
+            d_yaw=d_yaw,
+            yaw_pitch_suppress=pitch_decouple,
+            pre_expo_roll=pre_expo_roll,
+            pre_expo_pitch=pitch_raw,
+            pre_expo_yaw=pre_expo_yaw,
+            post_slew_roll=roll_offset,
+            post_slew_pitch=pitch_offset,
+            post_slew_yaw=yaw_ai,
+            saturated_axes="|".join(sat_axes),
         )

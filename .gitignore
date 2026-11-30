@@ -5,3 +5,4 @@ venv/
 .venv/
 *.pt
 .DS_Store
+logs/

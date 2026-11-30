@@ -235,6 +235,8 @@ class ScrcpyManager:
         self._demo_mode: bool = False
         self.is_running: bool = False
         self.last_frame_is_stale: bool = False
+        self.last_fresh_frame_ts: float = 0.0
+        self.dropped_frames: int = 0
         self._last_frame_sig: Optional[np.ndarray] = None
         self._demo_cap: Optional[cv2.VideoCapture] = None
         self._demo_image: Optional[np.ndarray] = None
@@ -863,12 +865,15 @@ class ScrcpyManager:
                 self.last_frame_is_stale = diff < 0.05
             else:
                 self.last_frame_is_stale = False
+            if not self.last_frame_is_stale:
+                self.last_fresh_frame_ts = time.monotonic()
             self._last_frame_sig = small_gray
             if not self._logged_step3:
                 self._logged_step3 = True
                 print(f"[SCRCPY-STEP 3] Ilk kare alindi: {bgr.shape[1]}x{bgr.shape[0]}")
             return (True, bgr)
         except Exception as exc:
+            self.dropped_frames += 1
             if not self._logged_mss_err:
                 self._logged_mss_err = True
                 print(f"[SCRCPY-MSS-ERR] {exc}")

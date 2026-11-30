@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from typing import Callable, Optional, Tuple
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -24,16 +25,23 @@ class DualSenseGuard:
         deadzone: float = 0.12,
         manual_deadzone: float = 0.10,
         poll_hz: int = 100,  # kept for signature compatibility
+        triangle_button_index: int = 3,
+        bookmark_debounce_sec: float = 0.5,
     ) -> None:
         self._on_override = on_override_triggered
         self._on_manual_sticks = on_manual_sticks
         self.deadzone = deadzone
         self.manual_deadzone = manual_deadzone
+        self.triangle_button_index = triangle_button_index
+        self.bookmark_debounce_sec = bookmark_debounce_sec
 
         self.joystick: Optional[pygame.joystick.JoystickType] = None
         self._connected: bool = False
         self._override_latched: bool = False
         self._override_pending: bool = False
+        self._bookmark_pending: bool = False
+        self._prev_triangle_pressed: bool = False
+        self._last_bookmark_ts: float = 0.0
         self._autonomous_active: bool = False
         self._manual_was_active: bool = False
         self._latest_axes: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
@@ -88,6 +96,28 @@ class DualSenseGuard:
         with self._lock:
             if self._override_pending:
                 self._override_pending = False
+                return True
+            return False
+
+    def process_bookmark_button(
+        self, pressed: bool, now: Optional[float] = None
+    ) -> bool:
+        """Detect rising-edge Triangle button press with debounce (~500 ms)."""
+        ts = time.monotonic() if now is None else now
+        triggered = False
+        if pressed and not self._prev_triangle_pressed:
+            if (ts - self._last_bookmark_ts) >= self.bookmark_debounce_sec:
+                self._last_bookmark_ts = ts
+                with self._lock:
+                    self._bookmark_pending = True
+                triggered = True
+        self._prev_triangle_pressed = pressed
+        return triggered
+
+    def consume_bookmark_event(self) -> bool:
+        with self._lock:
+            if self._bookmark_pending:
+                self._bookmark_pending = False
                 return True
             return False
 
@@ -171,6 +201,16 @@ class DualSenseGuard:
                 override_fired, (lx, ly, rx, ry), is_manual = self.process_stick_sample(
                     (raw[0], raw[1], raw[2], raw[3])
                 )
+                try:
+                    num_btns = self.joystick.get_numbuttons()
+                    tri_pressed = (
+                        bool(self.joystick.get_button(self.triangle_button_index))
+                        if self.triangle_button_index < num_btns
+                        else False
+                    )
+                except Exception:
+                    tri_pressed = False
+                self.process_bookmark_button(tri_pressed)
 
                 if override_fired and self._on_override is not None:
                     self._on_override()

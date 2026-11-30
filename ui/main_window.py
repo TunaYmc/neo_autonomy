@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Optional, Tuple
+
+try:
+    import cv2  # type: ignore
+except Exception:  # pragma: no cover
+    cv2 = None  # type: ignore
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -25,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from config import AppConfig
 from core.adb_bridge import ADBBridge
+from core.blackbox import BlackBoxRecorder, BlackBoxSample
 from core.dualsense_guard import DualSenseGuard
 from core.health_guard import Alert, HealthGuard
 from core.pd_controller import PDController, PDOutput
@@ -247,7 +254,11 @@ class MainWindow(QMainWindow):
             on_manual_sticks=self._on_dualsense_manual_sticks,
             deadzone=self.config.dualsense_deadzone,
             poll_hz=self.config.dualsense_poll_hz,
+            triangle_button_index=self.config.dualsense_triangle_button,
+            bookmark_debounce_sec=self.config.dualsense_bookmark_debounce_sec,
         )
+        self.blackbox = BlackBoxRecorder(self.config)
+        self._prev_cmd_tuple: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
         self._step: int = 1
         self._flight_mode: str = "FOLLOW"
@@ -611,6 +622,16 @@ class MainWindow(QMainWindow):
         lx, ly, rx, ry, ds_active = self.dualsense.poll()
         if self.dualsense.consume_override_event():
             self._on_dualsense_override()
+        if self.dualsense.consume_bookmark_event():
+            if self.blackbox.is_active:
+                self.blackbox.trigger_incident("MANUAL_BOOKMARK", "DualSense Ucgen tusu")
+                self.wizard.set_alert(
+                    Alert(
+                        severity="info",
+                        title="KARA KUTU KAYDEDİLDİ",
+                        instruction="DualSense Üçgen tuşu: son 10 sn + sonraki 2 sn incidents/ klasörüne kaydediliyor.",
+                    )
+                )
 
         demo_mode = self.scrcpy.is_demo_mode
         ok, frame = self.scrcpy.read_frame()
@@ -646,6 +667,10 @@ class MainWindow(QMainWindow):
             )
 
             pd_out: Optional[PDOutput] = None
+            adb_write_ms: float = 0.0
+            adb_packet_sent: bool = False
+            adb_right_xy: Optional[Tuple[int, int]] = None
+            adb_left_xy: Optional[Tuple[int, int]] = None
             if (
                 self._is_tracking
                 and has_active_target
@@ -701,6 +726,8 @@ class MainWindow(QMainWindow):
                         right_xy = self._clamp_frame_touch(
                             pd_out.touch_x, pd_out.touch_y, fw, fh
                         )
+                        adb_right_xy = right_xy
+                        adb_t0 = time.perf_counter()
                         if (
                             pd_out.left_touch_x is not None
                             and pd_out.left_touch_y is not None
@@ -708,9 +735,11 @@ class MainWindow(QMainWindow):
                             left_xy = self._clamp_frame_touch(
                                 pd_out.left_touch_x, pd_out.left_touch_y, fw, fh
                             )
+                            adb_left_xy = left_xy
                             dual_ok = self.adb.send_dual_touch(
                                 left_xy, right_xy, fw, fh
                             )
+                            adb_packet_sent = dual_ok
                             if not dual_ok:
                                 if self._flight_mode == "CIRCLE":
                                     self._set_tracking(False)
@@ -724,16 +753,100 @@ class MainWindow(QMainWindow):
                                     )
                                 else:
                                     # Fallback to single-touch Right Stick in FOLLOW mode
-                                    self.adb.send_touch_move(
+                                    adb_packet_sent = self.adb.send_touch_move(
                                         right_xy[0], right_xy[1], fw, fh
                                     )
                         else:
-                            self.adb.send_touch_move(
+                            adb_packet_sent = self.adb.send_touch_move(
                                 right_xy[0], right_xy[1], fw, fh
                             )
+                        adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
             elif self._is_tracking:
                 # Immediately lift touch if inference stalled or no locked/coasting target
                 self.adb.release_touch()
+
+            if self.blackbox.is_active:
+                cur_cmd = (
+                    (pd_out.post_slew_roll, pd_out.post_slew_pitch, pd_out.post_slew_yaw)
+                    if pd_out is not None
+                    else (0.0, 0.0, 0.0)
+                )
+                cmd_jerk = math.sqrt(
+                    (cur_cmd[0] - self._prev_cmd_tuple[0]) ** 2
+                    + (cur_cmd[1] - self._prev_cmd_tuple[1]) ** 2
+                    + (cur_cmd[2] - self._prev_cmd_tuple[2]) ** 2
+                )
+                self._prev_cmd_tuple = cur_cmd
+                frame_age_ms = (
+                    (time.monotonic() - self.scrcpy.last_fresh_frame_ts) * 1000.0
+                    if self.scrcpy.last_fresh_frame_ts > 0.0
+                    else 0.0
+                )
+                small_frame = None
+                if cv2 is not None:
+                    try:
+                        small_frame = cv2.resize(
+                            frame,
+                            (self.config.blackbox_frame_width, self.config.blackbox_frame_height),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                    except Exception:
+                        small_frame = None
+                bb_sample = BlackBoxSample(
+                    timestamp_ms=int(time.time() * 1000),
+                    dt_ms=dt * 1000.0,
+                    frame_age_ms=frame_age_ms,
+                    yolo_inf_ms=inf_ms,
+                    adb_write_ms=adb_write_ms,
+                    dropped_frames=self.scrcpy.dropped_frames,
+                    track_state=track_res.track_state,
+                    target_class=track_res.locked_target.label if track_res.locked_target is not None else "",
+                    yolo_conf=track_res.yolo_conf,
+                    hsv_score=track_res.hsv_score,
+                    iou_score=track_res.iou_score,
+                    raw_bbox=track_res.raw_bbox,
+                    ema_bbox=track_res.ema_bbox,
+                    kalman_pred=track_res.kalman_pred,
+                    target_vel_x=track_res.target_vel_x,
+                    target_vel_y=track_res.target_vel_y,
+                    bbox_aspect_ratio=track_res.bbox_aspect_ratio,
+                    reject_reason=track_res.reject_reason,
+                    flight_mode=self._flight_mode,
+                    orbit_dir=self.pd.orbit_direction,
+                    orbit_speed=self.pd.orbit_speed_pct,
+                    dist_setpoint=self.tracker.target_area or 0.0,
+                    err_x=pd_out.err_x if pd_out is not None else 0.0,
+                    err_dist=pd_out.norm_area_err if pd_out is not None else 0.0,
+                    soft_deadzone_x=pd_out.soft_deadzone_x if pd_out is not None else 0.0,
+                    soft_deadzone_dist=pd_out.soft_deadzone_dist if pd_out is not None else 0.0,
+                    p_roll=pd_out.p_roll if pd_out is not None else 0.0,
+                    d_roll=pd_out.d_roll if pd_out is not None else 0.0,
+                    p_pitch=pd_out.p_pitch if pd_out is not None else 0.0,
+                    d_pitch=pd_out.d_pitch if pd_out is not None else 0.0,
+                    p_yaw=pd_out.p_yaw if pd_out is not None else 0.0,
+                    d_yaw=pd_out.d_yaw if pd_out is not None else 0.0,
+                    yaw_pitch_suppress=pd_out.yaw_pitch_suppress if pd_out is not None else 1.0,
+                    pre_expo_roll=pd_out.pre_expo_roll if pd_out is not None else 0.0,
+                    pre_expo_pitch=pd_out.pre_expo_pitch if pd_out is not None else 0.0,
+                    pre_expo_yaw=pd_out.pre_expo_yaw if pd_out is not None else 0.0,
+                    post_slew_roll=cur_cmd[0],
+                    post_slew_pitch=cur_cmd[1],
+                    post_slew_yaw=cur_cmd[2],
+                    cmd_jerk=cmd_jerk,
+                    saturated_axes=pd_out.saturated_axes if pd_out is not None else "",
+                    adb_right_x=adb_right_xy[0] if adb_right_xy is not None else None,
+                    adb_right_y=adb_right_xy[1] if adb_right_xy is not None else None,
+                    adb_left_x=adb_left_xy[0] if adb_left_xy is not None else None,
+                    adb_left_y=adb_left_xy[1] if adb_left_xy is not None else None,
+                    adb_packet_sent=adb_packet_sent,
+                    ds_lx=lx,
+                    ds_ly=ly,
+                    ds_rx=rx,
+                    ds_ry=ry,
+                    frame_w=fw,
+                    frame_h=fh,
+                )
+                self.blackbox.submit_sample(bb_sample, small_frame)
 
             coasting_pt = (
                 (track_res.smooth_cx, track_res.smooth_cy)
@@ -1022,8 +1135,32 @@ class MainWindow(QMainWindow):
         if active:
             self.health.mark_frame_received()
             self.pd.reset()
+            self._prev_cmd_tuple = (0.0, 0.0, 0.0)
+            self.blackbox.start_session(
+                {
+                    "profile": self._flight_profile,
+                    "flight_mode": self._flight_mode,
+                    "demo_mode": self.scrcpy.is_demo_mode,
+                    "speed_limit_pct": self.pd.speed_limit_pct,
+                    "orbit_speed_pct": self.pd.orbit_speed_pct,
+                    "orbit_direction": self.pd.orbit_direction,
+                    "pd_gains": {
+                        "kp_roll": self.pd.kp_roll,
+                        "kd_roll": self.pd.kd_roll,
+                        "kp_pitch": self.pd.kp_pitch,
+                        "kd_pitch": self.pd.kd_pitch,
+                        "kp_yaw": self.pd.kp_yaw,
+                        "kd_yaw": self.pd.kd_yaw,
+                    },
+                    "left_radius_px": self._left_radius_px,
+                    "right_radius_px": self._right_radius_px,
+                    "frame_w": self._last_frame_w,
+                    "frame_h": self._last_frame_h,
+                }
+            )
         else:
             self.adb.release_touch()
+            self.blackbox.stop_session()
         self.canvas.set_tracking_active(active)
         self.wizard.set_tracking_active(active)
         if active:
@@ -1073,6 +1210,10 @@ class MainWindow(QMainWindow):
 
     def _on_dualsense_override(self) -> None:
         if self._is_tracking:
+            if self.blackbox.is_active:
+                self.blackbox.trigger_incident(
+                    "PILOT_OVERRIDE", "DualSense sag cubuk mudahalesi"
+                )
             self._set_tracking(False)
             self.adb.release_touch()
             self._flight_mode = "MANUAL"
@@ -1128,6 +1269,7 @@ class MainWindow(QMainWindow):
         self.ui_timer.stop()
         self.status_timer.stop()
         self._save_calibration_profile()
+        self.blackbox.stop_session()
         self.inference_worker.stop()
         self.health_worker.stop()
         self.dualsense.stop()

@@ -81,6 +81,17 @@ class TrackResult:
     smooth_height: Optional[float] = None
     is_coasting: bool = False
     reacquired: bool = False
+    track_state: str = "LOST"  # LOCKED | KALMAN_COAST | LOST
+    yolo_conf: float = 0.0
+    hsv_score: float = 0.0
+    iou_score: float = 0.0
+    raw_bbox: Optional[Tuple[float, float, float, float]] = None
+    ema_bbox: Optional[Tuple[float, float, float, float]] = None
+    kalman_pred: Optional[Tuple[float, float]] = None
+    target_vel_x: float = 0.0
+    target_vel_y: float = 0.0
+    bbox_aspect_ratio: float = 0.0
+    reject_reason: str = ""
 
 
 class _Kalman2D:
@@ -655,39 +666,83 @@ class VisionTracker:
                 pass
         self._hybrid_tracker = None
 
+    @staticmethod
+    def _compute_iou(
+        box_a: Tuple[float, float, float, float],
+        box_b: Tuple[float, float, float, float],
+    ) -> float:
+        ax1, ay1, ax2, ay2 = box_a
+        bx1, by1, bx2, by2 = box_b
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+        inter = iw * ih
+        if inter <= 0.0:
+            return 0.0
+        area_a = max(1e-6, (ax2 - ax1) * (ay2 - ay1))
+        area_b = max(1e-6, (bx2 - bx1) * (by2 - by1))
+        return inter / (area_a + area_b - inter)
+
+    def _current_ema_bbox(self) -> Optional[Tuple[float, float, float, float]]:
+        if (
+            self._smooth_cx is None
+            or self._smooth_cy is None
+            or self._last_box_w <= 0.0
+            or self._smooth_height is None
+            or self._smooth_height <= 0.0
+        ):
+            return None
+        hw = self._last_box_w * 0.5
+        hh = self._smooth_height * 0.5
+        return (self._smooth_cx - hw, self._smooth_cy - hh, self._smooth_cx + hw, self._smooth_cy + hh)
+
     def _try_reid_locked(
         self,
         detections: List[Detection],
         pred_cx: float,
         pred_cy: float,
-    ) -> Optional[Detection]:
+    ) -> Tuple[Optional[Detection], str, float]:
         """Match occluded target to a new ByteTrack ID near predicted position, area, and HSV signature."""
         if self._smooth_area is None or self._smooth_area <= 0.0:
-            return None
+            return (None, "", 0.0)
 
         max_dist = max(self._last_box_w * 1.8, self.config.reid_min_distance_px)
         best: Optional[Detection] = None
         best_score = float("inf")
+        best_corr = 0.0
+        nearest_reject_reason = ""
+        nearest_reject_dist = float("inf")
 
         for det in detections:
             if det.track_id < 0:
                 continue
-            if det.cls_id not in self.config.yolo_classes:
-                continue
-            if not self._is_class_compatible(det.cls_id):
+            dist = math.hypot(det.cx - pred_cx, det.cy - pred_cy)
+            if det.cls_id not in self.config.yolo_classes or not self._is_class_compatible(det.cls_id):
+                if dist < max_dist and dist < nearest_reject_dist:
+                    nearest_reject_dist = dist
+                    nearest_reject_reason = "CLASS_MISMATCH"
                 continue
             area_ratio = det.area / self._smooth_area
             if area_ratio < 0.45 or area_ratio > 1.85:
+                if dist < max_dist and dist < nearest_reject_dist:
+                    nearest_reject_dist = dist
+                    nearest_reject_reason = "AREA_JUMP"
                 continue
-            dist = math.hypot(det.cx - pred_cx, det.cy - pred_cy)
             if dist > max_dist:
+                if dist < nearest_reject_dist:
+                    nearest_reject_dist = dist
+                    nearest_reject_reason = "DIST_JUMP"
                 continue
+            corr = 0.0
             if self._target_hist is not None and self._last_frame is not None:
                 cand_hist = self._extract_hsv_hist(
                     self._last_frame, det.x1, det.y1, det.x2, det.y2
                 )
                 corr = self._compare_hsv_hist(self._target_hist, cand_hist)
                 if corr < 0.40:
+                    if dist < nearest_reject_dist:
+                        nearest_reject_dist = dist
+                        nearest_reject_reason = "HSV_MISMATCH"
                     continue
                 score = dist * (1.5 - 0.5 * corr)
             else:
@@ -695,7 +750,8 @@ class VisionTracker:
             if score < best_score:
                 best_score = score
                 best = det
-        return best
+                best_corr = corr
+        return (best, "" if best is not None else nearest_reject_reason, best_corr)
 
     def _update_visible_locked(self, target: Detection, current_ts: float) -> None:
         if self._smooth_cx is None or self._smooth_cy is None or self._smooth_area is None:
@@ -773,7 +829,11 @@ class VisionTracker:
             )
 
             if locked_target is not None:
+                prev_box = self._current_ema_bbox()
+                raw_box = (locked_target.x1, locked_target.y1, locked_target.x2, locked_target.y2)
+                iou_val = self._compute_iou(prev_box, raw_box) if prev_box is not None else 1.0
                 self._update_visible_locked(locked_target, current_ts)
+                aspect = locked_target.width / max(1.0, locked_target.height)
                 return TrackResult(
                     detections=detections,
                     locked_target=locked_target,
@@ -783,6 +843,16 @@ class VisionTracker:
                     smooth_cy=self._smooth_cy,
                     smooth_area=self._smooth_area,
                     smooth_height=self._smooth_height,
+                    track_state="LOCKED",
+                    yolo_conf=locked_target.conf,
+                    hsv_score=1.0,
+                    iou_score=iou_val,
+                    raw_bbox=raw_box,
+                    ema_bbox=self._current_ema_bbox(),
+                    kalman_pred=(self._kalman.cx, self._kalman.cy) if self._kalman.initialized else None,
+                    target_vel_x=self._vel_x,
+                    target_vel_y=self._vel_y,
+                    bbox_aspect_ratio=aspect,
                 )
 
             if self._last_seen_ts is None:
@@ -803,10 +873,16 @@ class VisionTracker:
             else:
                 pred_cx, pred_cy = lin_cx, lin_cy
 
+            reject_reason = ""
             # Try YOLO Re-ID first (same class + HSV signature + predicted window)
             if missing_sec < self._hybrid_max_sec:
-                reid_match = self._try_reid_locked(detections, pred_cx, pred_cy)
+                reid_match, reject_reason, reid_hsv = self._try_reid_locked(
+                    detections, pred_cx, pred_cy
+                )
                 if reid_match is not None:
+                    prev_box = self._current_ema_bbox()
+                    raw_box = (reid_match.x1, reid_match.y1, reid_match.x2, reid_match.y2)
+                    iou_val = self._compute_iou(prev_box, raw_box) if prev_box is not None else 0.0
                     self.locked_track_id = reid_match.track_id
                     self._update_visible_locked(reid_match, current_ts)
                     return TrackResult(
@@ -820,6 +896,16 @@ class VisionTracker:
                         smooth_height=self._smooth_height,
                         is_coasting=False,
                         reacquired=True,
+                        track_state="LOCKED",
+                        yolo_conf=reid_match.conf,
+                        hsv_score=reid_hsv,
+                        iou_score=iou_val,
+                        raw_bbox=raw_box,
+                        ema_bbox=self._current_ema_bbox(),
+                        kalman_pred=(pred_cx, pred_cy),
+                        target_vel_x=self._vel_x,
+                        target_vel_y=self._vel_y,
+                        bbox_aspect_ratio=reid_match.width / max(1.0, reid_match.height),
                     )
 
             # Hybrid visual appearance lock (75% core tracker + HSV check) when YOLO confidence drops
@@ -887,6 +973,11 @@ class VisionTracker:
                     locked_target=None,
                     target_lost=True,
                     missing_duration_sec=missing_sec,
+                    track_state="LOST",
+                    kalman_pred=(pred_cx, pred_cy),
+                    target_vel_x=self._vel_x,
+                    target_vel_y=self._vel_y,
+                    reject_reason=reject_reason,
                 )
 
             return TrackResult(
@@ -898,4 +989,10 @@ class VisionTracker:
                 smooth_cy=pred_cy,
                 smooth_area=self._smooth_area,
                 is_coasting=True,
+                track_state="KALMAN_COAST",
+                ema_bbox=self._current_ema_bbox(),
+                kalman_pred=(pred_cx, pred_cy),
+                target_vel_x=self._vel_x,
+                target_vel_y=self._vel_y,
+                reject_reason=reject_reason,
             )

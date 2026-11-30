@@ -82,3 +82,15 @@ class AppConfig:
     )
     joystick_outer_ring_height_ratio: float = 0.185
     joystick_max_drag_height_ratio: float = 0.165
+
+    # Forensic Black Box & DualSense Bookmark
+    blackbox_enabled: bool = True
+    blackbox_logs_dir: str = "logs"
+    blackbox_flush_interval_sec: float = 2.0
+    blackbox_ring_pre_sec: float = 10.0
+    blackbox_ring_post_sec: float = 2.0
+    blackbox_frame_width: int = 480
+    blackbox_frame_height: int = 270
+    blackbox_jpeg_quality: int = 75
+    dualsense_triangle_button: int = 3
+    dualsense_bookmark_debounce_sec: float = 0.5

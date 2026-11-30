@@ -1013,5 +1013,152 @@ class TestCrossPlatformHelpers(unittest.TestCase):
                 os.environ["SDL_VIDEODRIVER"] = orig_sdl
 
 
+class TestBlackBoxRecorder(unittest.TestCase):
+    def test_session_creates_meta_telemetry_csv_and_flight_report(self) -> None:
+        import csv
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        import numpy as np
+        from core.blackbox import BlackBoxRecorder, BlackBoxSample
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig(blackbox_flush_interval_sec=0.05, blackbox_ring_post_sec=0.05)
+            bb = BlackBoxRecorder(cfg, base_dir=Path(tmpdir))
+            session_dir = bb.start_session({"profile": "BALANCED", "flight_mode": "FOLLOW"})
+            self.assertIsNotNone(session_dir)
+            assert session_dir is not None
+            self.assertTrue((session_dir / "session_meta.json").exists())
+
+            frame = types.SimpleNamespace(size=1, tobytes=lambda: b"FAKEJPG")
+            for i in range(5):
+                bb.submit_sample(
+                    BlackBoxSample(
+                        timestamp_ms=1700000000000 + i * 33,
+                        dt_ms=33.3,
+                        frame_age_ms=12.0,
+                        yolo_inf_ms=8.5,
+                        adb_write_ms=1.2,
+                        dropped_frames=0,
+                        track_state="LOCKED",
+                        target_class="car",
+                        yolo_conf=0.88,
+                        ema_bbox=(100.0, 100.0, 220.0, 200.0),
+                        flight_mode="FOLLOW",
+                        post_slew_roll=15.0,
+                    ),
+                    frame,
+                )
+            time.sleep(0.15)
+            report_path = bb.stop_session()
+            self.assertIsNotNone(report_path)
+            assert report_path is not None
+            self.assertTrue(report_path.exists())
+            meta = json.loads((session_dir / "session_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["profile"], "BALANCED")
+
+            with open(session_dir / "telemetry.csv", "r", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(rows[0], BlackBoxRecorder.CSV_HEADERS)
+            self.assertEqual(len(rows), 6)  # header + 5 samples
+            report_text = report_path.read_text(encoding="utf-8")
+            self.assertIn("Uçuş Adli Raporu", report_text)
+
+    def test_manual_bookmark_and_auto_incidents_write_ring_buffer(self) -> None:
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        import numpy as np
+        from core.blackbox import BlackBoxRecorder, BlackBoxSample
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig(blackbox_flush_interval_sec=0.05, blackbox_ring_post_sec=0.05)
+            bb = BlackBoxRecorder(cfg, base_dir=Path(tmpdir))
+            session_dir = bb.start_session({"profile": "DYNAMIC"})
+            assert session_dir is not None
+
+            frame = types.SimpleNamespace(size=1, tobytes=lambda: b"FAKEJPG")
+            base_ts = 1700000000000
+            for i in range(4):
+                bb.submit_sample(
+                    BlackBoxSample(
+                        timestamp_ms=base_ts + i * 33,
+                        dt_ms=33.0,
+                        frame_age_ms=400.0 if i == 2 else 10.0,
+                        yolo_inf_ms=9.0,
+                        adb_write_ms=1.0,
+                        dropped_frames=0,
+                        track_state="LOCKED" if i < 3 else "LOST",
+                        cmd_jerk=60.0 if i == 1 else 1.0,
+                        reject_reason="AREA_JUMP" if i == 1 else "",
+                    ),
+                    frame,
+                )
+            bb.trigger_incident("MANUAL_BOOKMARK", "DualSense Ucgen")
+            time.sleep(0.25)
+            bb.stop_session()
+
+            incident_dirs = list((session_dir / "incidents").iterdir())
+            names = [p.name for p in incident_dirs]
+            self.assertTrue(any("MANUAL_BOOKMARK" in n for n in names))
+            self.assertTrue(any("FRAME_FREEZE" in n for n in names))
+            self.assertTrue(any("HIGH_JERK" in n for n in names))
+            self.assertTrue(any("JUMP_REJECTED" in n for n in names))
+            self.assertTrue(any("TRACK_LOST" in n for n in names))
+            for inc_dir in incident_dirs:
+                self.assertTrue((inc_dir / "incident.json").exists())
+                meta = json.loads((inc_dir / "incident.json").read_text(encoding="utf-8"))
+                self.assertGreaterEqual(meta["total_frames"], 1)
+
+    def test_dualsense_triangle_bookmark_500ms_debounce(self) -> None:
+        guard = DualSenseGuard(triangle_button_index=3, bookmark_debounce_sec=0.5)
+        self.assertTrue(guard.process_bookmark_button(True, now=10.0))
+        self.assertTrue(guard.consume_bookmark_event())
+        self.assertFalse(guard.consume_bookmark_event())
+        # Release and re-press within 500 ms -> debounced
+        self.assertFalse(guard.process_bookmark_button(False, now=10.1))
+        self.assertFalse(guard.process_bookmark_button(True, now=10.2))
+        self.assertFalse(guard.consume_bookmark_event())
+        # Release and re-press after >= 500 ms -> triggers again
+        self.assertFalse(guard.process_bookmark_button(False, now=10.4))
+        self.assertTrue(guard.process_bookmark_button(True, now=10.6))
+        self.assertTrue(guard.consume_bookmark_event())
+
+    def test_vision_tracker_reject_reason_and_pd_diagnostics(self) -> None:
+        from core.vision_tracker import Detection, VisionTracker
+
+        tracker = VisionTracker(AppConfig(), load_model=False)
+        det = Detection(track_id=1, cls_id=2, label="car", conf=0.9, x1=100, y1=100, x2=200, y2=200)
+        res1 = tracker.evaluate_detections([det], now=1.0)
+        tracker.select_target_at(150, 150, [det])
+        res1 = tracker.evaluate_detections([det], now=1.05)
+        self.assertEqual(res1.track_state, "LOCKED")
+        self.assertGreater(res1.iou_score, 0.9)
+
+        # Next frame: original track missing, candidate has 5x area -> AREA_JUMP reject_reason
+        big_det = Detection(track_id=99, cls_id=2, label="car", conf=0.9, x1=50, y1=50, x2=350, y2=350)
+        res2 = tracker.evaluate_detections([big_det], now=1.2)
+        self.assertEqual(res2.track_state, "KALMAN_COAST")
+        self.assertEqual(res2.reject_reason, "AREA_JUMP")
+
+        pd = PDController(AppConfig())
+        out = pd.compute(
+            target_cx=900.0,
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=960.0,
+            joy_cy=540.0,
+            dt=0.033,
+            left_joy_cx=320.0,
+            left_joy_cy=540.0,
+        )
+        self.assertNotEqual(out.p_roll, 0.0)
+        self.assertGreater(out.yaw_pitch_suppress, 0.0)
+        self.assertEqual(out.post_slew_roll, out.roll_offset)
+
+
 if __name__ == "__main__":
     unittest.main()
