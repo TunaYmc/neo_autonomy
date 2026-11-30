@@ -96,11 +96,14 @@ class ADBBridge:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=2.0,
+                timeout=5.0,
                 check=False,
                 creationflags=_win_no_window_flags(),
             )
-        except (FileNotFoundError, subprocess.SubprocessError):
+        except FileNotFoundError:
+            return "none"
+        except subprocess.SubprocessError as exc:
+            print(f"[ADB-ERR] `adb devices` hatasi: {exc}")
             return "none"
 
         lines = res.stdout.strip().splitlines()[1:]

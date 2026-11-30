@@ -189,6 +189,7 @@ class HealthPollWorker:
         self._frame_h = 0
         self._adb_probed = False
         self._rot_poll_counter = 0
+        self._last_logged_dev_state: Optional[str] = None
 
         self._latest_status: Tuple[bool, bool, bool, bool, str, bool] = (
             False,
@@ -248,10 +249,23 @@ class HealthPollWorker:
                 phone_ok = False
             else:
                 dev_state = self._adb.get_device_state()
+                if dev_state != self._last_logged_dev_state:
+                    self._last_logged_dev_state = dev_state
+                    print(f"[ADB] Cihaz durumu: {dev_state}")
                 phone_ok = dev_state == "device"
                 if not phone_ok:
                     self._adb_probed = False
                 elif phone_ok:
+                    # Publish phone_ok immediately so scrcpy starts without waiting for ADB control bridge
+                    with self._lock:
+                        self._latest_status = (
+                            True,
+                            self._dualsense.is_connected(),
+                            False,
+                            self._health.is_landscape(fw, fh),
+                            self._tracker.device,
+                            self._adb.supports_dual_touch,
+                        )
                     if not self._adb_probed:
                         self._adb.query_screen_size()
                         self._adb.query_screen_rotation()
