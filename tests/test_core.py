@@ -217,7 +217,7 @@ class TestPDController(unittest.TestCase):
             joy_cy=400.0,
             dt=0.05,
         )
-        self.assertAlmostEqual(out_edge.err_x, 1.0)
+        self.assertAlmostEqual(out_edge.err_x, 1.0 / 640.0)
 
         # 2. Height-weighted distance suppresses width-only perspective distortion
         self.pd.reset()

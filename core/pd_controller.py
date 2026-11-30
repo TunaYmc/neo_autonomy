@@ -157,9 +157,12 @@ class PDController:
     def _apply_slew_limit(
         self, target: float, prev: float, dt: float, radius: Optional[int] = None
     ) -> float:
-        """Limit stick position change per frame to prevent jerky jumps."""
+        """Asymmetric slew-rate limiter: smooth acceleration, 3.5x faster braking/reversal."""
         eff_radius = self.right_max_radius if radius is None else radius
         max_delta = eff_radius * self.max_stick_speed_pct_per_sec * dt
+        is_braking_or_reversing = (abs(target) < abs(prev)) or ((target * prev) < 0.0)
+        if is_braking_or_reversing:
+            max_delta *= 3.5
         delta = target - prev
         if abs(delta) <= max_delta:
             return target
@@ -206,10 +209,11 @@ class PDController:
         right_max_offset = self.right_max_radius * self.speed_limit_pct
         left_max_offset = self.left_max_radius * self.speed_limit_pct
 
-        # --- Horizontal Error (err_x normalized to 1280px reference width) ---
-        width_scale = 1280.0 / max(1.0, float(frame_width))
-        raw_err_x = (target_cx - (frame_width / 2.0)) * width_scale
-        err_x = self._soft_deadzone(raw_err_x, self.deadzone_x_px)
+        # --- Horizontal Error (normalized [-1.0, 1.0] relative to half frame width) ---
+        half_w = max(1.0, float(frame_width) * 0.5)
+        raw_err_x_norm = max(-1.0, min(1.0, (target_cx - half_w) / half_w))
+        deadzone_x_norm = self.deadzone_x_px / 640.0
+        err_x = self._soft_deadzone(raw_err_x_norm, deadzone_x_norm)
         raw_d_err_x = 0.0 if self._prev_err_x is None else (err_x - self._prev_err_x) / safe_dt
         self._filt_d_err_x = (0.35 * raw_d_err_x) + (0.65 * self._filt_d_err_x)
         d_err_x = self._filt_d_err_x
@@ -263,8 +267,8 @@ class PDController:
             yaw_ff = -self.config.circle_feedforward_yaw_gain * (
                 roll_offset / max(1.0, float(self.right_max_radius))
             ) * float(self.left_max_radius)
-            p_yaw = self.kp_yaw * err_x
-            d_yaw = self.kd_yaw * d_err_x
+            p_yaw = self.kp_yaw * err_x * left_max_offset
+            d_yaw = self.kd_yaw * d_err_x * left_max_offset
             pre_expo_yaw = yaw_ff + p_yaw + d_yaw
             yaw_pd = self._apply_expo(p_yaw + d_yaw, left_max_offset)
             yaw_target = self._clamp(yaw_ff + yaw_pd, left_max_offset)
@@ -284,8 +288,8 @@ class PDController:
             left_touch_x = int(round(left_joy_cx + yaw_offset))
             left_touch_y = int(round(left_joy_cy + throttle_offset))
         else:
-            p_roll = self.kp_roll * err_x
-            d_roll = self.kd_roll * d_err_x
+            p_roll = self.kp_roll * err_x * right_max_offset
+            d_roll = self.kd_roll * d_err_x * right_max_offset
             roll_raw = p_roll + d_roll
             pre_expo_roll = roll_raw
             roll_expo = self._apply_expo(roll_raw, right_max_offset)
@@ -295,8 +299,8 @@ class PDController:
             self._prev_roll_offset = roll_offset
 
             if left_joy_cx is not None and left_joy_cy is not None:
-                p_yaw = self.kp_yaw * err_x
-                d_yaw = self.kd_yaw * d_err_x
+                p_yaw = self.kp_yaw * err_x * left_max_offset
+                d_yaw = self.kd_yaw * d_err_x * left_max_offset
                 yaw_raw = p_yaw + d_yaw
                 pre_expo_yaw = yaw_raw
                 yaw_expo = self._apply_expo(yaw_raw, left_max_offset)

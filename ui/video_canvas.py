@@ -366,6 +366,7 @@ class VideoCanvas(QWidget):
             self._draw_quick_connect_card(painter)
         else:
             self._draw_rect = self._compute_draw_rect()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawImage(self._draw_rect, self._qimage)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             self._draw_minimal_reticles(painter)

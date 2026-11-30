@@ -358,8 +358,8 @@ class ScrcpyManager:
                 "--window-borderless",
                 "--window-x=0",
                 "--window-y=0",
-                "--window-width=960",
-                "--window-height=432",
+                "--window-width=1280",
+                "--window-height=576",
             ]
         return self._spawn_scrcpy(cmd)
 

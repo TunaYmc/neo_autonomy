@@ -29,12 +29,12 @@ class AppConfig:
     ema_alpha_area: float = 0.12
 
     # --- PD Controller & Cinematic Smoothing Defaults (Balanced / Dengeli) ---
-    kp_roll: float = 0.36
-    kd_roll: float = 0.08
+    kp_roll: float = 1.25
+    kd_roll: float = 0.28
     kp_pitch: float = 220.0
     kd_pitch: float = 48.0
-    kp_yaw: float = 0.35
-    kd_yaw: float = 0.08
+    kp_yaw: float = 1.20
+    kd_yaw: float = 0.28
     deadzone_x_px: float = 18.0
     deadzone_area_ratio: float = 0.15
     backward_pitch_gain_scale: float = 0.65

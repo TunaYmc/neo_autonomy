@@ -780,21 +780,35 @@ class MainWindow(QMainWindow):
                             else None
                         )
                     )
-                    pd_out = self.pd.compute(
-                        target_cx=target_cx,
-                        current_area=target_area_now,
-                        target_area=self.tracker.target_area,
-                        frame_width=fw,
-                        joy_cx=jcx,
-                        joy_cy=jcy,
-                        dt=dt,
-                        left_joy_cx=ljcx,
-                        left_joy_cy=ljcy,
-                        user_lx=lx,
-                        user_ly=ly,
-                        current_height=target_height_now,
-                        target_height=self.tracker.target_height,
-                    )
+                    if track_res.is_coasting:
+                        # Safe hover in KALMAN_COAST: lock pitch & roll to 0.0
+                        pd_out = PDOutput(
+                            touch_x=int(round(jcx)),
+                            touch_y=int(round(jcy)),
+                            roll_offset=0.0,
+                            pitch_offset=0.0,
+                            err_x=0.0,
+                            norm_area_err=0.0,
+                            left_touch_x=int(round(ljcx)) if ljcx is not None else None,
+                            left_touch_y=int(round(ljcy)) if ljcy is not None else None,
+                            yaw_offset=0.0,
+                        )
+                    else:
+                        pd_out = self.pd.compute(
+                            target_cx=target_cx,
+                            current_area=target_area_now,
+                            target_area=self.tracker.target_area,
+                            frame_width=fw,
+                            joy_cx=jcx,
+                            joy_cy=jcy,
+                            dt=dt,
+                            left_joy_cx=ljcx,
+                            left_joy_cy=ljcy,
+                            user_lx=lx,
+                            user_ly=ly,
+                            current_height=target_height_now,
+                            target_height=self.tracker.target_height,
+                        )
                     if not demo_mode:
                         right_xy = self._clamp_frame_touch(
                             pd_out.touch_x, pd_out.touch_y, fw, fh
@@ -1168,19 +1182,21 @@ class MainWindow(QMainWindow):
         self.pd.set_orbit_speed(speed_pct)
 
     def _on_flight_profile_changed(self, profile: str, save: bool = True) -> None:
-        # (kp_roll, expo, kd_scale, kp_pitch, alpha_pos, alpha_area, slew_rate)
+        # (kp_roll, kp_yaw, expo, kd_scale, kp_pitch, alpha_pos, alpha_area, slew_rate)
         presets = {
-            "CINEMATIC": (0.24, 0.70, 1.15, 180.0, 0.20, 0.10, 0.65),
-            "BALANCED": (0.36, 0.55, 1.00, 220.0, 0.25, 0.12, 0.80),
-            "DYNAMIC": (0.52, 0.25, 0.85, 270.0, 0.45, 0.25, 1.40),
+            "CINEMATIC": (0.95, 0.90, 0.70, 1.15, 180.0, 0.20, 0.10, 0.65),
+            "BALANCED": (1.25, 1.20, 0.55, 1.00, 220.0, 0.25, 0.12, 0.80),
+            "DYNAMIC": (1.60, 1.55, 0.25, 0.85, 270.0, 0.45, 0.25, 1.40),
         }
-        kp_r, expo, kd_s, kp_p, a_pos, a_area, slew = presets.get(
+        kp_r, kp_y, expo, kd_s, kp_p, a_pos, a_area, slew = presets.get(
             profile, presets["BALANCED"]
         )
         self._flight_profile = profile
         self.pd.kp_roll = kp_r
+        self.pd.kp_yaw = kp_y
         self.pd.kp_pitch = kp_p
         self.pd.kd_roll = self.config.kd_roll * kd_s
+        self.pd.kd_yaw = self.config.kd_yaw * kd_s
         self.pd.kd_pitch = self.config.kd_pitch * kd_s
         self.pd.set_expo_factor(expo)
         self.pd.set_slew_rate(slew)

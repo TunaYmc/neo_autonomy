@@ -623,7 +623,7 @@ class BlackBoxRecorder:
             sign = 1 if value > 0 else -1
             if not history or history[-1][1] != sign:
                 history.append((now_mono, sign))
-        while history and (now_mono - history[0][0]) > 1.5:
+        while history and (now_mono - history[0][0]) > 3.0:
             history.popleft()
         # 4 alternating entries = 3 sign reversals
         return len(history) >= 4
