@@ -1,77 +1,90 @@
-# DJI Neo 1 — Akıllı Uçuş Rehberi ve Otonom Takip Komuta Merkezi (`neo_autonomy`)
+# DJI Neo — Otonom Takip Komuta Merkezi (`neo_autonomy`)
 
-**DJI Neo 1** dronunu **macOS (Apple Silicon `mps`)** veya **Windows 10/11 (`cuda` / `cpu`)** üzerinden **Nothing Phone 3** ve **Sony DualSense** ile otonom araç takibine (`FOLLOW`, `CIRCLE` ve `MANUAL` modları) geçiren masaüstü komuta merkezidir.
+**DJI Neo** dronunu **macOS**, **Windows** veya **Linux** üzerinden, **DJI Fly** uygulaması kurulu ve **USB Hata Ayıklama (USB Debugging)** açık **herhangi bir Android telefon** ile otonom takibe (`FOLLOW`, `CIRCLE`, `MANUAL` modları) geçiren 60 FPS masaüstü komuta merkezidir. Kontrol ve acil müdahale için **Sony DualSense**, standart gamepad veya **klavye/fare** kullanılabilir.
 
-> **Önemli Not:** İlk çalıştırmada `ultralytics` kütüphanesi `yolov8n.pt` model ağırlığını (~6 MB) internetten otomatik olarak indirecektir. İlk açılışı internet bağlantısı varken yapın; sonrasında sahada tamamen çevrimdışı çalışır.
+> **Not:** İlk çalıştırmada `ultralytics` kütüphanesi `yolov8n.pt` model ağırlığını (~6 MB) otomatik indirir. İlk açılışı internet bağlantısı varken yapmanız yeterlidir; sonrasında tamamen çevrimdışı çalışır.
 
 ---
 
-## 1. macOS (Apple Silicon) Kurulumu
+## Teknoloji Yığını ve Mimari
 
-Terminal'i açın ve aşağıdaki komutları çalıştırın:
+| Bileşen | Dosya / Modül | Sorumluluk |
+|---|---|---|
+| **Arayüz & 60 Hz Döngü** | `PySide6` ([main_window.py](ui/main_window.py), [video_canvas.py](ui/video_canvas.py)) | `16 ms` `PreciseTimer`, `Format_BGR888` zero-copy video çizimi, Bento kontrol paneli ve HUD |
+| **Asenkron Ekran Yakalama** | `scrcpy` + `CaptureWorker` ([scrcpy_manager.py](core/scrcpy_manager.py)) | 60 FPS canlı `scrcpy` akışını arka plan thread'inde yakalar (UI thread'ini bloklamaz) |
+| **Görüntü Takibi** | `YOLOv8n` + `ByteTrack` + `PyTorch` (`MPS`/`CUDA`/`CPU`) ([vision_tracker.py](core/vision_tracker.py)) | `InferenceWorker` üzerinde nesne tespiti, 2D Kalman + üstel hız tahminli *Target Coasting*, HSV + CSRT görsel Re-ID |
+| **Uçuş Kontrolcüsü** | `PDController` ([pd_controller.py](core/pd_controller.py)) | `dt` tabanlı PD kontrol, *Cubic Expo*, *Slew-Rate Limiter*, *Yaw-Pitch Decoupling* ve `CIRCLE` yörünge rampası |
+| **Dokunmatik Enjeksiyon** | `ADBBridge` ([adb_bridge.py](core/adb_bridge.py)) | `scrcpy-server` kontrol soketi üzerinden 2 parmak (Sol + Sağ sanal joystick) dokunma iletimi |
+| **Gamepad & Güvenlik** | `DualSenseGuard`, `HealthGuard` ([dualsense_guard.py](core/dualsense_guard.py), [health_guard.py](core/health_guard.py)) | Sağ çubuk anlık override, Üçgen tuşu ile olay kaydı, kare donması ve yönelim denetimi |
+| **Adli Kara Kutu** | `BlackBoxRecorder` ([blackbox.py](core/blackbox.py)) | Lock-free `SimpleQueue`, 2 sn toplu `telemetry.csv`, 10 sn RAM ring-buffer (`incidents/`), `session_meta.json` ve `flight_report.md` |
+
+---
+
+## İlk Kurulum
+
+### 1. Sistem Bağımlılıkları (`scrcpy` ve `adb`)
+- **macOS (Homebrew):**
+  ```bash
+  brew install scrcpy android-platform-tools
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  winget install Genymobile.scrcpy
+  ```
+- **Linux (Ubuntu / Debian):**
+  ```bash
+  sudo apt install scrcpy android-tools-adb
+  ```
+
+### 2. Python Ortamı
+```bash
+git clone https://github.com/TunaYmc/neo_autonomy.git
+cd neo_autonomy
+python3 -m venv venv
+```
+
+- **macOS / Linux:**
+  ```bash
+  source venv/bin/activate
+  pip install --upgrade pip && pip install -r requirements.txt
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  .\venv\Scripts\Activate.ps1
+  python -m pip install --upgrade pip
+  pip install -r requirements.txt
+  ```
+
+*(NVIDIA GPU'lu Windows/Linux sistemlerde CUDA hızlandırması için `torch`'un CUDA uyumlu sürümünü kurabilirsiniz; Apple Silicon'da `MPS` otomatik seçilir.)*
+
+---
+
+## Günlük Çalıştırma Rehberi
+
+Kurulumu tamamladıktan sonra her kullanımda yalnızca şu adımları izleyin:
+
+1. Android telefonunuzda **USB Hata Ayıklama**'yı açık tutun, USB kablosuyla bilgisayara bağlayın ve **DJI Fly** uygulamasını açın. *(Telefon olmadan test için arayüzdeki **Demo Video** butonunu kullanabilirsiniz.)*
+2. Sanal ortamı aktif edip uygulamayı başlatın:
+   - **macOS / Linux:**
+     ```bash
+     cd neo_autonomy && source venv/bin/activate && python main.py
+     ```
+   - **Windows (PowerShell):**
+     ```powershell
+     cd neo_autonomy; .\venv\Scripts\Activate.ps1; python main.py
+     ```
+
+### Kısayollar ve Kontroller
+- **Kalibrasyon:** Ekrandaki Sol/Sağ sanal joystick merkezlerine tıklayın ve çapı DJI Fly joystickleriyle eşleyin (`calibration_profile.json` otomatik kaydedilir).
+- **Hedef Seçimi:** Görüntüde takip edilecek nesneye tıklayın veya kutu çizin.
+- **`SPACE`:** Otonom takibi başlatır / durdurur.
+- **`ESC`:** Acil hover (tüm sanal dokunmaları bırakır).
+- **Gamepad / DualSense:** Sağ çubuğa dokunduğunuz anda kontrol `MANUAL` moda geçer; **Üçgen** tuşu son 10 sn + sonraki 2 sn HUD görüntüsünü `logs/flight_*/incidents/` altına kaydeder.
+
+---
+
+## Testleri Çalıştırma
 
 ```bash
-# 1. Sistem bağımlılıklarını (scrcpy ve adb) kurun
-brew install scrcpy android-platform-tools
-
-# 2. Proje klasörüne girin
-cd neo_autonomy
-
-# 3. Python sanal ortamı oluşturun ve etkinleştirin
-python3 -m venv venv
-source venv/bin/activate
-
-# 4. Gerekli Python paketlerini yükleyin
-pip install --upgrade pip
-pip install -r requirements.txt
-
-# 5. Uygulamayı başlatın
-python main.py
+python3 -m unittest discover -s tests -v
 ```
-
----
-
-## 2. Windows 10 / 11 (PowerShell) Kurulumu
-
-PowerShell'i açın ve aşağıdaki komutları çalıştırın:
-
-```powershell
-# 1. Sistem bağımlılıklarını (scrcpy + adb dahil) kurun
-winget install Genymobile.scrcpy
-# (Alternatif olarak scrcpy klasörünü indirip içindeki adb.exe ve scrcpy.exe yolunu PATH'e ekleyin)
-
-# 2. Proje klasörüne girin
-cd neo_autonomy
-
-# 3. Python sanal ortamı oluşturun ve etkinleştirin
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-
-# 4. Gerekli Python paketlerini yükleyin
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-
-# 5. Uygulamayı başlatın
-python main.py
-```
-
-*(NVIDIA GPU'lu Windows sistemlerde CUDA hızlandırması için `torch` paketinin CUDA uyumlu sürümünü kurabilirsiniz; aksi halde sistem otomatik `CPU` ile devam eder.)*
-
----
-
-## 3. Nothing Phone 3 Hazırlığı
-
-1. **Ayarlar → Telefon Hakkında** bölümüne girin ve **Derleme Numarası** üzerine 7 kez dokunarak *Geliştirici Seçenekleri*'ni açın.
-2. **Ayarlar → Sistem → Geliştirici Seçenekleri** altında:
-   - **USB Hata Ayıklama (USB Debugging)** seçeneğini açın.
-   - **Uyanık Kal (Stay Awake)** seçeneğini açın (şarjdayken ekran kapanmaz).
-3. Telefonu USB-C kablosu ile bilgisayara bağlayın ve ekranda çıkan **"USB Hata Ayıklamaya İzin Ver"** penceresinde *"Bu bilgisayardan her zaman izin ver"* kutusunu işaretleyip **İzin Ver**'e dokunun.
-
----
-
-## 4. Saha Kullanım Akışı
-
-1. **Adım 1 — Bağlantı:** Nothing Phone 3'ü USB-C ile, DualSense'i Bluetooth veya USB ile bağlayın. *(Telefon bağlı değilken test için üst çubuktaki **Demo Video (.mp4)** butonunu kullanabilirsiniz.)*
-2. **Adım 2 — Kalibrasyon:** Video üzerinde Sol/Sağ sanal joystick merkezlerine tıklayın ve fare tekerleği (veya sağ paneldeki `-/+` butonları) ile daire çapını (`40px - 220px`) DJI Fly joystickleriyle eşleyin. Kalibrasyon `calibration_profile.json` dosyasına kaydedilir.
-3. **Adım 3 — Hedef Kilidi:** DualSense ile dronu 3-4 metre yüksekliğe kaldırın, ardından ekranda takip edilecek arabanın üzerine tıklayın.
-4. **Adım 4 — Otonom Takip (`Follow` / `Circle`):** `SPACE` tuşuna basın. DualSense çubuklarına dokunduğunuz anda kontrol 0 ms gecikmeyle size geçer; `ESC` acil hover tetikler.
