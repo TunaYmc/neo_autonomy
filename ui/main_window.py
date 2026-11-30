@@ -480,6 +480,11 @@ class MainWindow(QMainWindow):
 
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_tracking)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.emergency_stop)
+        QShortcut(
+            QKeySequence(Qt.Key.Key_G),
+            self,
+            lambda: self._trigger_manual_bookmark("Klavye G tusu"),
+        )
 
     # ------------------------------------------------------------------
     # Persistent Calibration Profile (calibration_profile.json)
@@ -696,15 +701,7 @@ class MainWindow(QMainWindow):
         if self.dualsense.consume_override_event():
             self._on_dualsense_override()
         if self.dualsense.consume_bookmark_event():
-            if self.blackbox.is_active:
-                self.blackbox.trigger_incident("MANUAL_BOOKMARK", "DualSense Ucgen tusu")
-                self.wizard.set_alert(
-                    Alert(
-                        severity="info",
-                        title="KARA KUTU KAYDEDİLDİ",
-                        instruction="DualSense Üçgen tuşu: son 10 sn + sonraki 2 sn incidents/ klasörüne kaydediliyor.",
-                    )
-                )
+            self._trigger_manual_bookmark("DualSense Ucgen tusu")
 
         demo_mode = self.scrcpy.is_demo_mode
         if demo_mode:
@@ -1199,6 +1196,18 @@ class MainWindow(QMainWindow):
         self._max_speed_pct = pct
         self.pd.set_speed_limit(pct / 100.0)
         self._save_calibration_profile()
+
+    def _trigger_manual_bookmark(self, source: str = "DualSense Ucgen tusu") -> None:
+        if not self.blackbox.is_active:
+            return
+        self.blackbox.trigger_incident("MANUAL_BOOKMARK", source)
+        self.wizard.set_alert(
+            Alert(
+                severity="info",
+                title="KARA KUTU KAYDEDİLDİ",
+                instruction=f"{source}: son 10 sn + sonraki 2 sn incidents/ klasörüne kaydediliyor.",
+            )
+        )
 
     def _toggle_tracking(self) -> None:
         if self._step != 4 or self._flight_mode == "MANUAL":
