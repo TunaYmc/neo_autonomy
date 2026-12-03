@@ -27,6 +27,7 @@ class DualSenseGuard:
         poll_hz: int = 100,  # kept for signature compatibility
         triangle_button_index: int = 3,
         bookmark_debounce_sec: float = 0.5,
+        estop_button_index: int = 1,
     ) -> None:
         self._on_override = on_override_triggered
         self._on_manual_sticks = on_manual_sticks
@@ -34,6 +35,8 @@ class DualSenseGuard:
         self.manual_deadzone = manual_deadzone
         self.triangle_button_index = triangle_button_index
         self.bookmark_debounce_sec = bookmark_debounce_sec
+        # SDL2 DualSense mapping: 0=Cross/A, 1=Circle/B, 2=Square/X, 3=Triangle/Y
+        self.estop_button_index = estop_button_index
 
         self.joystick: Optional[pygame.joystick.JoystickType] = None
         self._connected: bool = False
@@ -42,6 +45,9 @@ class DualSenseGuard:
         self._bookmark_pending: bool = False
         self._prev_triangle_pressed: bool = False
         self._last_bookmark_ts: float = 0.0
+        self._estop_pending: bool = False
+        self._prev_estop_pressed: bool = False
+        self._disconnect_pending: bool = False
         self._autonomous_active: bool = False
         self._manual_was_active: bool = False
         self._latest_axes: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
@@ -121,6 +127,30 @@ class DualSenseGuard:
                 return True
             return False
 
+    def process_estop_button(self, pressed: bool) -> bool:
+        """Detect rising-edge E-Stop button press (Circle/B)."""
+        triggered = False
+        if pressed and not self._prev_estop_pressed:
+            with self._lock:
+                self._estop_pending = True
+            triggered = True
+        self._prev_estop_pressed = pressed
+        return triggered
+
+    def consume_estop_event(self) -> bool:
+        with self._lock:
+            if self._estop_pending:
+                self._estop_pending = False
+                return True
+            return False
+
+    def consume_disconnect_event(self) -> bool:
+        with self._lock:
+            if self._disconnect_pending:
+                self._disconnect_pending = False
+                return True
+            return False
+
     @staticmethod
     def apply_manual_deadzone(value: float, deadzone: float = 0.10) -> float:
         """Return 0.0 inside deadzone, otherwise pass normalized [-1.0, 1.0] value."""
@@ -165,12 +195,16 @@ class DualSenseGuard:
             count = pygame.joystick.get_count()
             if count == 0:
                 if self._connected or self._manual_was_active:
+                    was_connected = self._connected
                     with self._lock:
                         self._connected = False
                         self._latest_axes = (0.0, 0.0, 0.0, 0.0)
                         self._latest_manual_active = False
+                        if was_connected:
+                            self._disconnect_pending = True
                     self.joystick = None
                     self._override_latched = False
+                    self._prev_estop_pressed = False
                     if self._manual_was_active:
                         self._manual_was_active = False
                         if self._on_manual_sticks is not None:
@@ -208,9 +242,16 @@ class DualSenseGuard:
                         if self.triangle_button_index < num_btns
                         else False
                     )
+                    estop_pressed = (
+                        bool(self.joystick.get_button(self.estop_button_index))
+                        if self.estop_button_index < num_btns
+                        else False
+                    )
                 except Exception:
                     tri_pressed = False
+                    estop_pressed = False
                 self.process_bookmark_button(tri_pressed)
+                self.process_estop_button(estop_pressed)
 
                 if override_fired and self._on_override is not None:
                     self._on_override()

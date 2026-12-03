@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
 
 from config import AppConfig
 
@@ -36,9 +36,22 @@ class HealthGuard:
     _cached_battery: Optional[int] = None
     _cached_battery_ts: float = 0.0
 
-    def __init__(self, config: Optional[AppConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[AppConfig] = None,
+        device_serial: Optional[str] = None,
+    ) -> None:
         self.config = config or AppConfig()
+        serial = device_serial if device_serial is not None else self.config.adb_device_serial
+        self.device_serial: Optional[str] = serial.strip() if serial else None
         self._last_frame_ts: float = time.monotonic()
+        self._screen_lock_fail_count: int = 0
+
+    @staticmethod
+    def _adb_cmd(device_serial: Optional[str], *args: str) -> List[str]:
+        if device_serial:
+            return ["adb", "-s", device_serial, *args]
+        return ["adb", *args]
 
     def mark_frame_received(self, now: Optional[float] = None) -> None:
         """Record timestamp of the latest valid video frame."""
@@ -76,11 +89,13 @@ class HealthGuard:
         return None
 
     @classmethod
-    def get_adb_surface_orientation(cls) -> Optional[int]:
+    def get_adb_surface_orientation(
+        cls, device_serial: Optional[str] = None
+    ) -> Optional[int]:
         """Query `adb shell dumpsys input` for SurfaceOrientation (0/2=Portrait, 1/3=Landscape)."""
         try:
             res = subprocess.run(
-                ["adb", "shell", "dumpsys", "input"],
+                cls._adb_cmd(device_serial, "shell", "dumpsys", "input"),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -189,11 +204,11 @@ class HealthGuard:
         )
 
     @staticmethod
-    def is_screen_locked() -> bool:
-        """Query `adb shell dumpsys power` to detect if phone screen is off/locked."""
+    def is_screen_locked(device_serial: Optional[str] = None) -> Optional[bool]:
+        """Query `adb shell dumpsys power`; return None (fail-closed) on ADB failure."""
         try:
             res = subprocess.run(
-                ["adb", "shell", "dumpsys", "power"],
+                HealthGuard._adb_cmd(device_serial, "shell", "dumpsys", "power"),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -203,9 +218,13 @@ class HealthGuard:
                 creationflags=_win_no_window_flags(),
             )
         except (FileNotFoundError, subprocess.SubprocessError):
-            return False
+            return None
 
-        out = res.stdout
+        if getattr(res, "returncode", 0) != 0:
+            return None
+        out = res.stdout or ""
+        if not out.strip():
+            return None
         if "mWakefulness=Asleep" in out or "mWakefulness=Dozing" in out:
             return True
         if "Display Power: state=OFF" in out:
@@ -215,14 +234,14 @@ class HealthGuard:
         return False
 
     @classmethod
-    def get_battery_level(cls) -> Optional[int]:
+    def get_battery_level(cls, device_serial: Optional[str] = None) -> Optional[int]:
         """Query `adb shell dumpsys battery` (cached for 15s) and return percentage (0-100)."""
         now = time.monotonic()
         if cls._cached_battery is not None and (now - cls._cached_battery_ts) < 15.0:
             return cls._cached_battery
         try:
             res = subprocess.run(
-                ["adb", "shell", "dumpsys", "battery"],
+                cls._adb_cmd(device_serial, "shell", "dumpsys", "battery"),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -289,7 +308,30 @@ class HealthGuard:
         if freeze_alert:
             return freeze_alert
 
-        if self.is_screen_locked():
+        screen_locked = (
+            self.is_screen_locked(self.device_serial)
+            if self.device_serial
+            else self.is_screen_locked()
+        )
+        if screen_locked is None:
+            self._screen_lock_fail_count += 1
+            limit = max(1, int(self.config.health_screen_lock_fail_limit))
+            if self._screen_lock_fail_count >= limit:
+                return Alert(
+                    severity="critical",
+                    title="Ekran Kilidi Doğrulanamadı!",
+                    instruction=(
+                        "ADB ekran kilidi sorgusu art arda başarısız oldu (belirsiz = kilitli sayılır). "
+                        "USB bağlantısını ve telefon ekranını kontrol edin."
+                    ),
+                )
+            return Alert(
+                severity="warning",
+                title="Ekran Kilidi Kontrolü Gecikti",
+                instruction="ADB ekran kilidi sorgusu geçici olarak yanıt vermedi.",
+            )
+        self._screen_lock_fail_count = 0
+        if screen_locked:
             return Alert(
                 severity="critical",
                 title="Telefon Ekranı Kilitli!",
@@ -304,7 +346,11 @@ class HealthGuard:
             return orient_alert
 
         if frame_w <= 0 or frame_h <= 0:
-            surf = self.get_adb_surface_orientation()
+            surf = (
+                self.get_adb_surface_orientation(self.device_serial)
+                if self.device_serial
+                else self.get_adb_surface_orientation()
+            )
             if surf in (0, 2):
                 return Alert(
                     severity="critical",
@@ -319,7 +365,11 @@ class HealthGuard:
                 instruction="scrcpy akışı henüz başlamadı.",
             )
 
-        battery = self.get_battery_level()
+        battery = (
+            self.get_battery_level(self.device_serial)
+            if self.device_serial
+            else self.get_battery_level()
+        )
         if battery is not None and battery < self.config.low_battery_pct:
             return Alert(
                 severity="warning",

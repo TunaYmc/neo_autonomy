@@ -1,7 +1,7 @@
 """Global configuration constants and tunable parameters for neo_autonomy."""
 
 from dataclasses import dataclass, field
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 @dataclass
@@ -21,6 +21,10 @@ class AppConfig:
     # COCO classes: 0=person, 1=bicycle, 2=car, 3=motorcycle, 5=bus, 7=truck, 8=boat, 56=chair
     yolo_classes: Tuple[int, ...] = (0, 1, 2, 3, 5, 7, 8, 56)
     yolo_conf_threshold: float = 0.25
+    luma_glare_threshold: float = 215.0
+    luma_shadow_threshold: float = 40.0
+    yolo_min_conf_gated: float = 0.16
+    blur_low_threshold: float = 35.0
     target_lost_timeout_sec: float = 1.20
     coasting_velocity_decay: float = 2.0
     reid_min_distance_px: float = 140.0
@@ -40,11 +44,24 @@ class AppConfig:
     backward_pitch_gain_scale: float = 0.65
     expo_factor: float = 0.55
     max_stick_speed_pct_per_sec: float = 0.80
+    max_stick_jerk_pct_per_sec2: float = 2.50
+    framing_offset_x_ratio: float = 0.0
+    framing_offset_y_ratio: float = 0.0
+    orbit_auto_lead_framing: bool = False
     follow_distance_pct_default: int = 14
     joystick_max_radius_px: int = 140
     min_joystick_radius_px: int = 10
     max_joystick_radius_px_limit: int = 500
     calibration_profile_path: str = "calibration_profile.json"
+
+    # --- Ego-Motion, Soft-Coast & Yaw-Only Search ---
+    ego_comp_enabled: bool = False
+    # SAHA TESTİNDE KALİBRE EDİLECEK
+    ego_yaw_px_per_unit: float = 280.0
+    coast_soft_taper_enabled: bool = False
+    yaw_search_enabled: bool = True
+    yaw_search_duration_sec: float = 1.6
+    yaw_search_speed_pct: float = 0.18
 
     # --- Circle (Orbit) Mode Defaults ---
     orbit_speed_pct_default: float = 0.25
@@ -63,6 +80,12 @@ class AppConfig:
     # --- DualSense Emergency Override ---
     dualsense_poll_hz: int = 100
     dualsense_deadzone: float = 0.12
+    dualsense_estop_button: int = 1
+
+    # --- ADB & UI Watchdog ---
+    adb_device_serial: Optional[str] = None
+    ui_watchdog_timeout_sec: float = 0.30
+    health_screen_lock_fail_limit: int = 3
 
     # --- HealthGuard Thresholds ---
     frame_freeze_timeout_sec: float = 0.50
@@ -88,6 +111,7 @@ class AppConfig:
     # Forensic Black Box & DualSense Bookmark
     blackbox_enabled: bool = True
     blackbox_logs_dir: str = "logs"
+    blackbox_max_queue_size: int = 180
     blackbox_flush_interval_sec: float = 2.0
     blackbox_ring_pre_sec: float = 10.0
     blackbox_ring_post_sec: float = 2.0

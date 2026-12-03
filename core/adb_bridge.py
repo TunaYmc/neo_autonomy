@@ -14,8 +14,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Deque, List, Optional, Tuple
 
 
 def _win_no_window_flags() -> int:
@@ -45,8 +46,9 @@ class ADBBridge:
     _ABS_MT_POSITION_Y = 54
     _ABS_MT_TRACKING_ID = 57
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    def __init__(self, device_serial: Optional[str] = None) -> None:
+        self._lock = threading.RLock()
+        self.device_serial: Optional[str] = device_serial.strip() if device_serial else None
         self._proc: Optional[subprocess.Popen[str]] = None
 
         # Single-touch state (FOLLOW mode via `input touchscreen motionevent`)
@@ -54,6 +56,7 @@ class ADBBridge:
         self._last_x: int = 0
         self._last_y: int = 0
         self._last_motionevent_ts: float = 0.0
+        self._single_touch_queue: Deque[str] = deque(maxlen=4)
         self._logged_first_touch: bool = False
         self._logged_no_sendevent: bool = False
 
@@ -76,6 +79,7 @@ class ADBBridge:
         self._phys_short: Optional[int] = None
         # Android display rotation: 1 = ROTATION_90, 3 = ROTATION_270 (or degrees 90/270)
         self._screen_rotation: int = 1
+        self._estop_latched: bool = False
 
         atexit.register(self.close)
 
@@ -86,8 +90,14 @@ class ADBBridge:
     def is_adb_installed() -> bool:
         return shutil.which("adb") is not None
 
+    def _adb_cmd(self, *args: str) -> List[str]:
+        """Build an `adb` command list, prepending `-s <serial>` when configured."""
+        if self.device_serial:
+            return ["adb", "-s", self.device_serial, *args]
+        return ["adb", *args]
+
     @staticmethod
-    def get_device_state() -> str:
+    def get_device_state(device_serial: Optional[str] = None) -> str:
         """Return 'device', 'unauthorized', or 'none' from `adb devices`."""
         try:
             res = subprocess.run(
@@ -111,6 +121,8 @@ class ADBBridge:
         for line in lines:
             parts = line.strip().split()
             if len(parts) >= 2:
+                if device_serial and parts[0] != device_serial:
+                    continue
                 if parts[1] == "device":
                     return "device"
                 if parts[1] == "unauthorized":
@@ -119,13 +131,13 @@ class ADBBridge:
 
     def is_device_connected(self) -> bool:
         """Return True if an authorized Android device is in 'device' state."""
-        return self.get_device_state() == "device"
+        return self.get_device_state(self.device_serial) == "device"
 
     def query_screen_size(self) -> Optional[Tuple[int, int]]:
         """Query `adb shell wm size` and store (phys_long, phys_short)."""
         try:
             res = subprocess.run(
-                ["adb", "shell", "wm", "size"],
+                self._adb_cmd("shell", "wm", "size"),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -187,12 +199,11 @@ class ADBBridge:
             return (current_dev, max_x, max_y)
         return None
 
-    @staticmethod
-    def _is_touch_device_writable(device_path: str) -> bool:
+    def _is_touch_device_writable(self, device_path: str) -> bool:
         """Check whether `adb shell` (non-root shell UID) has write access to device_path."""
         try:
             res = subprocess.run(
-                ["adb", "shell", f"test -w {shlex.quote(device_path)} && echo OK"],
+                self._adb_cmd("shell", f"test -w {shlex.quote(device_path)} && echo OK"),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -209,7 +220,7 @@ class ADBBridge:
         """Detect `/dev/input/eventX` and (abs_max_x, abs_max_y) via `getevent -pl`."""
         try:
             res = subprocess.run(
-                ["adb", "shell", "getevent", "-pl"],
+                self._adb_cmd("shell", "getevent", "-pl"),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -256,7 +267,7 @@ class ADBBridge:
         """Query `adb shell dumpsys display` to detect ROTATION_90 vs ROTATION_270."""
         try:
             res = subprocess.run(
-                ["adb", "shell", "dumpsys", "display"],
+                self._adb_cmd("shell", "dumpsys", "display"),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -388,7 +399,7 @@ class ADBBridge:
             return True
         try:
             self._proc = subprocess.Popen(
-                ["adb", "shell"],
+                self._adb_cmd("shell"),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -408,7 +419,7 @@ class ADBBridge:
             self._proc = None
             return False
 
-    def _write_cmd_locked(self, cmd: str) -> bool:
+    def _write_cmd_locked(self, cmd: str, reset_touch_flags: bool = True) -> bool:
         if not self._ensure_shell_locked():
             return False
         assert self._proc is not None and self._proc.stdin is not None
@@ -418,15 +429,32 @@ class ADBBridge:
             return True
         except (BrokenPipeError, OSError):
             self._proc = None
-            # Reset touch flags so reconnection always starts with DOWN / TRACKING_ID
-            self._touch_active = False
-            self._dual_touch_active = False
+            if reset_touch_flags:
+                # Reset touch flags so reconnection always starts with DOWN / TRACKING_ID
+                self._touch_active = False
+                self._dual_touch_active = False
             return False
 
-    def send_touch_down(self, x: int, y: int) -> bool:
+    def _enqueue_and_flush_single_touch_locked(self, cmd: str) -> bool:
+        """Keep pending single-touch commands bounded (drop oldest MOVE on backlog)."""
+        self._single_touch_queue.append(cmd)
+        ok = True
+        while self._single_touch_queue:
+            next_cmd = self._single_touch_queue.popleft()
+            if not self._write_cmd_locked(next_cmd):
+                self._single_touch_queue.clear()
+                ok = False
+                break
+        return ok
+
+    def send_touch_down(self, x: int, y: int, autonomous: bool = True) -> bool:
         """Send Android 11+ `motionevent DOWN` at physical (x, y)."""
         with self._lock:
-            ok = self._write_cmd_locked(f"input touchscreen motionevent DOWN {x} {y}\n")
+            if autonomous and self._estop_latched:
+                return False
+            ok = self._enqueue_and_flush_single_touch_locked(
+                f"input touchscreen motionevent DOWN {x} {y}\n"
+            )
             if ok:
                 self._touch_active = True
                 self._last_x = x
@@ -439,6 +467,7 @@ class ADBBridge:
         frame_y: float,
         frame_w: int = 0,
         frame_h: int = 0,
+        autonomous: bool = True,
     ) -> Tuple[bool, int, int]:
         """Scale frame coords (if frame_w/h > 0) and send DOWN or MOVE."""
         if frame_w > 0 and frame_h > 0:
@@ -447,6 +476,8 @@ class ADBBridge:
             dev_x, dev_y = int(round(frame_x)), int(round(frame_y))
 
         with self._lock:
+            if autonomous and self._estop_latched:
+                return (False, self._last_x, self._last_y)
             action = "MOVE" if self._touch_active else "DOWN"
             now = time.monotonic()
             if action == "MOVE":
@@ -455,7 +486,7 @@ class ADBBridge:
                 if (now - self._last_motionevent_ts) < 0.065:
                     return (True, self._last_x, self._last_y)
 
-            ok = self._write_cmd_locked(
+            ok = self._enqueue_and_flush_single_touch_locked(
                 f"input touchscreen motionevent {action} {dev_x} {dev_y}\n"
             )
             if ok:
@@ -593,13 +624,31 @@ class ADBBridge:
             pass
         return (str(server_path), version)
 
-    @staticmethod
-    def _drain_ctrl_sock(sock: socket.socket) -> None:
-        try:
-            while sock.recv(1024):
-                pass
-        except OSError:
-            pass
+    def _on_scrcpy_ctrl_disconnected_locked(self, reason: str = "") -> None:
+        """Single cleanup + notification path when scrcpy control socket disconnects."""
+        had_sock = self._scrcpy_ctrl_sock is not None
+        self._cleanup_scrcpy_control_locked()
+        self._dual_touch_active = False
+        if had_sock:
+            suffix = f" ({reason})" if reason else ""
+            print(f"[ADB-TOUCH] scrcpy kontrol soketi koptu{suffix}")
+
+    def _drain_ctrl_sock(self, sock: socket.socket) -> None:
+        while True:
+            try:
+                data = sock.recv(1024)
+                if not data:
+                    with self._lock:
+                        if self._scrcpy_ctrl_sock is sock:
+                            self._on_scrcpy_ctrl_disconnected_locked("EOF")
+                    return
+            except (TimeoutError, socket.timeout):
+                continue
+            except OSError as exc:
+                with self._lock:
+                    if self._scrcpy_ctrl_sock is sock:
+                        self._on_scrcpy_ctrl_disconnected_locked(str(exc))
+                return
 
     def _cleanup_scrcpy_control_locked(self) -> None:
         if self._scrcpy_ctrl_sock is not None:
@@ -611,7 +660,7 @@ class ADBBridge:
         if self._scrcpy_ctrl_port is not None:
             try:
                 subprocess.run(
-                    ["adb", "forward", "--remove", f"tcp:{self._scrcpy_ctrl_port}"],
+                    self._adb_cmd("forward", "--remove", f"tcp:{self._scrcpy_ctrl_port}"),
                     capture_output=True,
                     timeout=1.5,
                     check=False,
@@ -657,7 +706,7 @@ class ADBBridge:
         server_path, version = found
         try:
             push_res = subprocess.run(
-                ["adb", "push", server_path, "/data/local/tmp/scrcpy-ctrl-server.jar"],
+                self._adb_cmd("push", server_path, "/data/local/tmp/scrcpy-ctrl-server.jar"),
                 capture_output=True,
                 text=True,
                 timeout=5.0,
@@ -675,7 +724,7 @@ class ADBBridge:
 
             scid = f"{random.randint(1, 0x7FFFFFFF):08x}"
             fwd_res = subprocess.run(
-                ["adb", "forward", f"tcp:{port}", f"localabstract:scrcpy_{scid}"],
+                self._adb_cmd("forward", f"tcp:{port}", f"localabstract:scrcpy_{scid}"),
                 capture_output=True,
                 text=True,
                 timeout=2.0,
@@ -687,8 +736,7 @@ class ADBBridge:
                     self._scrcpy_ctrl_failed = True
                 return False
 
-            cmd = [
-                "adb",
+            cmd = self._adb_cmd(
                 "shell",
                 "CLASSPATH=/data/local/tmp/scrcpy-ctrl-server.jar",
                 "app_process",
@@ -705,7 +753,7 @@ class ADBBridge:
                 "send_frame_meta=false",
                 "send_dummy_byte=true",
                 "cleanup=true",
-            ]
+            )
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -732,6 +780,8 @@ class ADBBridge:
                     dummy = cand_sock.recv(1)
                     if len(dummy) == 1:
                         cand_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        # Keep bounded 0.4s socket timeout so sendall() never blocks release_touch()
+                        cand_sock.settimeout(0.4)
                         sock = cand_sock
                         break
                     cand_sock.close()
@@ -770,8 +820,12 @@ class ADBBridge:
         right_xy: Tuple[float, float],
         frame_w: int = 0,
         frame_h: int = 0,
+        autonomous: bool = True,
     ) -> bool:
         """Simultaneously update Slot 0 (Left Stick) and Slot 1 (Right Stick)."""
+        with self._lock:
+            if autonomous and self._estop_latched:
+                return False
         if self._touch_device is None and self._scrcpy_ctrl_sock is None:
             return False
 
@@ -793,6 +847,8 @@ class ADBBridge:
                 dev_w, dev_h = self._scrcpy_last_dims
 
             with self._lock:
+                if autonomous and self._estop_latched:
+                    return False
                 sock = self._scrcpy_ctrl_sock
                 if sock is None:
                     return False
@@ -823,9 +879,8 @@ class ADBBridge:
                         self._logged_first_touch = True
                         print(f"[ADB-TOUCH] Ilk 2-parmak dokunma gonderildi: L({lx},{ly}) R({rx},{ry})")
                     return True
-                except OSError:
-                    self._cleanup_scrcpy_control_locked()
-                    self._dual_touch_active = False
+                except OSError as exc:
+                    self._on_scrcpy_ctrl_disconnected_locked(str(exc))
                     return False
 
         if frame_w > 0 and frame_h > 0:
@@ -838,6 +893,8 @@ class ADBBridge:
             right_raw = (int(round(right_xy[0])), int(round(right_xy[1])))
 
         with self._lock:
+            if autonomous and self._estop_latched:
+                return False
             if self._touch_active:
                 self._write_cmd_locked(
                     f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n"
@@ -851,33 +908,76 @@ class ADBBridge:
                 self._dual_touch_active = True
             return ok
 
-    def release_touch(self) -> bool:
-        """Release single-touch and both multi-touch slots so the drone hovers."""
+    @property
+    def is_estop_latched(self) -> bool:
         with self._lock:
+            return self._estop_latched
+
+    def clear_estop_latch(self) -> None:
+        """Clear emergency-stop latch before intentionally starting a new tracking session."""
+        with self._lock:
+            self._estop_latched = False
+
+    def release_touch(self, emergency: bool = False) -> bool:
+        """Release single-touch and both multi-touch slots so the drone hovers (with retries)."""
+        with self._lock:
+            if emergency:
+                self._estop_latched = True
+            # Drop any queued DOWN/MOVE commands so UP is always sent with highest priority
+            self._single_touch_queue.clear()
             ok = True
+            max_attempts = 4  # initial attempt + 3 retries at 15 ms intervals
+
             if self._touch_active:
-                ok = self._write_cmd_locked(
-                    f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n"
-                )
+                single_ok = False
+                for attempt in range(max_attempts):
+                    if self._write_cmd_locked(
+                        f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n",
+                        reset_touch_flags=False,
+                    ):
+                        single_ok = True
+                        break
+                    if attempt < max_attempts - 1:
+                        time.sleep(0.015)
                 self._touch_active = False
+                if not single_ok:
+                    self._dual_touch_active = False
+                    ok = False
 
             if self._dual_touch_active:
+                dual_ok = False
                 if self._touch_device is not None:
-                    ok_mt = self._write_cmd_locked(self.build_dual_release_commands())
+                    release_cmds = self.build_dual_release_commands()
+                    for attempt in range(max_attempts):
+                        if self._write_cmd_locked(release_cmds, reset_touch_flags=False):
+                            dual_ok = True
+                            break
+                        if attempt < max_attempts - 1:
+                            time.sleep(0.015)
                     self._dual_touch_active = False
-                    ok = ok and ok_mt
+                    ok = ok and dual_ok
                 elif self._scrcpy_ctrl_sock is not None:
                     lx, ly = self._scrcpy_last_left
                     rx, ry = self._scrcpy_last_right
                     dw, dh = self._scrcpy_last_dims
                     u0 = self.build_scrcpy_touch_packet(1, 0, lx, ly, dw, dh, 0)
                     u1 = self.build_scrcpy_touch_packet(1, 1, rx, ry, dw, dh, 0)
-                    try:
-                        self._scrcpy_ctrl_sock.sendall(u0 + u1)
-                    except OSError:
-                        self._cleanup_scrcpy_control_locked()
-                        ok = False
+                    payload = u0 + u1
+                    for attempt in range(max_attempts):
+                        sock = self._scrcpy_ctrl_sock
+                        if sock is None:
+                            break
+                        try:
+                            sock.sendall(payload)
+                            dual_ok = True
+                            break
+                        except OSError as exc:
+                            if attempt == max_attempts - 1:
+                                self._on_scrcpy_ctrl_disconnected_locked(str(exc))
+                            else:
+                                time.sleep(0.015)
                     self._dual_touch_active = False
+                    ok = ok and dual_ok
             return ok
 
     @property

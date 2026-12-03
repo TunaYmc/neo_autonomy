@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import signal
 import sys
 import threading
 import traceback
@@ -49,7 +50,7 @@ def _global_excepthook(exc_type, exc_value, exc_tb) -> None:  # noqa: ANN001
     """Ensure ADB touch is released on any unhandled exception before exiting."""
     if _ACTIVE_WINDOW is not None:
         try:
-            _ACTIVE_WINDOW.adb.release_touch()
+            _ACTIVE_WINDOW.adb.release_touch(emergency=True)
         except Exception:
             pass
 
@@ -68,7 +69,7 @@ def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
     tname = args.thread.name if args.thread is not None else "unknown"
     if _ACTIVE_WINDOW is not None:
         try:
-            _ACTIVE_WINDOW.adb.release_touch()
+            _ACTIVE_WINDOW.adb.release_touch(emergency=True)
         except Exception:
             pass
         try:
@@ -83,11 +84,26 @@ def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
     sys.stderr.write(f"[THREAD-ERR] {tname}: {err_text}\n")
 
 
+def _signal_handler(signum, _frame) -> None:  # noqa: ANN001
+    """Release ADB touch immediately on SIGINT / SIGTERM before quitting."""
+    if _ACTIVE_WINDOW is not None:
+        try:
+            _ACTIVE_WINDOW.adb.release_touch(emergency=True)
+        except Exception:
+            pass
+    app = QApplication.instance()
+    if app is not None:
+        app.quit()
+
+
 def main() -> int:
     global _ACTIVE_WINDOW
     _enable_windows_dpi_awareness()
     sys.excepthook = _global_excepthook
     threading.excepthook = _thread_excepthook
+    signal.signal(signal.SIGINT, _signal_handler)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _signal_handler)
 
     app = QApplication(sys.argv)
     _apply_dark_palette(app)

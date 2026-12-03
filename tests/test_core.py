@@ -42,14 +42,20 @@ if "pygame" not in sys.modules:
     sys.modules["pygame"] = fake_pygame
 ds_mod = _load_module("core_dualsense_guard", "core/dualsense_guard.py")
 
-if "cv2" not in sys.modules:
-    sys.modules["cv2"] = types.ModuleType("cv2")
+try:
+    import cv2  # noqa: F401
+except ImportError:
+    if "cv2" not in sys.modules:
+        sys.modules["cv2"] = types.ModuleType("cv2")
 if "mss" not in sys.modules:
     fake_mss = types.ModuleType("mss")
     fake_mss.mss = object
     sys.modules["mss"] = fake_mss
-if "numpy" not in sys.modules:
-    sys.modules["numpy"] = types.ModuleType("numpy")
+try:
+    import numpy  # noqa: F401
+except ImportError:
+    if "numpy" not in sys.modules:
+        sys.modules["numpy"] = types.ModuleType("numpy")
 scrcpy_mod = _load_module("core_scrcpy_manager", "core/scrcpy_manager.py")
 
 if "torch" not in sys.modules:
@@ -607,19 +613,34 @@ class TestCrossPlatformHelpers(unittest.TestCase):
     def test_demo_mode_supports_static_images(self) -> None:
         mgr = scrcpy_mod.ScrcpyManager()
         fake_img = object()
-        sys.modules["numpy"].uint8 = int
-        sys.modules["numpy"].fromfile = lambda _p, dtype=None: b"raw"
-        sys.modules["cv2"].IMREAD_COLOR = 1
-        sys.modules["cv2"].imdecode = lambda _b, _f: fake_img
-
-        ok = mgr.start_demo_video("test_frame.png")
-        self.assertTrue(ok)
-        self.assertTrue(mgr.is_demo_mode)
-        read_ok, frame = mgr.read_frame()
-        self.assertTrue(read_ok)
-        self.assertIs(frame, fake_img)
-        mgr.stop_demo_video()
-        self.assertFalse(mgr.is_demo_mode)
+        np_mod = sys.modules["numpy"]
+        cv2_mod = sys.modules["cv2"]
+        orig_uint8 = getattr(np_mod, "uint8", None)
+        orig_fromfile = getattr(np_mod, "fromfile", None)
+        orig_imread_color = getattr(cv2_mod, "IMREAD_COLOR", None)
+        orig_imdecode = getattr(cv2_mod, "imdecode", None)
+        np_mod.uint8 = int
+        np_mod.fromfile = lambda _p, dtype=None: b"raw"
+        cv2_mod.IMREAD_COLOR = 1
+        cv2_mod.imdecode = lambda _b, _f: fake_img
+        try:
+            ok = mgr.start_demo_video("test_frame.png")
+            self.assertTrue(ok)
+            self.assertTrue(mgr.is_demo_mode)
+            read_ok, frame = mgr.read_frame()
+            self.assertTrue(read_ok)
+            self.assertIs(frame, fake_img)
+            mgr.stop_demo_video()
+            self.assertFalse(mgr.is_demo_mode)
+        finally:
+            if orig_uint8 is not None:
+                np_mod.uint8 = orig_uint8
+            if orig_fromfile is not None:
+                np_mod.fromfile = orig_fromfile
+            if orig_imread_color is not None:
+                cv2_mod.IMREAD_COLOR = orig_imread_color
+            if orig_imdecode is not None:
+                cv2_mod.imdecode = orig_imdecode
 
     def test_device_selection_priority_mps_cuda_cpu(self) -> None:
         mps_torch = types.SimpleNamespace(
@@ -639,12 +660,13 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertEqual(VisionTracker._select_device(cpu_torch), "cpu")
 
         # load_model() must move YOLO model to selected device via .to(self.device)
+        import tempfile
         vt_mod = sys.modules[VisionTracker.__module__]
         moved_to = []
 
         class _FakeYOLO:
-            def __init__(self, _path):
-                pass
+            def __init__(self, path):
+                self.ckpt_path = path
 
             def to(self, dev):
                 moved_to.append(dev)
@@ -653,12 +675,117 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         orig_yolo = vt_mod.YOLO
         vt_mod.YOLO = _FakeYOLO
         try:
-            vt = VisionTracker(load_model=False)
-            vt.device = "mps"
-            vt.load_model()
-            self.assertEqual(moved_to, ["mps"])
+            with tempfile.TemporaryDirectory() as tmpdir:
+                fake_pt = Path(tmpdir) / "yolov8n.pt"
+                fake_pt.write_bytes(b"\x00" * 1_100_000)
+                cfg_pt = AppConfig(yolo_model_path=str(fake_pt))
+                vt = VisionTracker(cfg_pt, load_model=False)
+                vt.device = "mps"
+                vt.load_model()
+                self.assertEqual(moved_to, ["mps"])
         finally:
             vt_mod.YOLO = orig_yolo
+
+    def test_estop_latch_blocks_send_until_cleared(self) -> None:
+        adb = ADBBridge()
+        written: list[str] = []
+
+        class _FakeStdin:
+            def write(self, s: str) -> None:
+                written.append(s)
+
+            def flush(self) -> None:
+                pass
+
+        class _FakeProc:
+            stdin = _FakeStdin()
+
+            @staticmethod
+            def poll():
+                return None
+
+        adb._proc = _FakeProc()  # type: ignore[assignment]
+        adb._touch_active = True
+
+        # Planned release does NOT latch
+        self.assertTrue(adb.release_touch())
+        self.assertFalse(adb.is_estop_latched)
+        ok_after_normal, _, _ = adb.send_touch_move(100.0, 200.0)
+        self.assertTrue(ok_after_normal)
+
+        # (a) Emergency release sets latch and blocks autonomous single & dual touch
+        self.assertTrue(adb.release_touch(emergency=True))
+        self.assertTrue(adb.is_estop_latched)
+        ok_blocked, _, _ = adb.send_touch_move(150.0, 250.0)
+        self.assertFalse(ok_blocked)
+
+        sent_sock: list[bytes] = []
+
+        class _FakeSock:
+            def sendall(self, data: bytes) -> None:
+                sent_sock.append(data)
+
+        adb._scrcpy_ctrl_sock = _FakeSock()  # type: ignore[assignment]
+        self.assertFalse(adb.send_dual_touch((300.0, 400.0), (900.0, 400.0), 1280, 576))
+        self.assertEqual(len(sent_sock), 0)
+
+        # (b) Manual stick passthrough (autonomous=False) works even while latched
+        ok_manual_single, _, _ = adb.send_touch_move(160.0, 260.0, autonomous=False)
+        self.assertTrue(ok_manual_single)
+        self.assertTrue(
+            adb.send_dual_touch((310.0, 410.0), (910.0, 410.0), 1280, 576, autonomous=False)
+        )
+        self.assertEqual(len(sent_sock), 1)
+        self.assertTrue(adb.is_estop_latched)
+
+        # (c) Clearing latch (only at intentional tracking start) re-enables autonomous sends
+        adb.clear_estop_latch()
+        self.assertFalse(adb.is_estop_latched)
+        self.assertTrue(adb.send_dual_touch((300.0, 400.0), (900.0, 400.0), 1280, 576))
+        self.assertEqual(len(sent_sock), 2)
+        adb._scrcpy_ctrl_sock = None
+
+    def test_device_serial_propagates_to_health_guard_and_scrcpy_manager(self) -> None:
+        captured_cmds: list[list[str]] = []
+        orig_run = health_mod.subprocess.run
+        health_mod.subprocess.run = lambda cmd, **kw: (
+            captured_cmds.append(list(cmd)) or types.SimpleNamespace(returncode=0, stdout="mWakefulness=Awake")
+        )
+        try:
+            HealthGuard.is_screen_locked("SER123")
+            HealthGuard.get_adb_surface_orientation("SER123")
+            HealthGuard._cached_battery = None
+            HealthGuard.get_battery_level("SER123")
+            HealthGuard.is_screen_locked()
+        finally:
+            health_mod.subprocess.run = orig_run
+
+        self.assertEqual(captured_cmds[0][:3], ["adb", "-s", "SER123"])
+        self.assertEqual(captured_cmds[1][:3], ["adb", "-s", "SER123"])
+        self.assertEqual(captured_cmds[2][:3], ["adb", "-s", "SER123"])
+        self.assertEqual(captured_cmds[3][:2], ["adb", "shell"])
+
+        mgr_ser = scrcpy_mod.ScrcpyManager(device_serial="SER123")
+        mgr_no = scrcpy_mod.ScrcpyManager()
+        spawned: list[list[str]] = []
+        mgr_ser._spawn_scrcpy = lambda cmd: (spawned.append(list(cmd)) or True)
+        mgr_no._spawn_scrcpy = lambda cmd: (spawned.append(list(cmd)) or True)
+        orig_plat = scrcpy_mod.sys.platform
+        try:
+            for plat in ("darwin", "linux"):
+                scrcpy_mod.sys.platform = plat
+                mgr_ser.start_live_scrcpy(minimal=False)
+                mgr_ser.start_live_scrcpy(minimal=True)
+            scrcpy_mod.sys.platform = "linux"
+            mgr_no.start_live_scrcpy(minimal=False)
+        finally:
+            scrcpy_mod.sys.platform = orig_plat
+
+        for cmd in spawned[:4]:
+            self.assertIn("--serial", cmd)
+            idx = cmd.index("--serial")
+            self.assertEqual(cmd[idx + 1], "SER123")
+        self.assertNotIn("--serial", spawned[4])
 
     def test_inference_downscale_640px_and_coordinate_rescale(self) -> None:
         inf_w, inf_h, sx, sy = compute_inference_scale(1920, 1080, max_width=640)
@@ -847,6 +974,8 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertAlmostEqual(py, 200.0, delta=5.0)
 
         # Hybrid fallback holds lock when visual tracker tracks 75% core (< 2.2s)
+        import numpy as np
+
         class _FakeVisualTracker:
             def init(self, _f, _b) -> None:
                 pass
@@ -854,26 +983,27 @@ class TestCrossPlatformHelpers(unittest.TestCase):
             def update(self, _f):
                 return (True, (132.5, 95.0, 75.0, 90.0))
 
-        class _FakeFrame:
-            shape = (300, 400, 3)
+        fake_frame = np.full((300, 400, 3), (80, 140, 200), dtype=np.uint8)
 
         vt = VisionTracker(load_model=False)
         chair = vt_mod.Detection(
             track_id=5, cls_id=56, label="Sandalye", conf=0.8,
             x1=120.0, y1=80.0, x2=220.0, y2=200.0,
         )
+        vt._last_frame = fake_frame
         vt.evaluate_detections([chair], now=1.0)
         vt.select_target_at(170.0, 140.0)
         vt._last_seen_ts = 1.0
-        vt._last_frame = _FakeFrame()
         vt._hybrid_tracker = _FakeVisualTracker()
 
-        # Visual fallback holds lock at t=1.5s (< 2.2s)
+        # Visual fallback holds lock at t=1.5s (< 1.2s) with VISUAL_FALLBACK + ema_bbox
         res_vis = vt.evaluate_detections([], now=1.5)
         self.assertFalse(res_vis.target_lost)
         self.assertIsNotNone(res_vis.locked_target)
+        self.assertEqual(res_vis.track_state, "VISUAL_FALLBACK")
+        self.assertIsNotNone(res_vis.ema_bbox)
 
-        # After > 2.2s without YOLO, safety failsafe triggers target_lost
+        # After > 1.2s without YOLO, safety failsafe triggers target_lost
         res_lost = vt.evaluate_detections([], now=4.0)
         self.assertTrue(res_lost.target_lost)
 
@@ -980,7 +1110,7 @@ class TestCrossPlatformHelpers(unittest.TestCase):
             self.assertEqual(len(launched_cmds), 1)
             mac_cmd = launched_cmds[0]
             self.assertIn("--max-size=1600", mac_cmd)
-            self.assertIn("--video-bit-rate=16M", mac_cmd)
+            self.assertIn(f"--video-bit-rate={mgr.bitrate}", mac_cmd)
             self.assertIn("--window-width=1280", mac_cmd)
             self.assertIn("--window-height=576", mac_cmd)
         finally:
@@ -1214,6 +1344,805 @@ class TestBlackBoxRecorder(unittest.TestCase):
             sm_mod.sys.platform = orig_platform
             mgr._find_bounds_macos = orig_find
             mgr._find_bounds_windows = orig_find_win
+
+
+class TestPhase1SafetyAndReliability(unittest.TestCase):
+    def test_release_touch_retries_and_preserves_flags_until_done(self) -> None:
+        adb = ADBBridge()
+        adb._touch_active = True
+        attempts = {"n": 0}
+        orig_write = adb._write_cmd_locked
+
+        def _flaky_write(cmd: str, reset_touch_flags: bool = True) -> bool:
+            attempts["n"] += 1
+            # First 2 attempts fail; flags must stay True during retries
+            if attempts["n"] <= 2:
+                self.assertFalse(reset_touch_flags)
+                self.assertTrue(adb._touch_active)
+                return False
+            return True
+
+        adb._write_cmd_locked = _flaky_write  # type: ignore[method-assign]
+        try:
+            ok = adb.release_touch()
+        finally:
+            adb._write_cmd_locked = orig_write  # type: ignore[method-assign]
+
+        self.assertTrue(ok)
+        self.assertEqual(attempts["n"], 3)
+        self.assertFalse(adb._touch_active)
+
+        # If all 4 attempts fail, release_touch returns False and clears flags at the end
+        adb._touch_active = True
+        adb._write_cmd_locked = lambda _c, reset_touch_flags=True: False  # type: ignore[method-assign]
+        try:
+            ok_fail = adb.release_touch()
+        finally:
+            adb._write_cmd_locked = orig_write  # type: ignore[method-assign]
+        self.assertFalse(ok_fail)
+        self.assertFalse(adb._touch_active)
+
+    def test_adb_rlock_reentrant_release_touch(self) -> None:
+        adb = ADBBridge()
+        with adb._lock:
+            self.assertTrue(adb.release_touch())
+
+    def test_adb_device_serial_prepends_dash_s(self) -> None:
+        adb = ADBBridge(device_serial="ABC12345")
+        self.assertEqual(adb._adb_cmd("shell", "wm", "size"), ["adb", "-s", "ABC12345", "shell", "wm", "size"])
+        adb_none = ADBBridge()
+        self.assertEqual(adb_none._adb_cmd("shell", "wm", "size"), ["adb", "shell", "wm", "size"])
+
+    def test_scrcpy_drain_ctrl_sock_timeout_continues_and_disconnect_cleans_up(self) -> None:
+        import socket as sock_mod
+
+        adb = ADBBridge()
+        calls = {"n": 0}
+
+        class _FakeSock:
+            def recv(self, _n: int) -> bytes:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise sock_mod.timeout("timed out")
+                return b""  # EOF
+
+            def close(self) -> None:
+                pass
+
+        fake_sock = _FakeSock()
+        adb._scrcpy_ctrl_sock = fake_sock  # type: ignore[assignment]
+        adb._dual_touch_active = True
+        adb._drain_ctrl_sock(fake_sock)  # type: ignore[arg-type]
+        self.assertEqual(calls["n"], 2)
+        self.assertIsNone(adb._scrcpy_ctrl_sock)
+        self.assertFalse(adb._dual_touch_active)
+
+    def test_single_touch_queue_bounded_and_up_prioritized(self) -> None:
+        adb = ADBBridge()
+        written: list[str] = []
+        adb._touch_active = True
+        adb._last_x = 100
+        adb._last_y = 200
+        adb._single_touch_queue.extend(["MOVE 1\n", "MOVE 2\n", "MOVE 3\n", "MOVE 4\n", "MOVE 5\n"])
+        self.assertEqual(len(adb._single_touch_queue), 4)
+
+        orig_write = adb._write_cmd_locked
+        adb._write_cmd_locked = lambda cmd, reset_touch_flags=True: (written.append(cmd) or True)  # type: ignore[method-assign]
+        try:
+            self.assertTrue(adb.release_touch())
+        finally:
+            adb._write_cmd_locked = orig_write  # type: ignore[method-assign]
+
+        self.assertEqual(len(written), 1)
+        self.assertIn("UP 100 200", written[0])
+        self.assertEqual(len(adb._single_touch_queue), 0)
+
+    def test_dualsense_estop_rising_edge_and_disconnect_event(self) -> None:
+        cfg = AppConfig()
+        self.assertEqual(cfg.dualsense_estop_button, 1)
+        guard = DualSenseGuard(estop_button_index=cfg.dualsense_estop_button)
+        self.assertTrue(guard.process_estop_button(True))
+        self.assertTrue(guard.consume_estop_event())
+        self.assertFalse(guard.consume_estop_event())
+        # Holding button must not re-trigger
+        self.assertFalse(guard.process_estop_button(True))
+        self.assertFalse(guard.consume_estop_event())
+
+        # Disconnect while connected fires disconnect event
+        guard._connected = True
+        orig_count = sys.modules["pygame"].joystick.get_count
+        try:
+            sys.modules["pygame"].joystick.get_count = lambda: 0
+            guard.poll()
+        finally:
+            sys.modules["pygame"].joystick.get_count = orig_count
+        self.assertTrue(guard.consume_disconnect_event())
+        self.assertFalse(guard.consume_disconnect_event())
+
+    def test_health_guard_screen_lock_fail_closed(self) -> None:
+        orig_run = health_mod.subprocess.run
+        health_mod.subprocess.run = lambda *a, **kw: (_ for _ in ()).throw(
+            health_mod.subprocess.TimeoutExpired(cmd="adb", timeout=2.0)
+        )
+        try:
+            self.assertIsNone(HealthGuard.is_screen_locked())
+        finally:
+            health_mod.subprocess.run = orig_run
+
+        guard = HealthGuard(AppConfig(health_screen_lock_fail_limit=3))
+        orig_locked = HealthGuard.is_screen_locked
+        orig_cli = HealthGuard.check_cli_tools
+        orig_orient = HealthGuard.check_orientation
+        orig_bat = HealthGuard.get_battery_level
+        HealthGuard.check_cli_tools = staticmethod(lambda: None)
+        HealthGuard.get_battery_level = classmethod(lambda cls, *_a: 85)
+        try:
+            # 1st and 2nd None -> warning only (does not stop autonomy)
+            HealthGuard.is_screen_locked = staticmethod(lambda *_a: None)
+            a1 = guard.evaluate_device_health(
+                "device", is_demo_mode=False, is_flying=True, frame_w=1280, frame_h=576, is_streaming=True
+            )
+            a2 = guard.evaluate_device_health(
+                "device", is_demo_mode=False, is_flying=True, frame_w=1280, frame_h=576, is_streaming=True
+            )
+            self.assertEqual(a1.severity, "warning")
+            self.assertEqual(a2.severity, "warning")
+
+            # Successful read resets counter
+            HealthGuard.is_screen_locked = staticmethod(lambda *_a: False)
+            ok_alert = guard.evaluate_device_health(
+                "device", is_demo_mode=False, is_flying=True, frame_w=1280, frame_h=576, is_streaming=True
+            )
+            self.assertEqual(ok_alert.severity, "ok")
+
+            # 3 consecutive None -> critical alarm
+            HealthGuard.is_screen_locked = staticmethod(lambda *_a: None)
+            for _ in range(2):
+                w = guard.evaluate_device_health(
+                    "device", is_demo_mode=False, is_flying=True, frame_w=1280, frame_h=576, is_streaming=True
+                )
+                self.assertEqual(w.severity, "warning")
+            crit = guard.evaluate_device_health(
+                "device", is_demo_mode=False, is_flying=True, frame_w=1280, frame_h=576, is_streaming=True
+            )
+            self.assertEqual(crit.severity, "critical")
+        finally:
+            HealthGuard.is_screen_locked = orig_locked
+            HealthGuard.check_cli_tools = orig_cli
+            HealthGuard.check_orientation = orig_orient
+            HealthGuard.get_battery_level = orig_bat
+
+    def test_vision_tracker_load_model_rejects_small_or_missing_file(self) -> None:
+        import tempfile
+
+        vt_mod = sys.modules[VisionTracker.__module__]
+
+        class _FakeYOLO:
+            def __init__(self, path):
+                self.ckpt_path = path
+
+            def to(self, _dev):
+                return self
+
+        orig_yolo = vt_mod.YOLO
+        vt_mod.YOLO = _FakeYOLO
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tiny_pt = Path(tmpdir) / "tiny.pt"
+                tiny_pt.write_bytes(b"corrupt")
+                vt = VisionTracker(AppConfig(yolo_model_path=str(tiny_pt)), load_model=False)
+                with self.assertRaises(RuntimeError):
+                    vt.load_model()
+                self.assertIsNone(vt._model)
+        finally:
+            vt_mod.YOLO = orig_yolo
+
+    def test_estop_latch_blocks_send_until_cleared(self) -> None:
+        adb = ADBBridge()
+        written: list[str] = []
+
+        class _FakeStdin:
+            def write(self, s: str) -> None:
+                written.append(s)
+
+            def flush(self) -> None:
+                pass
+
+        class _FakeProc:
+            stdin = _FakeStdin()
+
+            @staticmethod
+            def poll():
+                return None
+
+        adb._proc = _FakeProc()  # type: ignore[assignment]
+        adb._touch_active = True
+
+        # Planned release does NOT latch
+        self.assertTrue(adb.release_touch())
+        self.assertFalse(adb.is_estop_latched)
+        ok_after_normal, _, _ = adb.send_touch_move(100.0, 200.0)
+        self.assertTrue(ok_after_normal)
+
+        # (a) Emergency release sets latch and blocks autonomous single & dual touch
+        self.assertTrue(adb.release_touch(emergency=True))
+        self.assertTrue(adb.is_estop_latched)
+        ok_blocked, _, _ = adb.send_touch_move(150.0, 250.0)
+        self.assertFalse(ok_blocked)
+
+        sent_sock: list[bytes] = []
+
+        class _FakeSock:
+            def sendall(self, data: bytes) -> None:
+                sent_sock.append(data)
+
+        adb._scrcpy_ctrl_sock = _FakeSock()  # type: ignore[assignment]
+        self.assertFalse(adb.send_dual_touch((300.0, 400.0), (900.0, 400.0), 1280, 576))
+        self.assertEqual(len(sent_sock), 0)
+
+        # (b) Manual stick passthrough (autonomous=False) works even while latched
+        ok_manual_single, _, _ = adb.send_touch_move(160.0, 260.0, autonomous=False)
+        self.assertTrue(ok_manual_single)
+        self.assertTrue(
+            adb.send_dual_touch((310.0, 410.0), (910.0, 410.0), 1280, 576, autonomous=False)
+        )
+        self.assertEqual(len(sent_sock), 1)
+        self.assertTrue(adb.is_estop_latched)
+
+        # (c) Clearing latch (only at intentional tracking start) re-enables autonomous sends
+        adb.clear_estop_latch()
+        self.assertFalse(adb.is_estop_latched)
+        self.assertTrue(adb.send_dual_touch((300.0, 400.0), (900.0, 400.0), 1280, 576))
+        self.assertEqual(len(sent_sock), 2)
+        adb._scrcpy_ctrl_sock = None
+
+    def test_device_serial_propagates_to_health_guard_and_scrcpy_manager(self) -> None:
+        captured_cmds: list[list[str]] = []
+        orig_run = health_mod.subprocess.run
+        health_mod.subprocess.run = lambda cmd, **kw: (
+            captured_cmds.append(list(cmd)) or types.SimpleNamespace(returncode=0, stdout="mWakefulness=Awake")
+        )
+        try:
+            HealthGuard.is_screen_locked("SER123")
+            HealthGuard.get_adb_surface_orientation("SER123")
+            HealthGuard._cached_battery = None
+            HealthGuard.get_battery_level("SER123")
+            HealthGuard.is_screen_locked()
+        finally:
+            health_mod.subprocess.run = orig_run
+
+        self.assertEqual(captured_cmds[0][:3], ["adb", "-s", "SER123"])
+        self.assertEqual(captured_cmds[1][:3], ["adb", "-s", "SER123"])
+        self.assertEqual(captured_cmds[2][:3], ["adb", "-s", "SER123"])
+        self.assertEqual(captured_cmds[3][:2], ["adb", "shell"])
+
+        mgr_ser = scrcpy_mod.ScrcpyManager(device_serial="SER123")
+        mgr_no = scrcpy_mod.ScrcpyManager()
+        spawned: list[list[str]] = []
+        mgr_ser._spawn_scrcpy = lambda cmd: (spawned.append(list(cmd)) or True)
+        mgr_no._spawn_scrcpy = lambda cmd: (spawned.append(list(cmd)) or True)
+        orig_plat = scrcpy_mod.sys.platform
+        try:
+            for plat in ("darwin", "linux"):
+                scrcpy_mod.sys.platform = plat
+                mgr_ser.start_live_scrcpy(minimal=False)
+                mgr_ser.start_live_scrcpy(minimal=True)
+            scrcpy_mod.sys.platform = "linux"
+            mgr_no.start_live_scrcpy(minimal=False)
+        finally:
+            scrcpy_mod.sys.platform = orig_plat
+
+        for cmd in spawned[:4]:
+            self.assertIn("--serial", cmd)
+            idx = cmd.index("--serial")
+            self.assertEqual(cmd[idx + 1], "SER123")
+        self.assertNotIn("--serial", spawned[4])
+
+
+class TestPhase2VisionAndReID(unittest.TestCase):
+    def test_live_luma_and_blur_score_computed_with_real_cv2(self) -> None:
+        import cv2
+        import numpy as np
+
+        class _StubModel:
+            def track(self, _img, **_kw):
+                return []
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        vt._model = _StubModel()  # type: ignore[assignment]
+
+        sharp = np.full((240, 320, 3), 120, dtype=np.uint8)
+        cv2.rectangle(sharp, (80, 60), (220, 180), (255, 255, 255), 3)
+        res_sharp = vt.update(sharp, now=1.0)
+        self.assertGreater(res_sharp.frame_luma, 100.0)
+        self.assertGreater(res_sharp.blur_score, 35.0)
+
+        blurred = cv2.GaussianBlur(sharp, (21, 21), 8.0)
+        res_blur = vt.update(blurred, now=1.1)
+        self.assertLess(res_blur.blur_score, res_sharp.blur_score)
+
+    def test_local_conf_gating_and_triple_validation_in_glare(self) -> None:
+        import numpy as np
+
+        vt_mod = sys.modules[VisionTracker.__module__]
+
+        class _FakeBoxes:
+            def __init__(self, items):
+                self.xyxy = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([i[0] for i in items], dtype=float)))
+                self.cls = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([i[1] for i in items], dtype=float)))
+                self.conf = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([i[2] for i in items], dtype=float)))
+                self.id = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([i[3] for i in items], dtype=float)))
+
+        class _FakeYOLO:
+            def __init__(self):
+                self.confs_seen = []
+                self.items = []
+
+            def track(self, _img, **kw):
+                self.confs_seen.append(kw["conf"])
+                return [types.SimpleNamespace(boxes=_FakeBoxes(self.items))]
+
+        glare = np.full((360, 640, 3), 230, dtype=np.uint8)
+        glare[100:220, 200:320] = (40, 180, 220)  # distinct target color
+        glare[100:220, 480:600] = (200, 40, 40)   # far object
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        model = _FakeYOLO()
+        vt._model = model  # type: ignore[assignment]
+        vt._last_frame = glare
+        d0 = vt_mod.Detection(track_id=7, cls_id=2, label="Arac", conf=0.9, x1=200, y1=100, x2=320, y2=220)
+        vt.select_target_at(260, 160, [d0])
+
+        # Low-conf (0.18) inside Kalman 1.8x gate + matching color accepted; far low-conf rejected
+        model.items = [
+            ([205, 102, 325, 222], 2, 0.18, 7),
+            ([480, 100, 600, 220], 2, 0.18, 9),
+        ]
+        res = vt.update(glare, now=2.0)
+        self.assertAlmostEqual(model.confs_seen[-1], 0.16)
+        self.assertAlmostEqual(res.dynamic_conf_thresh, 0.16)
+        self.assertEqual(len(res.detections), 1)
+        self.assertEqual(res.detections[0].track_id, 7)
+
+        # Low-conf inside gate with WRONG HSV color must be rejected by triple-check
+        glare_wrong_color = glare.copy()
+        glare_wrong_color[100:220, 200:320] = (220, 40, 40)
+        model.items = [([205, 102, 325, 222], 2, 0.18, 7)]
+        res_bad = vt.update(glare_wrong_color, now=2.1)
+        self.assertEqual(len(res_bad.detections), 0)
+
+    def test_conditional_clahe_single_yolo_call_and_preserves_original_frame(self) -> None:
+        import numpy as np
+
+        vt_mod = sys.modules[VisionTracker.__module__]
+
+        class _SpyYOLO:
+            def __init__(self):
+                self.inputs = []
+
+            def track(self, img, **_kw):
+                self.inputs.append(img.copy())
+                return []
+
+        dark = np.full((360, 640, 3), 15, dtype=np.uint8)
+        dark[120:240, 240:360] = (20, 30, 25)
+        dark_orig = dark.copy()
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        spy = _SpyYOLO()
+        vt._model = spy  # type: ignore[assignment]
+        vt._last_frame = dark
+        d0 = vt_mod.Detection(track_id=3, cls_id=2, label="Arac", conf=0.9, x1=240, y1=120, x2=360, y2=240)
+        vt.select_target_at(300, 180, [d0])
+        vt._in_kalman_coast = True  # simulate KALMAN_COAST state
+
+        vt.update(dark, now=2.0)
+        self.assertEqual(len(spy.inputs), 1)  # strictly single YOLO call
+        self.assertTrue(np.array_equal(dark, dark_orig))  # original frame untouched
+        self.assertFalse(np.array_equal(spy.inputs[0], dark_orig))  # ROI CLAHE applied to inference copy
+
+    def test_hsv_compare_fail_closed_and_gated_ema_update(self) -> None:
+        import numpy as np
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        self.assertEqual(vt._compare_hsv_hist(None, np.zeros((16, 16), dtype=np.float32)), 0.0)
+
+        frame = np.full((240, 320, 3), (50, 160, 80), dtype=np.uint8)
+        d0 = vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=100, y1=80, x2=180, y2=160)
+        vt._last_frame = frame
+        vt.select_target_at(140, 120, [d0])
+        orig_hist = vt._target_hist.copy()
+
+        # Frame with different color: blocked when blur < threshold, luma > 210, or conf < 0.55
+        frame2 = np.full((240, 320, 3), (200, 60, 60), dtype=np.uint8)
+        vt._last_frame = frame2
+        vt._current_frame_luma = 120.0
+        vt._current_blur_score = 20.0  # too blurry
+        vt._update_visible_locked(
+            vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=100, y1=80, x2=180, y2=160),
+            current_ts=2.0,
+        )
+        self.assertTrue(np.allclose(vt._target_hist, orig_hist))
+
+        vt._current_blur_score = 80.0
+        vt._current_frame_luma = 215.0  # glare
+        vt._update_visible_locked(
+            vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=100, y1=80, x2=180, y2=160),
+            current_ts=2.1,
+        )
+        self.assertTrue(np.allclose(vt._target_hist, orig_hist))
+
+        # All conditions met -> 0.95/0.05 EMA update occurs
+        vt._current_frame_luma = 120.0
+        vt._update_visible_locked(
+            vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.80, x1=100, y1=80, x2=180, y2=160),
+            current_ts=2.2,
+        )
+        self.assertFalse(np.allclose(vt._target_hist, orig_hist))
+
+    def test_reid_aspect_direction_and_ambiguous_candidate_rejection(self) -> None:
+        import numpy as np
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        frame = np.full((400, 640, 3), (60, 150, 100), dtype=np.uint8)
+        vt._last_frame = frame
+        d0 = vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=200, y1=150, x2=300, y2=250)
+        vt.select_target_at(250, 200, [d0])
+        vt._vel_x = 120.0
+        vt._kalman.vx = 120.0
+
+        # Aspect ratio mismatch (> 35% difference)
+        wide_cand = vision_mod.Detection(track_id=2, cls_id=2, label="Arac", conf=0.9, x1=200, y1=175, x2=380, y2=225)
+        match, reason, _ = vt._try_reid_locked([wide_cand], 290.0, 200.0)
+        self.assertIsNone(match)
+        self.assertEqual(reason, "ASPECT_MISMATCH")
+
+        # Ambiguous candidates (two nearly identical scores)
+        c1 = vision_mod.Detection(track_id=3, cls_id=2, label="Arac", conf=0.9, x1=220, y1=150, x2=320, y2=250)
+        c2 = vision_mod.Detection(track_id=4, cls_id=2, label="Arac", conf=0.9, x1=224, y1=150, x2=324, y2=250)
+        match2, reason2, _ = vt._try_reid_locked([c1, c2], 272.0, 200.0)
+        self.assertIsNone(match2)
+        self.assertEqual(reason2, "AMBIGUOUS_CANDIDATE")
+
+    def test_hybrid_tracker_throttled_jump_drop_and_reid_window_separation(self) -> None:
+        import numpy as np
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        frame = np.full((400, 640, 3), (90, 140, 180), dtype=np.uint8)
+        vt._last_frame = frame
+        init_calls = {"n": 0}
+        orig_init = vt._init_hybrid_tracker
+
+        def _counting_init(f, det, now=None):
+            init_calls["n"] += 1
+            orig_init(f, det, now=now)
+
+        vt._init_hybrid_tracker = _counting_init  # type: ignore[method-assign]
+        d0 = vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=200, y1=150, x2=300, y2=250)
+        vt.select_target_at(250, 200, [d0])
+        vt._last_hybrid_init_ts = 10.0
+        vt._last_seen_ts = 10.0
+
+        # Visible frames within 1.5s must NOT re-init hybrid tracker
+        vt.evaluate_detections([d0], now=10.2)
+        vt.evaluate_detections([d0], now=10.5)
+        self.assertEqual(init_calls["n"], 1)
+
+        # >= 1.5s elapsed -> allowed to re-init
+        vt.evaluate_detections([d0], now=11.6)
+        self.assertEqual(init_calls["n"], 2)
+
+        # Visual fallback box jumping > 1.6x area must immediately drop to KALMAN_COAST
+        class _JumpingTracker:
+            def update(self, _f):
+                return (True, (150, 100, 200, 200))
+
+        vt._hybrid_tracker = _JumpingTracker()
+        res_jump = vt.evaluate_detections([], now=11.8)
+        self.assertEqual(res_jump.track_state, "KALMAN_COAST")
+        self.assertIsNone(vt._hybrid_tracker)
+
+        # Re-ID window extends during YAW_SEARCH while visual fallback stays capped at target_lost_timeout_sec
+        self.assertAlmostEqual(vt._hybrid_max_sec, vt.config.target_lost_timeout_sec)
+        vt.set_yaw_search_active(True)
+        self.assertGreater(vt._get_reid_max_sec_locked(), vt._hybrid_max_sec)
+
+
+class TestPhase3CinematicControl(unittest.TestCase):
+    def test_pd_finite_guard_dt_clamp_and_step_slew_only(self) -> None:
+        pd = PDController(AppConfig())
+        out_nan = pd.compute(
+            target_cx=float("nan"),
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.033,
+        )
+        self.assertEqual((out_nan.roll_offset, out_nan.pitch_offset, out_nan.touch_x, out_nan.touch_y), (0.0, 0.0, 1000, 400))
+
+        # Huge dt=5.0 must be clamped to 0.05
+        pd.reset()
+        out_clamped = pd.compute(
+            target_cx=1280.0,
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=5.0,
+        )
+        max_step_005 = pd.right_max_radius * pd.max_stick_speed_pct_per_sec * 0.05
+        self.assertLessEqual(abs(out_clamped.roll_offset), max_step_005 + 1e-6)
+
+        # Intermediate tick step_slew_only preserves D-term while advancing slew
+        out_slew = pd.step_slew_only(0.016, 1000.0, 400.0)
+        self.assertEqual(out_slew.d_roll, out_clamped.d_roll)
+        self.assertGreaterEqual(abs(out_slew.roll_offset), abs(out_clamped.roll_offset))
+
+    def test_ego_motion_shifts_kalman_predict_only(self) -> None:
+        cfg = AppConfig()
+        self.assertFalse(cfg.ego_comp_enabled)
+        self.assertAlmostEqual(cfg.ego_yaw_px_per_unit, 280.0)
+
+        vt = VisionTracker(cfg, load_model=False)
+        d0 = vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=400, y1=200, x2=500, y2=300)
+        vt.select_target_at(450, 250, [d0])
+        vt.evaluate_detections([d0], now=1.0)
+        res_no_ego = vt.evaluate_detections([], now=1.2)
+        vt.set_ego_motion_px(-25.0)
+        res_with_ego = vt.evaluate_detections([], now=1.2)
+        assert res_no_ego.kalman_pred is not None and res_with_ego.kalman_pred is not None
+        self.assertLess(res_with_ego.kalman_pred[0], res_no_ego.kalman_pred[0])
+        self.assertAlmostEqual(res_with_ego.ego_motion_px, -25.0)
+
+    def test_motion_blur_matching_halves_alpha_area_and_widens_ellipse(self) -> None:
+        import numpy as np
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        frame = np.full((400, 640, 3), (70, 140, 190), dtype=np.uint8)
+        vt._last_frame = frame
+        d0 = vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=200, y1=150, x2=300, y2=250)
+        vt.select_target_at(250, 200, [d0])
+        vt._current_blur_score = 15.0  # < blur_low_threshold (35.0)
+        d1 = vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=200, y1=150, x2=340, y2=250)
+        vt._update_visible_locked(d1, current_ts=2.0)
+        # alpha_area halved: 0.06 * 14000 + 0.94 * 10000 = 10240
+        self.assertAlmostEqual(vt._smooth_area or 0.0, 10240.0, places=1)
+
+        # Fast horizontal velocity -> 1.4x ellipse along vx accepts candidate at 1.25 * max_dist
+        vt._vel_x = 250.0
+        vt._kalman.vx = 250.0
+        max_dist = max(vt._last_box_w * 1.8, vt.config.reid_min_distance_px)
+        cand_x = (vt._smooth_cx or 270.0) + max_dist * 1.25
+        cand = vision_mod.Detection(
+            track_id=9, cls_id=2, label="Arac", conf=0.9,
+            x1=cand_x - 50, y1=150, x2=cand_x + 50, y2=250,
+        )
+        matched, _reason, _ = vt._try_reid_locked([cand], vt._smooth_cx or 270.0, 200.0)
+        self.assertIsNotNone(matched)
+
+    def test_jerk_limiter_and_framing_offset(self) -> None:
+        cfg = AppConfig(framing_offset_x_ratio=0.10)
+        pd = PDController(cfg)
+        # With framing_offset_x_ratio=0.10 on 1280px, ref_cx = 640 * 1.1 = 704
+        out_center = pd.compute(
+            target_cx=704.0,
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.05,
+        )
+        self.assertAlmostEqual(out_center.err_x, 0.0, places=5)
+
+    def test_circle_360_synthetic_vehicle_pitch_stability(self) -> None:
+        # Synthetic 4.5m x 1.8m x 1.5m vehicle rotating 360 deg: apparent width/area changes > 2x, height constant
+        cfg = AppConfig(safe_mode_enabled_default=False)
+        pd = PDController(cfg)
+        pd.set_mode("CIRCLE")
+        pd.set_orbit_speed(0.25)
+
+        max_pitch = 0.0
+        for step in range(72):
+            theta = (2.0 * 3.14159265 * step) / 72.0
+            apparent_w = 180.0 * abs(__import__("math").cos(theta)) + 80.0 * abs(__import__("math").sin(theta))
+            apparent_h = 110.0  # constant height at fixed radius
+            out = pd.compute(
+                target_cx=640.0,
+                current_area=apparent_w * apparent_h,
+                target_area=180.0 * 110.0,
+                frame_width=1280,
+                joy_cx=1000.0,
+                joy_cy=400.0,
+                dt=0.05,
+                left_joy_cx=240.0,
+                left_joy_cy=400.0,
+                current_height=apparent_h,
+                target_height=110.0,
+            )
+            max_pitch = max(max_pitch, abs(out.pitch_offset))
+        self.assertLess(max_pitch, 1.0)
+
+    def test_coast_slew_sync_reacquire_ramp_and_soft_taper(self) -> None:
+        cfg = AppConfig()
+        self.assertFalse(cfg.coast_soft_taper_enabled)
+        pd = PDController(cfg)
+        pd._prev_roll_offset = 45.0
+        pd._prev_pitch_offset = -30.0
+        pd.sync_slew_to_zero()
+        self.assertEqual((pd._prev_roll_offset, pd._prev_pitch_offset), (0.0, 0.0))
+
+        pd.begin_reacquire_ramp(0.45)
+        out_early = pd.compute(
+            target_cx=1100.0,
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=1280,
+            joy_cx=1000.0,
+            joy_cy=400.0,
+            dt=0.02,
+        )
+        self.assertLess(abs(out_early.roll_offset), 5.0)
+
+        vt = VisionTracker(cfg, load_model=False)
+        d0 = vision_mod.Detection(track_id=1, cls_id=2, label="Arac", conf=0.9, x1=200, y1=150, x2=300, y2=250)
+        vt.select_target_at(250, 200, [d0])
+        vt.evaluate_detections([d0], now=1.0)
+        c1 = vt.evaluate_detections([], now=1.25)
+        c2 = vt.evaluate_detections([], now=1.60)
+        self.assertGreater(c1.coast_taper, 0.0)
+        self.assertEqual(c2.coast_taper, 0.0)
+
+    def test_yaw_search_preserves_target_memory_and_reid_works(self) -> None:
+        import numpy as np
+
+        cfg = AppConfig(yaw_search_enabled=True, yaw_search_duration_sec=1.6, yaw_search_speed_pct=0.18)
+        vt = VisionTracker(cfg, load_model=False)
+        frame = np.full((400, 1000, 3), (50, 160, 120), dtype=np.uint8)
+        vt._last_frame = frame
+        d0 = vision_mod.Detection(track_id=4, cls_id=2, label="Arac", conf=0.9, x1=450, y1=150, x2=550, y2=250)
+        vt.select_target_at(500, 200, [d0])
+        vt.evaluate_detections([d0], now=1.0)
+
+        # Enter YAW_SEARCH after 1.2s coasting: target memory stays intact
+        vt.set_yaw_search_active(True)
+        self.assertEqual(vt.locked_track_id, 4)
+        self.assertIsNotNone(vt._target_hist)
+        self.assertEqual(vt.target_class_id, 2)
+
+        # Target reappears 260px horizontally outside normal Kalman window during YAW_SEARCH
+        d_re = vision_mod.Detection(track_id=12, cls_id=2, label="Arac", conf=0.9, x1=710, y1=150, x2=810, y2=250)
+        res = vt.evaluate_detections([d_re], now=2.4)
+        self.assertTrue(res.reacquired)
+        self.assertEqual(res.track_state, "LOCKED")
+        self.assertEqual(vt.locked_track_id, 12)
+
+
+class TestPhase4TelemetryAndHUD(unittest.TestCase):
+    def test_blackbox_bounded_queue_drops_oldest_and_counts_dropped(self) -> None:
+        import tempfile
+        from core.blackbox import BlackBoxRecorder, BlackBoxSample
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig(blackbox_max_queue_size=3)
+            bb = BlackBoxRecorder(cfg, base_dir=Path(tmpdir))
+            bb._active = True  # test bounded queue without worker draining it
+            for i in range(5):
+                bb.submit_sample(
+                    BlackBoxSample(
+                        timestamp_ms=1000 + i,
+                        dt_ms=16.0,
+                        frame_age_ms=5.0,
+                        yolo_inf_ms=5.0,
+                        adb_write_ms=1.0,
+                        dropped_frames=0,
+                    )
+                )
+            self.assertEqual(bb._queue.qsize(), 3)
+            self.assertEqual(bb.dropped_blackbox_samples, 2)
+            kept = [bb._queue.get_nowait()[1].timestamp_ms for _ in range(3)]
+            self.assertEqual(kept, [1002, 1003, 1004])
+
+    def test_macos_apple_silicon_thermal_returns_unknown_when_unsupported(self) -> None:
+        import core.blackbox as bb_mod
+
+        bb = bb_mod.BlackBoxRecorder(AppConfig())
+        orig_sys = bb_mod.platform.system
+        orig_run = bb_mod.subprocess.run
+        bb_mod.platform.system = lambda: "Darwin"
+        bb_mod.subprocess.run = lambda *a, **kw: types.SimpleNamespace(returncode=1, stdout="")
+        try:
+            state = bb._poll_thermal_1hz(10.0)
+            self.assertEqual(state, "UNKNOWN")
+        finally:
+            bb_mod.platform.system = orig_sys
+            bb_mod.subprocess.run = orig_run
+
+    def test_extended_csv_and_flight_report_metrics(self) -> None:
+        import csv
+        import tempfile
+        import time
+        from core.blackbox import BlackBoxRecorder, BlackBoxSample
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig(blackbox_flush_interval_sec=0.05, blackbox_ring_post_sec=0.05)
+            bb = BlackBoxRecorder(cfg, base_dir=Path(tmpdir))
+            session_dir = bb.start_session({"profile": "BALANCED", "flight_mode": "CIRCLE"})
+            assert session_dir is not None
+            for col in ("ego_motion_px", "dynamic_conf_thresh", "coast_taper", "search_yaw_active"):
+                self.assertIn(col, BlackBoxRecorder.CSV_HEADERS)
+
+            frame = types.SimpleNamespace(size=1, tobytes=lambda: b"FAKEJPG")
+            bb.submit_sample(
+                BlackBoxSample(
+                    timestamp_ms=1000,
+                    dt_ms=50.0,
+                    frame_age_ms=10.0,
+                    yolo_inf_ms=8.0,
+                    adb_write_ms=1.0,
+                    dropped_frames=0,
+                    track_state="VISUAL_FALLBACK",
+                    flight_mode="CIRCLE",
+                    err_dist=0.12,
+                    cmd_jerk=50.0,
+                    ego_motion_px=-12.5,
+                    dynamic_conf_thresh=0.16,
+                    coast_taper=0.75,
+                    search_yaw_active=True,
+                ),
+                frame,
+            )
+            time.sleep(0.15)
+            report_path = bb.stop_session()
+            assert report_path is not None
+            report_txt = report_path.read_text(encoding="utf-8")
+            self.assertIn("Komut Jerk", report_txt)
+            self.assertIn("Orbit (`CIRCLE`)", report_txt)
+            self.assertIn("VISUAL_FALLBACK", report_txt)
+            self.assertIn("dropped_blackbox_samples", report_txt)
+
+            with open(session_dir / "telemetry.csv", "r", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(len(rows), 2)
+
+    def test_scrcpy_macos_uses_configured_bitrate(self) -> None:
+        import core.scrcpy_manager as sm_mod
+
+        mgr = sm_mod.ScrcpyManager(bitrate="8M")
+        cmds: list[list[str]] = []
+        orig_spawn = mgr._spawn_scrcpy
+        orig_plat = sm_mod.sys.platform
+        sm_mod.sys.platform = "darwin"
+        mgr._spawn_scrcpy = lambda cmd: (cmds.append(list(cmd)) or True)
+        try:
+            self.assertTrue(mgr.start_live_scrcpy(minimal=False))
+            self.assertIn("--video-bit-rate=8M", cmds[0])
+        finally:
+            sm_mod.sys.platform = orig_plat
+            mgr._spawn_scrcpy = orig_spawn
+
+    def test_step_slew_only_respects_visual_fallback_half_speed_limit(self) -> None:
+        pd = PDController(AppConfig())
+        # Full speed target roll stored from LOCKED frame
+        for _ in range(30):
+            pd.compute(
+                target_cx=1280.0,
+                current_area=10000.0,
+                target_area=10000.0,
+                frame_width=1280,
+                joy_cx=1000.0,
+                joy_cy=400.0,
+                dt=0.05,
+            )
+        half_limit = pd.right_max_radius * pd.speed_limit_pct * 0.5
+        out = None
+        for _ in range(30):
+            out = pd.step_slew_only(0.05, 1000.0, 400.0, speed_scale=0.5)
+        assert out is not None
+        self.assertLessEqual(abs(out.roll_offset), half_limit + 1e-6)
 
 
 if __name__ == "__main__":

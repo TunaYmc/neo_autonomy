@@ -65,6 +65,9 @@ class VideoCanvas(QWidget):
         self._calibrating_side: Optional[str] = None
         self._latency_ms: float = 0.0
         self._critical_overlay_msg: str = ""
+        self._track_state: str = "LOST"
+        self._blur_score: float = 100.0
+        self._yaw_search_active: bool = False
 
         # Handle drag state for interactive radius resizing and ROI box selection
         self._dragging_radius_side: Optional[str] = None
@@ -132,6 +135,9 @@ class VideoCanvas(QWidget):
         pd_output: Optional[PDOutput],
         latency_ms: float = 0.0,
         coasting_pt: Optional[Tuple[float, float]] = None,
+        track_state: str = "LOST",
+        blur_score: float = 100.0,
+        yaw_search_active: bool = False,
     ) -> None:
         self._detections = detections
         new_locked_id = locked_target.track_id if locked_target is not None else None
@@ -142,6 +148,9 @@ class VideoCanvas(QWidget):
         self._coasting_pt = coasting_pt
         self._pd_output = pd_output
         self._latency_ms = latency_ms
+        self._track_state = track_state
+        self._blur_score = blur_score
+        self._yaw_search_active = yaw_search_active
 
         if bgr_frame is not None and bgr_frame.size > 0:
             h, w = bgr_frame.shape[:2]
@@ -451,8 +460,27 @@ class VideoCanvas(QWidget):
 
     def _draw_status_capsule(self, painter: QPainter) -> None:
         if self._is_tracking:
-            mode_str = self._flight_mode
-            dot_color = QColor("#0A84FF")
+            if self._yaw_search_active:
+                mode_str = "YAW SEARCH"
+                dot_color = QColor("#0A84FF")
+            elif self._track_state == "VISUAL_FALLBACK":
+                mode_str = "VISUAL FALLBACK"
+                dot_color = QColor("#FF9F0A")
+            elif self._track_state == "KALMAN_COAST":
+                mode_str = "COAST"
+                dot_color = QColor("#FFD60A")
+            elif (
+                self._track_state == "LOCKED"
+                and self._blur_score < self.config.blur_low_threshold
+            ):
+                mode_str = "BLUR COMP"
+                dot_color = QColor("#FFB300")
+            elif self._track_state == "LOCKED":
+                mode_str = "LOCKED"
+                dot_color = QColor("#30D158")
+            else:
+                mode_str = self._flight_mode
+                dot_color = QColor("#0A84FF")
         elif self._is_manual_active:
             mode_str = "MANUAL"
             dot_color = QColor("#FF9F0A")
@@ -462,7 +490,7 @@ class VideoCanvas(QWidget):
 
         text = f"{mode_str}  •  {self._latency_ms:.0f} ms"
         capsule = QRectF(
-            self._draw_rect.left() + 14, self._draw_rect.top() + 14, 176, 28
+            self._draw_rect.left() + 14, self._draw_rect.top() + 14, 210, 28
         )
         painter.setBrush(QColor(24, 26, 31, 215))
         painter.setPen(QPen(QColor(255, 255, 255, 26), 1))

@@ -215,12 +215,14 @@ class ScrcpyManager:
         bitrate: str = "4M",
         max_fps: int = 60,
         bounds_cache_sec: float = 0.5,
+        device_serial: Optional[str] = None,
     ) -> None:
         self.window_title = window_title
         self.max_size = max_size
         self.bitrate = bitrate
         self.max_fps = max(15, int(max_fps))
         self.bounds_cache_sec = max(0.0, float(bounds_cache_sec))
+        self.device_serial: Optional[str] = device_serial.strip() if device_serial else None
 
         self._scrcpy_proc: Optional[subprocess.Popen[bytes]] = None
         self._sct: Optional[mss.mss] = None
@@ -341,7 +343,7 @@ class ScrcpyManager:
                 exe,
                 f"--window-title={self.window_title}",
                 "--max-size=1600",
-                "--video-bit-rate=16M",
+                f"--video-bit-rate={self.bitrate}",
                 f"--max-fps={self.max_fps}",
                 "--no-audio",
                 "--window-borderless",
@@ -361,6 +363,8 @@ class ScrcpyManager:
                 "--window-width=1280",
                 "--window-height=576",
             ]
+        if self.device_serial:
+            cmd.extend(["--serial", self.device_serial])
         return self._spawn_scrcpy(cmd)
 
     def stop_live_scrcpy(self) -> None:

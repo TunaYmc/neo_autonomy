@@ -103,10 +103,14 @@ class BlackBoxSample:
     frame_w: int = 1280
     frame_h: int = 720
 
-    # Computed in background thread
+    # Computed / extended telemetry
     thermal_state: str = "NOMINAL"
     frame_luma: float = 0.0
     blur_score: float = 0.0
+    ego_motion_px: float = 0.0
+    dynamic_conf_thresh: float = 0.25
+    coast_taper: float = 0.0
+    search_yaw_active: bool = False
 
 
 @dataclass
@@ -176,12 +180,18 @@ class BlackBoxRecorder:
         "ds_ly",
         "ds_rx",
         "ds_ry",
+        "ego_motion_px",
+        "dynamic_conf_thresh",
+        "coast_taper",
+        "search_yaw_active",
     ]
 
     def __init__(self, config: Optional[AppConfig] = None, base_dir: Optional[Path] = None) -> None:
         self.config = config or AppConfig()
         self._base_dir = Path(base_dir) if base_dir is not None else Path.cwd()
-        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        max_q = max(1, int(getattr(self.config, "blackbox_max_queue_size", 180)))
+        self._queue: queue.Queue = queue.Queue(maxsize=max_q)
+        self._dropped_blackbox_samples: int = 0
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._active = False
@@ -222,7 +232,15 @@ class BlackBoxRecorder:
         self._saturation_frames: int = 0
         self._coast_frames: int = 0
         self._lost_frames: int = 0
+        self._jerk_samples: List[float] = []
+        self._jerk_exceed_count: int = 0
+        self._circle_err_dist_samples: List[float] = []
+        self._visual_fallback_sec: float = 0.0
         self._incident_log: List[Dict[str, Any]] = []
+
+    @property
+    def dropped_blackbox_samples(self) -> int:
+        return self._dropped_blackbox_samples
 
     @property
     def is_active(self) -> bool:
@@ -270,7 +288,9 @@ class BlackBoxRecorder:
         )
 
         # Reset state
-        self._queue = queue.SimpleQueue()
+        max_q = max(1, int(getattr(self.config, "blackbox_max_queue_size", 180)))
+        self._queue = queue.Queue(maxsize=max_q)
+        self._dropped_blackbox_samples = 0
         self._ring_buffer.clear()
         self._pending_incidents.clear()
         self._csv_batch.clear()
@@ -292,6 +312,10 @@ class BlackBoxRecorder:
         self._saturation_frames = 0
         self._coast_frames = 0
         self._lost_frames = 0
+        self._jerk_samples.clear()
+        self._jerk_exceed_count = 0
+        self._circle_err_dist_samples.clear()
+        self._visual_fallback_sec = 0.0
         self._incident_log.clear()
 
         self._last_flush_mono = time.monotonic()
@@ -304,20 +328,34 @@ class BlackBoxRecorder:
         self._thread.start()
         return self._session_dir
 
+    def _enqueue_bounded(self, item: Tuple[Any, ...]) -> None:
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._dropped_blackbox_samples += 1
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
+                self._dropped_blackbox_samples += 1
+
     def submit_sample(
         self, sample: BlackBoxSample, small_frame: Optional[np.ndarray] = None
     ) -> None:
-        """Non-blocking lock-free enqueue from the 30 Hz flight loop."""
+        """Non-blocking bounded enqueue from the flight loop (drops oldest when full)."""
         if not self._active:
             return
-        self._queue.put(("sample", sample, small_frame))
+        self._enqueue_bounded(("sample", sample, small_frame))
 
     def trigger_incident(self, event_type: str, reason: str = "") -> None:
         """Non-blocking incident trigger (e.g., MANUAL_BOOKMARK, PILOT_OVERRIDE)."""
         if not self._active:
             return
         ts_ms = int(time.time() * 1000)
-        self._queue.put(("incident", event_type, reason, ts_ms))
+        self._enqueue_bounded(("incident", event_type, reason, ts_ms))
 
     def stop_session(self) -> Optional[Path]:
         """Flush all pending samples/incidents, close CSV, and write flight_report.md."""
@@ -398,8 +436,11 @@ class BlackBoxRecorder:
                         state = f"FAIR({lvl})"
                     else:
                         state = f"NOMINAL({lvl})"
+                else:
+                    # Apple Silicon does not expose machdep.xcpm.cpu_thermal_level
+                    state = "UNKNOWN"
         except Exception:
-            state = "NOMINAL"
+            state = "UNKNOWN" if platform.system() == "Darwin" else "NOMINAL"
         self._thermal_state = state
         if state not in self._thermal_history:
             self._thermal_history.append(state)
@@ -413,9 +454,10 @@ class BlackBoxRecorder:
 
         jpeg_bytes: Optional[bytes] = None
         if small_frame is not None and getattr(small_frame, "size", 1) > 0:
-            luma, blur = self._compute_image_quality(small_frame)
-            sample.frame_luma = luma
-            sample.blur_score = blur
+            if sample.frame_luma == 0.0 and sample.blur_score == 0.0:
+                luma, blur = self._compute_image_quality(small_frame)
+                sample.frame_luma = luma
+                sample.blur_score = blur
             annotated = self._draw_hud_overlay(small_frame, sample)
             jpeg_bytes = self._encode_jpeg(annotated)
             if jpeg_bytes is not None:
@@ -429,6 +471,15 @@ class BlackBoxRecorder:
         self._inf_samples.append(sample.yolo_inf_ms)
         self._adb_samples.append(sample.adb_write_ms)
         self._age_samples.append(sample.frame_age_ms)
+        self._jerk_samples.append(sample.cmd_jerk)
+        profile = str(self._session_meta.get("profile", "BALANCED"))
+        jerk_thresh = 45.0 * {"CINEMATIC": 0.70, "BALANCED": 1.00, "DYNAMIC": 1.60}.get(profile, 1.00)
+        if sample.cmd_jerk > jerk_thresh:
+            self._jerk_exceed_count += 1
+        if sample.flight_mode == "CIRCLE":
+            self._circle_err_dist_samples.append(abs(sample.err_dist))
+        if sample.track_state == "VISUAL_FALLBACK":
+            self._visual_fallback_sec += max(0.0, sample.dt_ms) / 1000.0
         self._max_dropped = max(self._max_dropped, sample.dropped_frames)
         if sample.saturated_axes:
             self._saturation_frames += 1
@@ -757,6 +808,10 @@ class BlackBoxRecorder:
             round(s.ds_ly, 3),
             round(s.ds_rx, 3),
             round(s.ds_ry, 3),
+            round(s.ego_motion_px, 3),
+            round(s.dynamic_conf_thresh, 3),
+            round(s.coast_taper, 3),
+            int(s.search_yaw_active),
         ]
 
     @staticmethod
@@ -776,6 +831,8 @@ class BlackBoxRecorder:
         inf_avg, inf_p95, inf_max = self._stats(self._inf_samples)
         adb_avg, adb_p95, adb_max = self._stats(self._adb_samples)
         age_avg, age_p95, age_max = self._stats(self._age_samples)
+        jerk_avg, jerk_p95, jerk_max = self._stats(self._jerk_samples)
+        orb_avg, orb_p95, orb_max = self._stats(self._circle_err_dist_samples)
 
         lines = [
             f"# Uçuş Adli Raporu ({self._session_dir.name})",
@@ -792,7 +849,12 @@ class BlackBoxRecorder:
             f"| YOLO Çıkarım (`yolo_inf_ms`) | {inf_avg:.1f} ms | {inf_p95:.1f} ms | {inf_max:.1f} ms |",
             f"| ADB Yazım (`adb_write_ms`) | {adb_avg:.1f} ms | {adb_p95:.1f} ms | {adb_max:.1f} ms |",
             f"| Kare Yaşı (`frame_age_ms`) | {age_avg:.1f} ms | {age_p95:.1f} ms | {age_max:.1f} ms |",
+            f"| Komut Jerk (`cmd_jerk`) | {jerk_avg:.2f} | {jerk_p95:.2f} | {jerk_max:.2f} |",
             "",
+            f"- **Jerk Profil Eşik Aşımı:** {self._jerk_exceed_count} kare",
+            f"- **Orbit (`CIRCLE`) Yükseklik/Yarıçap Sapması:** ort={orb_avg:.3f}, P95={orb_p95:.3f}, maks={orb_max:.3f}",
+            f"- **`VISUAL_FALLBACK` Toplam Süresi:** {self._visual_fallback_sec:.2f} sn",
+            f"- **Düşen Kara Kutu Örneği (`dropped_blackbox_samples`):** {self._dropped_blackbox_samples}",
             f"- **Düşen Kare (`dropped_frames`):** {self._max_dropped}",
             f"- **Çubuk Doyumu (`saturated_axes`):** {self._saturation_frames} kare",
             f"- **Tahmin Modu (`KALMAN_COAST`):** {self._coast_frames} kare | **Kayıp (`LOST`):** {self._lost_frames} kare",

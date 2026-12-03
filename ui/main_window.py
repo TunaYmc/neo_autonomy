@@ -51,6 +51,7 @@ class CaptureWorker:
         self._stop_event = threading.Event()
         self._latest_ok: bool = False
         self._latest_frame: Optional[np.ndarray] = None
+        self._latest_frame_ts: float = 0.0
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -72,23 +73,31 @@ class CaptureWorker:
         with self._lock:
             return (self._latest_ok, self._latest_frame)
 
+    def get_latest_frame_with_ts(self) -> Tuple[bool, Optional[np.ndarray], float]:
+        with self._lock:
+            return (self._latest_ok, self._latest_frame, self._latest_frame_ts)
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             if not self._scrcpy.is_running or self._scrcpy.is_demo_mode:
                 with self._lock:
                     self._latest_ok = False
                     self._latest_frame = None
+                    self._latest_frame_ts = 0.0
                 self._stop_event.wait(0.03)
                 continue
 
             t0 = time.perf_counter()
             ok, frame = self._scrcpy.read_frame()
+            now_mono = time.monotonic()
             with self._lock:
                 self._latest_ok = ok
                 if ok and frame is not None:
                     self._latest_frame = frame
+                    self._latest_frame_ts = now_mono
                 elif not ok:
                     self._latest_frame = None
+                    self._latest_frame_ts = 0.0
             elapsed = time.perf_counter() - t0
             wait_sec = self._interval - elapsed
             if wait_sec > 0.001:
@@ -104,6 +113,7 @@ class InferenceWorker:
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._pending_frame: Optional[np.ndarray] = None
+        self._pending_frame_ts: float = 0.0
         self._latest_result: TrackResult = TrackResult(
             detections=[], locked_target=None, target_lost=False, missing_duration_sec=0.0
         )
@@ -127,10 +137,11 @@ class InferenceWorker:
             self._thread.join(timeout=2.0)
             self._thread = None
 
-    def submit_frame(self, frame: np.ndarray) -> None:
+    def submit_frame(self, frame: np.ndarray, frame_ts: float = 0.0) -> None:
         """Drop any previous unprocessed frame and store only the latest frame."""
         with self._lock:
             self._pending_frame = frame
+            self._pending_frame_ts = frame_ts if frame_ts > 0.0 else time.monotonic()
         self._wake_event.set()
 
     def get_latest_result(self) -> Tuple[TrackResult, float, float]:
@@ -147,13 +158,14 @@ class InferenceWorker:
 
             with self._lock:
                 frame = self._pending_frame
+                frame_ts = self._pending_frame_ts
                 self._pending_frame = None
 
             if frame is None:
                 continue
 
             t0 = time.perf_counter()
-            res = self._tracker.update(frame)
+            res = self._tracker.update(frame, frame_ts=frame_ts)
             latency_ms = (time.perf_counter() - t0) * 1000.0
             done_ts = time.monotonic()
             with self._lock:
@@ -248,7 +260,7 @@ class HealthPollWorker:
                 dev_state = "none"
                 phone_ok = False
             else:
-                dev_state = self._adb.get_device_state()
+                dev_state = self._adb.get_device_state(self._adb.device_serial)
                 if dev_state != self._last_logged_dev_state:
                     self._last_logged_dev_state = dev_state
                     print(f"[ADB] Cihaz durumu: {dev_state}")
@@ -302,6 +314,7 @@ class MainWindow(QMainWindow):
     """Top-level Apple Pro / Linear Dark command center window."""
 
     thread_error_occurred = Signal(str)
+    watchdog_triggered = Signal(str, str)
 
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         super().__init__()
@@ -309,13 +322,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("DJI Neo Autonomy")
         self.resize(1380, 820)
 
-        self.adb = ADBBridge()
+        self.adb = ADBBridge(device_serial=self.config.adb_device_serial)
         self.scrcpy = ScrcpyManager(
             window_title=self.config.scrcpy_window_title,
             max_size=self.config.scrcpy_max_size,
             bitrate=self.config.scrcpy_bitrate,
             max_fps=self.config.scrcpy_max_fps,
             bounds_cache_sec=self.config.scrcpy_bounds_cache_sec,
+            device_serial=self.config.adb_device_serial,
         )
         self.tracker = VisionTracker(self.config, load_model=True)
         self.pd = PDController(self.config)
@@ -326,8 +340,10 @@ class MainWindow(QMainWindow):
             poll_hz=self.config.dualsense_poll_hz,
             triangle_button_index=self.config.dualsense_triangle_button,
             bookmark_debounce_sec=self.config.dualsense_bookmark_debounce_sec,
+            estop_button_index=self.config.dualsense_estop_button,
         )
         self.blackbox = BlackBoxRecorder(self.config)
+        self._bb_stop_thread: Optional[threading.Thread] = None
         self._prev_cmd_tuple: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
         self._step: int = 1
@@ -352,13 +368,30 @@ class MainWindow(QMainWindow):
         self._scrcpy_started: bool = False
         self._last_tick_ts: float = time.perf_counter()
         self._fps_smooth: float = 0.0
+        self._last_track_seq: int = 0
+        self._last_inf_frame_ts: float = 0.0
+        self._ego_motion_ema_px: float = 0.0
+        self._was_coasting: bool = False
+        self._yaw_search_active: bool = False
+        self._yaw_search_start_ts: float = 0.0
+        self._yaw_search_dir: int = 1
+        self._last_err_x_sign: int = 1
 
         self._build_ui()
         for btn in (self.demo_btn, self.estop_btn):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._wire_signals()
         self.thread_error_occurred.connect(self._on_thread_error)
+        self.watchdog_triggered.connect(self._on_watchdog_triggered)
         self.wizard.set_status_dots(False, False, False, self.tracker.device)
+
+        self._ui_heartbeat_ts: float = time.monotonic()
+        self._watchdog_stop_event = threading.Event()
+        # Monitors 16ms UI tick stalls while tracking (not a hard process-crash protection)
+        self._watchdog_thread = threading.Thread(
+            target=self._ui_watchdog_loop, name="UIWatchdogThread", daemon=True
+        )
+        self._watchdog_thread.start()
 
         self.capture_worker = CaptureWorker(self.scrcpy, target_fps=self.config.target_fps)
         self.inference_worker = InferenceWorker(self.tracker)
@@ -479,7 +512,8 @@ class MainWindow(QMainWindow):
         self.wizard.max_speed_changed.connect(self._on_max_speed_changed)
 
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_tracking)
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.emergency_stop)
+        esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.emergency_stop)
+        esc_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
         QShortcut(
             QKeySequence(Qt.Key.Key_G),
             self,
@@ -692,12 +726,19 @@ class MainWindow(QMainWindow):
     # 33ms (~30 FPS) Main Loop Tick
     # ------------------------------------------------------------------
     def _on_frame_tick(self) -> None:
+        self._ui_heartbeat_ts = time.monotonic()
         now = time.perf_counter()
         dt = max(1e-4, now - self._last_tick_ts)
         self._last_tick_ts = now
 
         # Poll DualSense on Main Thread (SDL2 requirement on Windows)
         lx, ly, rx, ry, ds_active = self.dualsense.poll()
+        if self.dualsense.consume_estop_event():
+            self.emergency_stop()
+            return
+        if self.dualsense.consume_disconnect_event() and self._is_tracking:
+            self._on_dualsense_disconnected()
+            return
         if self.dualsense.consume_override_event():
             self._on_dualsense_override()
         if self.dualsense.consume_bookmark_event():
@@ -706,8 +747,9 @@ class MainWindow(QMainWindow):
         demo_mode = self.scrcpy.is_demo_mode
         if demo_mode:
             ok, frame = self.scrcpy.read_frame()
+            frame_ts = time.monotonic()
         else:
-            ok, frame = self.capture_worker.get_latest_frame()
+            ok, frame, frame_ts = self.capture_worker.get_latest_frame_with_ts()
 
         if ok and frame is not None:
             if not self.scrcpy.last_frame_is_stale:
@@ -723,20 +765,53 @@ class MainWindow(QMainWindow):
             self._sync_default_joystick_geometry(fw, fh)
 
             # Non-blocking submit: overwrites older unprocessed frame
-            self.inference_worker.submit_frame(frame)
+            self.inference_worker.submit_frame(frame, frame_ts=frame_ts)
             track_res, inf_ms, result_ts = self.inference_worker.get_latest_result()
 
-            if self._is_tracking and track_res.target_lost:
-                self._on_target_lost()
+            if self._yaw_search_active and (
+                track_res.locked_target is not None or track_res.reacquired
+            ):
+                self._yaw_search_active = False
+                self.tracker.set_yaw_search_active(False)
+                self.pd.begin_reacquire_ramp(0.45)
 
+            if self._is_tracking and track_res.target_lost:
+                if self._yaw_search_active:
+                    if (time.monotonic() - self._yaw_search_start_ts) >= self.config.yaw_search_duration_sec:
+                        self._yaw_search_active = False
+                        self.tracker.set_yaw_search_active(False)
+                        self._on_target_lost()
+                else:
+                    safe_mode_off = self.pd.speed_limit_pct > (self.config.safe_mode_speed_limit + 1e-6)
+                    if (
+                        self.config.yaw_search_enabled
+                        and safe_mode_off
+                        and self.adb.supports_dual_touch
+                    ):
+                        self._yaw_search_active = True
+                        self._yaw_search_start_ts = time.monotonic()
+                        self._yaw_search_dir = (
+                            (1 if track_res.target_vel_x >= 0.0 else -1)
+                            if abs(track_res.target_vel_x) >= 10.0
+                            else self._last_err_x_sign
+                        )
+                        self.tracker.set_yaw_search_active(True)
+                    else:
+                        self._on_target_lost()
+
+            ref_ts = track_res.frame_ts if track_res.frame_ts > 0.0 else result_ts
             inference_stale = (
-                result_ts > 0.0
-                and (time.monotonic() - result_ts) > self.config.inference_stale_timeout_sec
+                ref_ts > 0.0
+                and (time.monotonic() - ref_ts) > self.config.inference_stale_timeout_sec
             )
-            has_active_target = (track_res.locked_target is not None) or (
-                track_res.is_coasting
-                and track_res.smooth_cx is not None
-                and track_res.smooth_area is not None
+            has_active_target = (
+                self._yaw_search_active
+                or (track_res.locked_target is not None)
+                or (
+                    track_res.is_coasting
+                    and track_res.smooth_cx is not None
+                    and track_res.smooth_area is not None
+                )
             )
 
             pd_out: Optional[PDOutput] = None
@@ -753,7 +828,6 @@ class MainWindow(QMainWindow):
             ):
                 if fh > fw:
                     self._set_tracking(False)
-                    self.adb.release_touch()
                 else:
                     jcx, jcy = self._joystick_center
                     ljcx, ljcy = (
@@ -761,55 +835,132 @@ class MainWindow(QMainWindow):
                         if self._left_joystick_center is not None
                         else (None, None)
                     )
-                    target_cx = (
-                        track_res.smooth_cx
-                        if track_res.smooth_cx is not None
-                        else track_res.locked_target.cx  # type: ignore[union-attr]
-                    )
-                    target_area_now = (
-                        track_res.smooth_area
-                        if track_res.smooth_area is not None
-                        else track_res.locked_target.area  # type: ignore[union-attr]
-                    )
-                    target_height_now = (
-                        track_res.smooth_height
-                        if track_res.smooth_height is not None
-                        else (
-                            track_res.locked_target.height
-                            if track_res.locked_target is not None
-                            else None
-                        )
-                    )
-                    if track_res.is_coasting:
-                        # Safe hover in KALMAN_COAST: lock pitch & roll to 0.0
-                        pd_out = PDOutput(
-                            touch_x=int(round(jcx)),
-                            touch_y=int(round(jcy)),
-                            roll_offset=0.0,
-                            pitch_offset=0.0,
-                            err_x=0.0,
-                            norm_area_err=0.0,
-                            left_touch_x=int(round(ljcx)) if ljcx is not None else None,
-                            left_touch_y=int(round(ljcy)) if ljcy is not None else None,
-                            yaw_offset=0.0,
-                        )
-                    else:
-                        pd_out = self.pd.compute(
-                            target_cx=target_cx,
-                            current_area=target_area_now,
-                            target_area=self.tracker.target_area,
-                            frame_width=fw,
+                    if self._yaw_search_active and ljcx is not None and ljcy is not None:
+                        pd_out = self.pd.compute_yaw_search(
+                            direction=self._yaw_search_dir,
+                            speed_pct=self.config.yaw_search_speed_pct,
+                            dt=dt,
                             joy_cx=jcx,
                             joy_cy=jcy,
-                            dt=dt,
                             left_joy_cx=ljcx,
                             left_joy_cy=ljcy,
-                            user_lx=lx,
-                            user_ly=ly,
-                            current_height=target_height_now,
-                            target_height=self.tracker.target_height,
                         )
-                    if not demo_mode:
+                    elif track_res.is_coasting:
+                        if not self._was_coasting:
+                            self.pd.sync_slew_to_zero()
+                            self._was_coasting = True
+                        safe_mode_off = self.pd.speed_limit_pct > (self.config.safe_mode_speed_limit + 1e-6)
+                        if (
+                            self.config.coast_soft_taper_enabled
+                            and safe_mode_off
+                            and track_res.coast_taper > 0.0
+                            and track_res.smooth_cx is not None
+                        ):
+                            taper_scale = min(0.5, track_res.coast_taper)
+                            # Freeze target area during soft-coast so pitch does not surge
+                            pd_out = self.pd.compute(
+                                target_cx=track_res.smooth_cx,
+                                current_area=self.tracker.target_area,
+                                target_area=self.tracker.target_area,
+                                frame_width=fw,
+                                joy_cx=jcx,
+                                joy_cy=jcy,
+                                dt=dt,
+                                left_joy_cx=ljcx,
+                                left_joy_cy=ljcy,
+                                user_lx=lx,
+                                user_ly=ly,
+                                speed_scale=taper_scale,
+                            )
+                        else:
+                            # Safe hover in KALMAN_COAST: lock pitch & roll to 0.0
+                            pd_out = PDOutput(
+                                touch_x=int(round(jcx)),
+                                touch_y=int(round(jcy)),
+                                roll_offset=0.0,
+                                pitch_offset=0.0,
+                                err_x=0.0,
+                                norm_area_err=0.0,
+                                left_touch_x=int(round(ljcx)) if ljcx is not None else None,
+                                left_touch_y=int(round(ljcy)) if ljcy is not None else None,
+                                yaw_offset=0.0,
+                            )
+                    else:
+                        if self._was_coasting or track_res.reacquired:
+                            self._was_coasting = False
+                            self.pd.begin_reacquire_ramp(0.45)
+
+                        target_cx = (
+                            track_res.smooth_cx
+                            if track_res.smooth_cx is not None
+                            else track_res.locked_target.cx  # type: ignore[union-attr]
+                        )
+                        target_area_now = (
+                            track_res.smooth_area
+                            if track_res.smooth_area is not None
+                            else track_res.locked_target.area  # type: ignore[union-attr]
+                        )
+                        target_height_now = (
+                            track_res.smooth_height
+                            if track_res.smooth_height is not None
+                            else (
+                                track_res.locked_target.height
+                                if track_res.locked_target is not None
+                                else None
+                            )
+                        )
+                        speed_scale = 0.5 if track_res.track_state == "VISUAL_FALLBACK" else 1.0
+                        if track_res.seq != self._last_track_seq:
+                            inf_dt = (
+                                (track_res.frame_ts - self._last_inf_frame_ts)
+                                if (self._last_inf_frame_ts > 0.0 and track_res.frame_ts > self._last_inf_frame_ts)
+                                else dt
+                            )
+                            self._last_track_seq = track_res.seq
+                            self._last_inf_frame_ts = track_res.frame_ts
+                            pd_out = self.pd.compute(
+                                target_cx=target_cx,
+                                current_area=target_area_now,
+                                target_area=self.tracker.target_area,
+                                frame_width=fw,
+                                joy_cx=jcx,
+                                joy_cy=jcy,
+                                dt=inf_dt,
+                                left_joy_cx=ljcx,
+                                left_joy_cy=ljcy,
+                                user_lx=lx,
+                                user_ly=ly,
+                                current_height=target_height_now,
+                                target_height=self.tracker.target_height,
+                                speed_scale=speed_scale,
+                            )
+                            if abs(pd_out.err_x) > 1e-4:
+                                self._last_err_x_sign = 1 if pd_out.err_x >= 0.0 else -1
+                        else:
+                            pd_out = self.pd.step_slew_only(
+                                dt=dt,
+                                joy_cx=jcx,
+                                joy_cy=jcy,
+                                left_joy_cx=ljcx,
+                                left_joy_cy=ljcy,
+                                user_lx=lx,
+                                user_ly=ly,
+                                speed_scale=speed_scale,
+                            )
+
+                    if self.config.ego_comp_enabled and pd_out is not None:
+                        yaw_norm = pd_out.post_slew_yaw / max(1.0, float(self.pd.left_max_radius))
+                        raw_ego = (
+                            0.0
+                            if abs(yaw_norm) < 0.05
+                            else (-yaw_norm * self.config.ego_yaw_px_per_unit * dt)
+                        )
+                        self._ego_motion_ema_px = (0.4 * raw_ego) + (0.6 * self._ego_motion_ema_px)
+                        self.tracker.set_ego_motion_px(self._ego_motion_ema_px)
+                    else:
+                        self._ego_motion_ema_px = 0.0
+                        self.tracker.set_ego_motion_px(0.0)
+                    if not demo_mode and self._is_tracking:
                         right_xy = self._clamp_frame_touch(
                             pd_out.touch_x, pd_out.touch_y, fw, fh
                         )
@@ -823,34 +974,38 @@ class MainWindow(QMainWindow):
                                 pd_out.left_touch_x, pd_out.left_touch_y, fw, fh
                             )
                             adb_left_xy = left_xy
-                            dual_ok = self.adb.send_dual_touch(
-                                left_xy, right_xy, fw, fh
-                            )
+                            if not self._is_tracking:
+                                dual_ok = False
+                            else:
+                                dual_ok = self.adb.send_dual_touch(
+                                    left_xy, right_xy, fw, fh
+                                )
                             adb_packet_sent = dual_ok
-                            if not dual_ok:
+                            if not dual_ok and self._is_tracking:
                                 if self._flight_mode == "CIRCLE":
-                                    self._set_tracking(False)
-                                    self.adb.release_touch()
-                                    self.wizard.set_alert(
-                                        Alert(
-                                            severity="critical",
-                                            title="Çift Joystick Bağlantısı Kesildi",
-                                            instruction="Circle modunda yan savrulmayı önlemek için dron durduruldu.",
+                                    rel_ok = self._set_tracking(False)
+                                    if rel_ok:
+                                        self.wizard.set_alert(
+                                            Alert(
+                                                severity="critical",
+                                                title="Çift Joystick Bağlantısı Kesildi",
+                                                instruction="Circle modunda yan savrulmayı önlemek için dron durduruldu.",
+                                            )
                                         )
-                                    )
                                 else:
                                     # Fallback to single-touch Right Stick in FOLLOW mode
                                     adb_packet_sent = self.adb.send_touch_move(
                                         right_xy[0], right_xy[1], fw, fh
                                     )
                         else:
-                            adb_packet_sent = self.adb.send_touch_move(
-                                right_xy[0], right_xy[1], fw, fh
-                            )
+                            if self._is_tracking:
+                                adb_packet_sent = self.adb.send_touch_move(
+                                    right_xy[0], right_xy[1], fw, fh
+                                )
                         adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
             elif self._is_tracking:
                 # Immediately lift touch if inference stalled or no locked/coasting target
-                self.adb.release_touch()
+                self._release_touch_or_alarm()
 
             if self.blackbox.is_active:
                 cur_cmd = (
@@ -932,6 +1087,12 @@ class MainWindow(QMainWindow):
                     ds_ry=ry,
                     frame_w=fw,
                     frame_h=fh,
+                    frame_luma=track_res.frame_luma,
+                    blur_score=track_res.blur_score,
+                    ego_motion_px=track_res.ego_motion_px,
+                    dynamic_conf_thresh=track_res.dynamic_conf_thresh,
+                    coast_taper=track_res.coast_taper,
+                    search_yaw_active=self._yaw_search_active,
                 )
                 self.blackbox.submit_sample(bb_sample, small_frame)
 
@@ -957,6 +1118,9 @@ class MainWindow(QMainWindow):
                 pd_out,
                 inf_ms,
                 coasting_pt=coasting_pt,
+                track_state=track_res.track_state,
+                blur_score=track_res.blur_score,
+                yaw_search_active=self._yaw_search_active,
             )
             self.fps_lbl.setText(f"{self._fps_smooth:.1f} FPS")
             self.latency_lbl.setText(f"{inf_ms:.1f} ms")
@@ -1006,10 +1170,10 @@ class MainWindow(QMainWindow):
         self.wizard.set_left_joystick_enabled(left_allowed)
         self.canvas.set_left_joystick_enabled(left_allowed)
         if self._is_tracking and alert.severity == "critical":
-            self._set_tracking(False)
-            self.adb.release_touch()
-            self.canvas.set_critical_overlay(alert.instruction)
-            self.wizard.set_alert(alert)
+            rel_ok = self._set_tracking(False)
+            if rel_ok:
+                self.canvas.set_critical_overlay(alert.instruction)
+                self.wizard.set_alert(alert)
         elif not (ds_active and not self._is_tracking):
             self.wizard.set_alert(alert)
 
@@ -1182,13 +1346,13 @@ class MainWindow(QMainWindow):
         self.pd.set_orbit_speed(speed_pct)
 
     def _on_flight_profile_changed(self, profile: str, save: bool = True) -> None:
-        # (kp_roll, kp_yaw, expo, kd_scale, kp_pitch, alpha_pos, alpha_area, slew_rate)
+        # (kp_roll, kp_yaw, expo, kd_scale, kp_pitch, alpha_pos, alpha_area, slew_rate, jerk_scale)
         presets = {
-            "CINEMATIC": (0.95, 0.90, 0.70, 1.15, 180.0, 0.20, 0.10, 0.65),
-            "BALANCED": (1.25, 1.20, 0.55, 1.00, 220.0, 0.25, 0.12, 0.80),
-            "DYNAMIC": (1.60, 1.55, 0.25, 0.85, 270.0, 0.45, 0.25, 1.40),
+            "CINEMATIC": (0.95, 0.90, 0.70, 1.15, 180.0, 0.20, 0.10, 0.65, 0.70),
+            "BALANCED": (1.25, 1.20, 0.55, 1.00, 220.0, 0.25, 0.12, 0.80, 1.00),
+            "DYNAMIC": (1.60, 1.55, 0.25, 0.85, 270.0, 0.45, 0.25, 1.40, 1.60),
         }
-        kp_r, kp_y, expo, kd_s, kp_p, a_pos, a_area, slew = presets.get(
+        kp_r, kp_y, expo, kd_s, kp_p, a_pos, a_area, slew, jerk_s = presets.get(
             profile, presets["BALANCED"]
         )
         self._flight_profile = profile
@@ -1200,6 +1364,7 @@ class MainWindow(QMainWindow):
         self.pd.kd_pitch = self.config.kd_pitch * kd_s
         self.pd.set_expo_factor(expo)
         self.pd.set_slew_rate(slew)
+        self.pd.set_jerk_scale(jerk_s)
         self.tracker.set_ema_alphas(a_pos, a_area)
         if save:
             self._save_calibration_profile()
@@ -1230,10 +1395,84 @@ class MainWindow(QMainWindow):
             return
         self._set_tracking(not self._is_tracking)
 
-    def _set_tracking(self, active: bool) -> None:
-        self._is_tracking = active
-        self.dualsense.set_autonomous_active(active)
+    def _release_touch_or_alarm(self, emergency: bool = False) -> bool:
+        """Release virtual touch and raise a critical alarm if all retries fail."""
+        ok = self.adb.release_touch(emergency=emergency)
+        if not ok:
+            alarm = Alert(
+                severity="critical",
+                title="Sanal Joystick Bırakılamadı! Kontrolü Devralın",
+                instruction="Sanal joystick bırakma komutu başarısız oldu! Kontrolü derhal devralın.",
+            )
+            self.canvas.set_critical_overlay(alarm.instruction)
+            self.wizard.set_alert(alarm)
+        return ok
+
+    def _wait_blackbox_stop(self) -> None:
+        if self._bb_stop_thread is not None and self._bb_stop_thread.is_alive():
+            self._bb_stop_thread.join(timeout=5.0)
+        self._bb_stop_thread = None
+
+    def _stop_blackbox_async(self) -> None:
+        if not self.blackbox.is_active:
+            return
+        self._wait_blackbox_stop()
+        t = threading.Thread(
+            target=self.blackbox.stop_session,
+            name="BlackBoxStopThread",
+            daemon=True,
+        )
+        self._bb_stop_thread = t
+        t.start()
+
+    def _ui_watchdog_loop(self) -> None:
+        """Watch 16ms UI tick heartbeat while tracking; does NOT protect against hard process crashes."""
+        while not self._watchdog_stop_event.wait(0.05):
+            if not self._is_tracking:
+                continue
+            elapsed = time.monotonic() - self._ui_heartbeat_ts
+            if elapsed > self.config.ui_watchdog_timeout_sec:
+                self._is_tracking = False
+                ok = self.adb.release_touch(emergency=True)
+                if ok:
+                    self.watchdog_triggered.emit(
+                        "UI Donması Algılandı (Watchdog)",
+                        f"Arayüz {elapsed:.2f} sn yanıt vermedi. Güvenlik için joystick bırakıldı.",
+                    )
+                else:
+                    self.watchdog_triggered.emit(
+                        "Sanal Joystick Bırakılamadı! Kontrolü Devralın",
+                        "UI donması sonrası sanal joystick bırakma komutu başarısız oldu!",
+                    )
+
+    def _on_watchdog_triggered(self, title: str, instruction: str) -> None:
+        self._set_tracking(False, emergency=True)
+        self.canvas.set_critical_overlay(instruction)
+        self.wizard.set_alert(Alert(severity="critical", title=title, instruction=instruction))
+
+    def _on_dualsense_disconnected(self) -> None:
+        rel_ok = self._set_tracking(False, emergency=True)
+        if rel_ok:
+            msg = "Uçuş sırasında DualSense bağlantısı kesildi! Otonomi durduruldu."
+            self.canvas.set_critical_overlay(msg)
+            self.wizard.set_alert(
+                Alert(severity="critical", title="DualSense Bağlantısı Koptu!", instruction=msg)
+            )
+
+    def _set_tracking(self, active: bool, emergency: bool = False) -> bool:
         if active:
+            self._wait_blackbox_stop()
+            self.adb.clear_estop_latch()
+            self._ui_heartbeat_ts = time.monotonic()
+            self._last_track_seq = 0
+            self._last_inf_frame_ts = 0.0
+            self._ego_motion_ema_px = 0.0
+            self._was_coasting = False
+            self._yaw_search_active = False
+            self.tracker.set_yaw_search_active(False)
+            self.tracker.set_ego_motion_px(0.0)
+            self._is_tracking = True
+            self.dualsense.set_autonomous_active(True)
             self.health.mark_frame_received()
             self.pd.reset()
             self._prev_cmd_tuple = (0.0, 0.0, 0.0)
@@ -1259,15 +1498,24 @@ class MainWindow(QMainWindow):
                     "frame_h": self._last_frame_h,
                 }
             )
-        else:
-            self.adb.release_touch()
-            self.blackbox.stop_session()
-        self.canvas.set_tracking_active(active)
-        self.wizard.set_tracking_active(active)
-        if active:
+            self.canvas.set_tracking_active(True)
+            self.wizard.set_tracking_active(True)
             self.wizard.set_manual_flight_active(False)
             self.canvas.set_manual_active(False)
             self.canvas.set_critical_overlay("")
+            return True
+
+        release_ok = self._release_touch_or_alarm(emergency=emergency)
+        self._is_tracking = False
+        self._yaw_search_active = False
+        self._was_coasting = False
+        self.tracker.set_yaw_search_active(False)
+        self.tracker.set_ego_motion_px(0.0)
+        self.dualsense.set_autonomous_active(False)
+        self._stop_blackbox_async()
+        self.canvas.set_tracking_active(False)
+        self.wizard.set_tracking_active(False)
+        return release_ok
 
     def _on_dualsense_manual_sticks(
         self, lx: float, ly: float, rx: float, ry: float, is_active: bool
@@ -1277,11 +1525,11 @@ class MainWindow(QMainWindow):
         fw, fh = self._last_frame_w, self._last_frame_h
         if fw <= 0 or fh <= 0 or fh >= fw or self._joystick_center is None:
             if fh >= fw and fh > 0:
-                self.adb.release_touch()
+                self._release_touch_or_alarm()
             return
 
         if not is_active:
-            self.adb.release_touch()
+            self._release_touch_or_alarm()
             return
 
         rjx, rjy = self._joystick_center
@@ -1305,9 +1553,9 @@ class MainWindow(QMainWindow):
         )
 
         if self.adb.supports_dual_touch:
-            self.adb.send_dual_touch(left_xy, right_xy, fw, fh)
+            self.adb.send_dual_touch(left_xy, right_xy, fw, fh, autonomous=False)
         else:
-            self.adb.send_touch_move(right_xy[0], right_xy[1], fw, fh)
+            self.adb.send_touch_move(right_xy[0], right_xy[1], fw, fh, autonomous=False)
 
     def _on_dualsense_override(self) -> None:
         if self._is_tracking:
@@ -1315,61 +1563,69 @@ class MainWindow(QMainWindow):
                 self.blackbox.trigger_incident(
                     "PILOT_OVERRIDE", "DualSense sag cubuk mudahalesi"
                 )
-            self._set_tracking(False)
-            self.adb.release_touch()
+            rel_ok = self._set_tracking(False)
             self._flight_mode = "MANUAL"
             self.wizard.set_flight_mode("MANUAL")
             self.canvas.set_flight_mode("MANUAL")
-            self.wizard.set_alert(
-                Alert(
-                    severity="info",
-                    title="MANUAL",
-                    instruction="Sağ çubuk müdahalesi algılandı. Kontrol sizde.",
+            if rel_ok:
+                self.wizard.set_alert(
+                    Alert(
+                        severity="info",
+                        title="MANUAL",
+                        instruction="Sağ çubuk müdahalesi algılandı. Kontrol sizde.",
+                    )
                 )
-            )
 
     def _on_target_lost(self) -> None:
-        self._set_tracking(False)
-        self.adb.release_touch()
+        self._yaw_search_active = False
+        self.tracker.set_yaw_search_active(False)
+        rel_ok = self._set_tracking(False)
         self.pd.reset()
         self.tracker.clear_target()
         self._follow_distance_pct = 0
         self.wizard.reset_distance_slider()
-        self.wizard.set_alert(
-            Alert(
-                severity="warning",
-                title="Hedef Kayboldu",
-                instruction="Hedef 1.2 sn bulunamadı. Dron sabitlendi.",
+        if rel_ok:
+            self.wizard.set_alert(
+                Alert(
+                    severity="warning",
+                    title="Hedef Kayboldu",
+                    instruction="Hedef 1.2 sn bulunamadı. Dron sabitlendi.",
+                )
             )
-        )
         self._set_step(3)
 
     def _on_freeze_alert(self, alert: Alert) -> None:
-        self._set_tracking(False)
-        self.canvas.set_critical_overlay(alert.instruction)
-        self.wizard.set_alert(alert)
+        rel_ok = self._set_tracking(False)
+        if rel_ok:
+            self.canvas.set_critical_overlay(alert.instruction)
+            self.wizard.set_alert(alert)
 
     def _on_thread_error(self, message: str) -> None:
-        self._set_tracking(False)
-        self.adb.release_touch()
-        self.canvas.set_critical_overlay(message)
-        self.wizard.set_alert(Alert("critical", "Arka Plan Hatası", message))
+        rel_ok = self._set_tracking(False)
+        if rel_ok:
+            self.canvas.set_critical_overlay(message)
+            self.wizard.set_alert(Alert("critical", "Arka Plan Hatası", message))
 
     def emergency_stop(self) -> None:
-        self._set_tracking(False)
-        self.adb.release_touch()
-        self.wizard.set_alert(
-            Alert(
-                severity="warning",
-                title="HOVER",
-                instruction="Acil durdurma aktif. Dron havada sabit.",
+        self._yaw_search_active = False
+        self.tracker.set_yaw_search_active(False)
+        rel_ok = self._set_tracking(False, emergency=True)
+        if rel_ok:
+            self.wizard.set_alert(
+                Alert(
+                    severity="warning",
+                    title="HOVER",
+                    instruction="Acil durdurma aktif. Dron havada sabit.",
+                )
             )
-        )
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        self.adb.release_touch(emergency=True)
+        self._watchdog_stop_event.set()
         self.ui_timer.stop()
         self.status_timer.stop()
         self._save_calibration_profile()
+        self._wait_blackbox_stop()
         self.blackbox.stop_session()
         self.capture_worker.stop()
         self.inference_worker.stop()

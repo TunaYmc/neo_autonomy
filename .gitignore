@@ -3,6 +3,7 @@ __pycache__/
 *$py.class
 venv/
 .venv/
+.venv-test/
 *.pt
 .DS_Store
 logs/
