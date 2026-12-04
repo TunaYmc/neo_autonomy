@@ -12,7 +12,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -20,6 +20,12 @@ import torch
 from ultralytics import YOLO
 
 from config import AppConfig
+from core.pilot_profile import (
+    PilotProfile,
+    build_pilot_profile,
+    filter_pilot_candidates,
+    select_default_pilot_candidate,
+)
 
 
 def compute_inference_scale(
@@ -46,6 +52,7 @@ class Detection:
     y1: float
     x2: float
     y2: float
+    keypoints: Optional[Any] = None
 
     @property
     def cx(self) -> float:
@@ -246,8 +253,14 @@ class VisionTracker:
         if sys.platform == "win32":
             torch.set_num_threads(6)
         self.device = self._select_device()
-        self._model: Optional[YOLO] = None
-        self._lock = threading.Lock()
+        self._det_model: Optional[YOLO] = None
+        self._pose_model: Optional[YOLO] = None
+        self._active_model_mode: str = "det"
+        self._models_warmed_up: bool = False
+        self._warmup_thread: Optional[threading.Thread] = None
+        self._pilot_profile: Optional[PilotProfile] = None
+        self._selected_pilot_candidate: Optional[Detection] = None
+        self._lock = threading.RLock()
 
         self.locked_track_id: Optional[int] = None
         self.target_area: Optional[float] = None
@@ -294,6 +307,28 @@ class VisionTracker:
         if load_model:
             self.load_model()
 
+    @property
+    def _model(self) -> Optional[YOLO]:
+        return self._pose_model if self._active_model_mode == "pose" else self._det_model
+
+    @_model.setter
+    def _model(self, value: Optional[YOLO]) -> None:
+        self._det_model = value
+
+    @property
+    def active_model_mode(self) -> str:
+        with self._lock:
+            return self._active_model_mode
+
+    @property
+    def models_warmed_up(self) -> bool:
+        return self._models_warmed_up
+
+    @property
+    def pilot_profile(self) -> Optional[PilotProfile]:
+        with self._lock:
+            return self._pilot_profile
+
     @staticmethod
     def _select_device(torch_module=None) -> str:
         """Select compute device: mps (Apple Silicon) -> cuda (NVIDIA) -> cpu."""
@@ -304,20 +339,156 @@ class VisionTracker:
             return "cuda"
         return "cpu"
 
+    def _load_single_yolo(self, model_path: str) -> YOLO:
+        model = YOLO(model_path)
+        ckpt = getattr(model, "ckpt_path", None) or model_path
+        model_file = Path(str(ckpt))
+        if not model_file.is_file() or model_file.stat().st_size <= 1_000_000:
+            raise RuntimeError(
+                f"YOLOv8 model dosyasi gecersiz veya bozuk: {model_file}"
+            )
+        if hasattr(model, "to"):
+            model.to(self.device)
+        return model
+
     def load_model(self) -> None:
-        """Load YOLOv8n weights and verify model file exists and is non-empty (> 1 MB)."""
-        if self._model is None:
-            model = YOLO(self.config.yolo_model_path)
-            ckpt = getattr(model, "ckpt_path", None) or self.config.yolo_model_path
-            model_file = Path(str(ckpt))
-            if not model_file.is_file() or model_file.stat().st_size <= 1_000_000:
-                raise RuntimeError(
-                    f"YOLOv8 model dosyasi gecersiz veya bozuk: {model_file}"
-                )
-            if hasattr(model, "to"):
-                model.to(self.device)
-            self._model = model
-            print(f"[VISION] YOLOv8 cihazi: {self.device.upper()}")
+        """Load both yolov8n.pt and yolov8n-pose.pt weights and verify (> 1 MB)."""
+        if self._det_model is None:
+            self._det_model = self._load_single_yolo(self.config.yolo_model_path)
+        if self._pose_model is None:
+            self._pose_model = self._load_single_yolo(self.config.yolo_pose_model_path)
+        print(f"[VISION] YOLOv8 cihazi: {self.device.upper()}")
+
+    def warmup_models_async(self) -> None:
+        """Warm up both detection and pose models with dummy frames off the UI thread."""
+        if self._warmup_thread is not None and self._warmup_thread.is_alive():
+            return
+
+        def _do_warmup() -> None:
+            dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+            for model in (self._det_model, self._pose_model):
+                if model is None:
+                    continue
+                try:
+                    if hasattr(model, "predict"):
+                        model.predict(dummy, imgsz=320, device=self.device, verbose=False)
+                    elif hasattr(model, "track"):
+                        model.track(dummy, persist=False, imgsz=320, device=self.device, verbose=False)
+                except Exception:
+                    pass
+            self._models_warmed_up = True
+
+        self._warmup_thread = threading.Thread(
+            target=_do_warmup, name="VisionWarmupThread", daemon=True
+        )
+        self._warmup_thread.start()
+
+    @staticmethod
+    def _reset_model_bytetrack(model: Optional[YOLO]) -> None:
+        if model is None:
+            return
+        predictor = getattr(model, "predictor", None)
+        if predictor is not None and hasattr(predictor, "trackers"):
+            try:
+                for trk in predictor.trackers:
+                    if hasattr(trk, "reset"):
+                        trk.reset()
+                predictor.trackers = []
+            except Exception:
+                pass
+
+    def set_active_model_mode(self, mode: str) -> None:
+        """Switch active model pointer ('det' <-> 'pose') and reset ByteTrack/target lock."""
+        if mode not in ("det", "pose"):
+            raise ValueError(f"Unsupported model mode: {mode}")
+        with self._lock:
+            if self._active_model_mode != mode:
+                self._active_model_mode = mode
+                self.clear_target()
+                self._reset_model_bytetrack(self._det_model)
+                self._reset_model_bytetrack(self._pose_model)
+
+    def get_pilot_candidates(
+        self, frame_w: int, frame_h: int, detections: Optional[List[Detection]] = None
+    ) -> List[Detection]:
+        with self._lock:
+            dets = list(detections) if detections is not None else list(self._last_detections)
+            luma = self._current_frame_luma
+            blur = self._current_blur_score
+        return filter_pilot_candidates(
+            dets, frame_w, frame_h, blur, luma, blur_low_threshold=self.config.blur_low_threshold
+        )
+
+    def get_active_pilot_candidate(
+        self, frame_w: int, frame_h: int, detections: Optional[List[Detection]] = None
+    ) -> Optional[Detection]:
+        cands = self.get_pilot_candidates(frame_w, frame_h, detections=detections)
+        if not cands:
+            return None
+        with self._lock:
+            sel = self._selected_pilot_candidate
+        if sel is not None:
+            matched = next((c for c in cands if c.track_id == sel.track_id and c.track_id >= 0), None)
+            if matched is not None:
+                return matched
+        return select_default_pilot_candidate(cands, frame_w)
+
+    def select_pilot_candidate_at(
+        self,
+        x: float,
+        y: float,
+        frame_w: int = 0,
+        frame_h: int = 0,
+        detections: Optional[List[Detection]] = None,
+    ) -> Optional[Detection]:
+        """Select a pilot candidate by clicking inside its bounding box."""
+        if frame_w > 0 and frame_h > 0:
+            cands = self.get_pilot_candidates(frame_w, frame_h, detections=detections)
+        else:
+            with self._lock:
+                dets = list(detections) if detections is not None else list(self._last_detections)
+            cands = [d for d in dets if d.cls_id == 0]
+        hits = [d for d in cands if d.x1 <= x <= d.x2 and d.y1 <= y <= d.y2]
+        if not hits:
+            return None
+        chosen = min(hits, key=lambda d: d.area)
+        with self._lock:
+            self._selected_pilot_candidate = chosen
+        return chosen
+
+    def is_pilot_too_close(self, det: Detection, frame_h: int) -> bool:
+        if frame_h <= 0:
+            return False
+        return det.height > (float(frame_h) * float(self.config.pilot_max_capture_height_ratio))
+
+    def capture_pilot_profile(
+        self,
+        det: Optional[Detection] = None,
+        frame: Optional[np.ndarray] = None,
+        frame_h: int = 0,
+    ) -> Tuple[Optional[PilotProfile], str]:
+        """Save in-memory PilotProfile on explicit user action; reject if too close."""
+        with self._lock:
+            src_frame = frame if frame is not None else self._last_frame
+            if src_frame is None or getattr(src_frame, "ndim", 0) != 3:
+                return (None, "Görüntü karesi hazır değil.")
+            fh, fw = src_frame.shape[:2]
+            eff_h = frame_h if frame_h > 0 else fh
+            cand = det if det is not None else self.get_active_pilot_candidate(fw, eff_h)
+            if cand is None:
+                return (None, "Uygun pilot adayı bulunamadı.")
+            if self.is_pilot_too_close(cand, eff_h):
+                return (None, "Pilot kameraya çok yakın; biraz geri çekilin.")
+            prof = build_pilot_profile(src_frame, cand, eff_h)
+            if prof is None:
+                return (None, "Pilot renk profili çıkarılamadı.")
+            self._pilot_profile = prof
+            return (prof, "")
+
+    def clear_pilot_profile(self) -> None:
+        with self._lock:
+            self._pilot_profile = None
+            self._selected_pilot_candidate = None
 
     def set_ema_alphas(self, alpha_pos: float, alpha_area: float) -> None:
         with self._lock:
@@ -650,9 +821,15 @@ class VisionTracker:
                 )
             return self.evaluate_detections(detections_roi, now=now)
 
-        if self._model is None:
+        with self._lock:
+            active_model = self._pose_model if self._active_model_mode == "pose" else self._det_model
+            active_mode = self._active_model_mode
+        if active_model is None:
             self.load_model()
-        assert self._model is not None
+            with self._lock:
+                active_model = self._pose_model if self._active_model_mode == "pose" else self._det_model
+                active_mode = self._active_model_mode
+        assert active_model is not None
 
         orig_h, orig_w = frame.shape[:2]
         inf_w, inf_h, scale_x, scale_y = compute_inference_scale(
@@ -697,11 +874,13 @@ class VisionTracker:
                 box_h / max(1e-6, scale_y),
             )
 
-        results = self._model.track(
+        classes_arg = [0] if active_mode == "pose" else list(self.config.yolo_classes)
+        # Run track() unlocked so model switches on UI thread are never blocked by inference
+        results = active_model.track(
             yolo_input,
             persist=True,
             tracker=self.config.yolo_tracker,
-            classes=list(self.config.yolo_classes),
+            classes=classes_arg,
             conf=eff_conf,
             imgsz=self.config.yolo_imgsz,
             device=self.device,
@@ -715,6 +894,10 @@ class VisionTracker:
             cls_arr = boxes.cls.cpu().numpy() if boxes.cls is not None else []
             conf_arr = boxes.conf.cpu().numpy() if boxes.conf is not None else []
             id_arr = boxes.id.cpu().numpy() if boxes.id is not None else None
+            kpt_obj = getattr(results[0], "keypoints", None)
+            kpt_data = None
+            if kpt_obj is not None and getattr(kpt_obj, "data", None) is not None:
+                kpt_data = kpt_obj.data.cpu().numpy()
 
             for i in range(len(xyxy_arr)):
                 x1, y1, x2, y2 = [float(v) for v in xyxy_arr[i]]
@@ -726,6 +909,12 @@ class VisionTracker:
                 conf = float(conf_arr[i])
                 # Never fabricate fake sequential IDs if tracker didn't assign one
                 track_id = int(id_arr[i]) if id_arr is not None else -1
+                det_kpts = None
+                if kpt_data is not None and i < len(kpt_data):
+                    det_kpts = np.array(kpt_data[i], dtype=float, copy=True)
+                    if det_kpts.ndim == 2 and det_kpts.shape[1] >= 2:
+                        det_kpts[:, 0] *= scale_x
+                        det_kpts[:, 1] *= scale_y
                 det = Detection(
                     track_id=track_id,
                     cls_id=cls_id,
@@ -735,6 +924,7 @@ class VisionTracker:
                     y1=y1,
                     x2=x2,
                     y2=y2,
+                    keypoints=det_kpts,
                 )
                 if conf < self.config.yolo_conf_threshold:
                     with self._lock:

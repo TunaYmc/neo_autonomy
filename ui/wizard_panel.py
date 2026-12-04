@@ -122,6 +122,11 @@ class WizardPanel(QWidget):
     max_speed_changed = Signal(int)  # 20 .. 100 (%)
     joystick_radius_changed = Signal(str, int)  # "LEFT" or "RIGHT", radius_px
     calibrate_side_requested = Signal(str)  # "LEFT", "RIGHT", or ""
+    rth_enabled_changed = Signal(bool)
+    pilot_capture_mode_changed = Signal(bool)
+    pilot_save_requested = Signal()
+    pilot_reset_requested = Signal()
+    rth_toggle_requested = Signal()
 
     _STEP_TEXT = {
         1: "Nothing Phone 3'ü bağlayın (DualSense opsiyonel).",
@@ -345,6 +350,50 @@ class WizardPanel(QWidget):
             f"%{init_speed}",
         )
         self.speed_slider.valueChanged.connect(self._on_speed_changed)
+
+        # --- Hybrid RTH & Pilot Profile Controls ---
+        rth_hdr = QLabel("Hibrit RTH & Pilot Profili")
+        rth_hdr.setStyleSheet("font-size: 11px; font-weight: 600; color: #A1A1AA; border: none;")
+        m_layout.addWidget(rth_hdr)
+
+        rth_row1 = QHBoxLayout()
+        rth_row1.setSpacing(6)
+        self.rth_toggle_btn = QPushButton(
+            "Hibrit RTH Aktif: AÇIK" if self.config.rth_enabled else "Hibrit RTH Aktif: KAPALI"
+        )
+        self.rth_toggle_btn.setObjectName("ActionBtn")
+        self.rth_toggle_btn.setCheckable(True)
+        self.rth_toggle_btn.setChecked(bool(self.config.rth_enabled))
+        self.rth_toggle_btn.clicked.connect(self._on_rth_toggled)
+
+        self.pilot_capture_btn = QPushButton("Pilot Kayıt Modu")
+        self.pilot_capture_btn.setObjectName("ActionBtn")
+        self.pilot_capture_btn.setCheckable(True)
+        self.pilot_capture_btn.clicked.connect(self._on_pilot_capture_toggled)
+        rth_row1.addWidget(self.rth_toggle_btn, stretch=1)
+        rth_row1.addWidget(self.pilot_capture_btn, stretch=1)
+        m_layout.addLayout(rth_row1)
+
+        rth_row2 = QHBoxLayout()
+        rth_row2.setSpacing(6)
+        self.pilot_save_btn = QPushButton("Pilotu Kaydet")
+        self.pilot_save_btn.setObjectName("ActionBtn")
+        self.pilot_save_btn.clicked.connect(self.pilot_save_requested.emit)
+
+        self.pilot_reset_btn = QPushButton("Profili Sıfırla")
+        self.pilot_reset_btn.setObjectName("ActionBtn")
+        self.pilot_reset_btn.setEnabled(False)
+        self.pilot_reset_btn.clicked.connect(self.pilot_reset_requested.emit)
+        rth_row2.addWidget(self.pilot_save_btn, stretch=1)
+        rth_row2.addWidget(self.pilot_reset_btn, stretch=1)
+        m_layout.addLayout(rth_row2)
+
+        self.rth_start_btn = QPushButton("RTH Başlat (R)")
+        self.rth_start_btn.setObjectName("PrimaryBtn")
+        self.rth_start_btn.setEnabled(False)
+        self.rth_start_btn.clicked.connect(self.rth_toggle_requested.emit)
+        m_layout.addWidget(self.rth_start_btn)
+
         root.addWidget(mode_card)
 
         # --- Card 4: Joystick Calibration Card ---
@@ -672,3 +721,34 @@ class WizardPanel(QWidget):
     def _on_speed_changed(self, value: int) -> None:
         self.speed_lbl.setText(f"%{value}")
         self.max_speed_changed.emit(value)
+
+    def _on_rth_toggled(self, checked: bool) -> None:
+        self.rth_toggle_btn.setText(
+            "Hibrit RTH Aktif: AÇIK" if checked else "Hibrit RTH Aktif: KAPALI"
+        )
+        self.rth_enabled_changed.emit(checked)
+
+    def _on_pilot_capture_toggled(self, checked: bool) -> None:
+        self.pilot_capture_mode_changed.emit(checked)
+
+    def set_pilot_capture_mode(self, active: bool) -> None:
+        self.pilot_capture_btn.blockSignals(True)
+        self.pilot_capture_btn.setChecked(active)
+        self.pilot_capture_btn.blockSignals(False)
+
+    def set_pilot_profile_locked(self, locked: bool) -> None:
+        self.pilot_reset_btn.setEnabled(locked)
+
+    def set_rth_ready(self, ready: bool) -> None:
+        self.rth_start_btn.setEnabled(bool(ready))
+
+    def set_rth_active(self, active: bool) -> None:
+        if active:
+            self.rth_start_btn.setText("RTH İptal (R)")
+            self.rth_start_btn.setStyleSheet(
+                "background: #FF453A; color: #FFFFFF; border: none; border-radius: 7px; "
+                "padding: 8px 12px; font-size: 12px; font-weight: 600;"
+            )
+        else:
+            self.rth_start_btn.setText("RTH Başlat (R)")
+            self.rth_start_btn.setStyleSheet("")

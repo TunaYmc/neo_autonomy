@@ -111,6 +111,11 @@ class BlackBoxSample:
     dynamic_conf_thresh: float = 0.25
     coast_taper: float = 0.0
     search_yaw_active: bool = False
+    rth_state: str = ""
+    rth_stop_reason: str = ""
+    rth_scan_step: int = 0
+    rth_fps: float = 0.0
+    pilot_hist_corr: float = 0.0
 
 
 @dataclass
@@ -184,6 +189,11 @@ class BlackBoxRecorder:
         "dynamic_conf_thresh",
         "coast_taper",
         "search_yaw_active",
+        "rth_state",
+        "rth_stop_reason",
+        "rth_scan_step",
+        "rth_fps",
+        "pilot_hist_corr",
     ]
 
     def __init__(self, config: Optional[AppConfig] = None, base_dir: Optional[Path] = None) -> None:
@@ -236,6 +246,11 @@ class BlackBoxRecorder:
         self._jerk_exceed_count: int = 0
         self._circle_err_dist_samples: List[float] = []
         self._visual_fallback_sec: float = 0.0
+        self._rth_duration_sec: float = 0.0
+        self._rth_states_seen: List[str] = []
+        self._rth_max_scan_step: int = 0
+        self._rth_fps_samples: List[float] = []
+        self._rth_stop_reason: str = ""
         self._incident_log: List[Dict[str, Any]] = []
 
     @property
@@ -316,6 +331,11 @@ class BlackBoxRecorder:
         self._jerk_exceed_count = 0
         self._circle_err_dist_samples.clear()
         self._visual_fallback_sec = 0.0
+        self._rth_duration_sec = 0.0
+        self._rth_states_seen.clear()
+        self._rth_max_scan_step = 0
+        self._rth_fps_samples.clear()
+        self._rth_stop_reason = ""
         self._incident_log.clear()
 
         self._last_flush_mono = time.monotonic()
@@ -480,6 +500,15 @@ class BlackBoxRecorder:
             self._circle_err_dist_samples.append(abs(sample.err_dist))
         if sample.track_state == "VISUAL_FALLBACK":
             self._visual_fallback_sec += max(0.0, sample.dt_ms) / 1000.0
+        if sample.rth_state:
+            self._rth_duration_sec += max(0.0, sample.dt_ms) / 1000.0
+            if sample.rth_state not in self._rth_states_seen:
+                self._rth_states_seen.append(sample.rth_state)
+            self._rth_max_scan_step = max(self._rth_max_scan_step, int(sample.rth_scan_step))
+            if sample.rth_fps > 0.0:
+                self._rth_fps_samples.append(sample.rth_fps)
+        if sample.rth_stop_reason:
+            self._rth_stop_reason = sample.rth_stop_reason
         self._max_dropped = max(self._max_dropped, sample.dropped_frames)
         if sample.saturated_axes:
             self._saturation_frames += 1
@@ -812,6 +841,11 @@ class BlackBoxRecorder:
             round(s.dynamic_conf_thresh, 3),
             round(s.coast_taper, 3),
             int(s.search_yaw_active),
+            s.rth_state,
+            s.rth_stop_reason,
+            int(s.rth_scan_step),
+            round(s.rth_fps, 2),
+            round(s.pilot_hist_corr, 4),
         ]
 
     @staticmethod
@@ -859,8 +893,26 @@ class BlackBoxRecorder:
             f"- **Çubuk Doyumu (`saturated_axes`):** {self._saturation_frames} kare",
             f"- **Tahmin Modu (`KALMAN_COAST`):** {self._coast_frames} kare | **Kayıp (`LOST`):** {self._lost_frames} kare",
             "",
-            f"## Tetiklenen Olaylar ({len(self._incident_log)})",
         ]
+        if self._rth_states_seen or self._rth_stop_reason:
+            rth_fps_avg = (
+                sum(self._rth_fps_samples) / len(self._rth_fps_samples)
+                if self._rth_fps_samples
+                else 0.0
+            )
+            lines.extend(
+                [
+                    "## Hibrit RTH Özeti",
+                    f"- **Süre:** {self._rth_duration_sec:.2f} sn",
+                    f"- **Durumlar:** {', '.join(self._rth_states_seen) if self._rth_states_seen else '-'}",
+                    f"- **Sonlanma Nedeni (`rth_stop_reason`):** {self._rth_stop_reason or '-'}",
+                    f"- **Taranan Adım Sayısı:** {self._rth_max_scan_step}",
+                    f"- **Ortalama `rth_fps`:** {rth_fps_avg:.1f} FPS",
+                    "- **Gizlilik Notu:** Kara kutu JPEG kareleri pilot görüntüsü içerebilir.",
+                    "",
+                ]
+            )
+        lines.append(f"## Tetiklenen Olaylar ({len(self._incident_log)})")
         if not self._incident_log:
             lines.append("- Herhangi bir anomali veya manuel yer imi kaydedilmedi.")
         else:

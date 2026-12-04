@@ -35,6 +35,7 @@ from core.blackbox import BlackBoxRecorder, BlackBoxSample
 from core.dualsense_guard import DualSenseGuard
 from core.health_guard import Alert, HealthGuard
 from core.pd_controller import PDController, PDOutput
+from core.rth_controller import RTHController
 from core.scrcpy_manager import ScrcpyManager
 from core.vision_tracker import TrackResult, VisionTracker
 from ui.video_canvas import VideoCanvas
@@ -341,7 +342,11 @@ class MainWindow(QMainWindow):
             triangle_button_index=self.config.dualsense_triangle_button,
             bookmark_debounce_sec=self.config.dualsense_bookmark_debounce_sec,
             estop_button_index=self.config.dualsense_estop_button,
+            pilot_save_button_index=self.config.dualsense_pilot_save_button,
+            rth_button_index=self.config.dualsense_rth_button,
+            rth_hold_sec=self.config.dualsense_rth_hold_sec,
         )
+        self.rth = RTHController(self.config)
         self.blackbox = BlackBoxRecorder(self.config)
         self._bb_stop_thread: Optional[threading.Thread] = None
         self._prev_cmd_tuple: Tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -376,6 +381,18 @@ class MainWindow(QMainWindow):
         self._yaw_search_start_ts: float = 0.0
         self._yaw_search_dir: int = 1
         self._last_err_x_sign: int = 1
+        self._rth_enabled: bool = bool(self.config.rth_enabled)
+        self._rth_active: bool = False
+        self._rth_last_inf_ts: float = 0.0
+        self._rth_last_seq: int = 0
+        self._rth_fps: float = 0.0
+        self._rth_last_corr: float = 0.0
+        self._rth_last_stop_reason: str = ""
+        self._pilot_capture_mode: bool = False
+
+    @property
+    def _autonomy_active(self) -> bool:
+        return self._is_tracking or self._rth_active
 
         self._build_ui()
         for btn in (self.demo_btn, self.estop_btn):
@@ -405,6 +422,7 @@ class MainWindow(QMainWindow):
         self.capture_worker.start()
         self.inference_worker.start()
         self.health_worker.start()
+        self.tracker.warmup_models_async()
 
         # Exactly 2 persistent QTimers in __init__: ui_timer (16ms / 60Hz) & status_timer (1000ms)
         self.ui_timer = QTimer(self)
@@ -510,6 +528,11 @@ class MainWindow(QMainWindow):
         self.wizard.flight_profile_changed.connect(self._on_flight_profile_changed)
         self.wizard.follow_distance_changed.connect(self._on_follow_distance_changed)
         self.wizard.max_speed_changed.connect(self._on_max_speed_changed)
+        self.wizard.rth_enabled_changed.connect(self._on_rth_enabled_changed)
+        self.wizard.pilot_capture_mode_changed.connect(self._on_pilot_capture_mode_changed)
+        self.wizard.pilot_save_requested.connect(self._on_pilot_save_requested)
+        self.wizard.pilot_reset_requested.connect(self._on_pilot_reset_requested)
+        self.wizard.rth_toggle_requested.connect(self._toggle_rth)
 
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_tracking)
         esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.emergency_stop)
@@ -519,6 +542,7 @@ class MainWindow(QMainWindow):
             self,
             lambda: self._trigger_manual_bookmark("Klavye G tusu"),
         )
+        QShortcut(QKeySequence(Qt.Key.Key_R), self, self._toggle_rth)
 
     # ------------------------------------------------------------------
     # Persistent Calibration Profile (calibration_profile.json)
@@ -734,15 +758,33 @@ class MainWindow(QMainWindow):
         # Poll DualSense on Main Thread (SDL2 requirement on Windows)
         lx, ly, rx, ry, ds_active = self.dualsense.poll()
         if self.dualsense.consume_estop_event():
-            self.emergency_stop()
+            if self._rth_active:
+                # Circle (1) during RTH cancels cleanly WITHOUT setting _estop_latched
+                self._stop_rth("USER_CANCEL", emergency=False)
+            else:
+                self.emergency_stop()
             return
-        if self.dualsense.consume_disconnect_event() and self._is_tracking:
-            self._on_dualsense_disconnected()
+        if self.dualsense.consume_rth_hold_event():
+            if self._rth_active:
+                self._stop_rth("USER_CANCEL", emergency=True)
+            else:
+                self._try_start_rth()
+            return
+        if self.dualsense.consume_disconnect_event() and self._autonomy_active:
+            if self._rth_active:
+                self._stop_rth("GAMEPAD_DISCONNECT", emergency=True)
+            else:
+                self._on_dualsense_disconnected()
             return
         if self.dualsense.consume_override_event():
-            self._on_dualsense_override()
+            if self._rth_active:
+                self._on_rth_stick_override()
+            else:
+                self._on_dualsense_override()
         if self.dualsense.consume_bookmark_event():
             self._trigger_manual_bookmark("DualSense Ucgen tusu")
+        if self.dualsense.consume_pilot_save_event():
+            self._on_pilot_save_requested()
 
         demo_mode = self.scrcpy.is_demo_mode
         if demo_mode:
@@ -755,9 +797,12 @@ class MainWindow(QMainWindow):
             if not self.scrcpy.last_frame_is_stale:
                 self.health.mark_frame_received()
             else:
-                freeze_alert = self.health.check_frame_freeze(is_flying=self._is_tracking)
-                if freeze_alert is not None and self._is_tracking:
-                    self._on_freeze_alert(freeze_alert)
+                freeze_alert = self.health.check_frame_freeze(is_flying=self._autonomy_active)
+                if freeze_alert is not None and self._autonomy_active:
+                    if self._rth_active:
+                        self._stop_rth("FRAME_FREEZE", emergency=True)
+                    else:
+                        self._on_freeze_alert(freeze_alert)
                     return
 
             fh, fw = frame.shape[:2]
@@ -1003,7 +1048,60 @@ class MainWindow(QMainWindow):
                                     right_xy[0], right_xy[1], fw, fh
                                 )
                         adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
-            elif self._is_tracking:
+            elif self._rth_active and not inference_stale and self._joystick_center is not None and self._left_joystick_center is not None:
+                if fh > fw:
+                    self._stop_rth("ORIENTATION_PORTRAIT", emergency=True)
+                else:
+                    if track_res.seq != self._rth_last_seq:
+                        if self._rth_last_inf_ts > 0.0 and track_res.frame_ts > self._rth_last_inf_ts:
+                            inst_rth_fps = 1.0 / max(1e-3, track_res.frame_ts - self._rth_last_inf_ts)
+                            self._rth_fps = inst_rth_fps if self._rth_fps == 0.0 else (0.7 * self._rth_fps + 0.3 * inst_rth_fps)
+                        self._rth_last_seq = track_res.seq
+                        self._rth_last_inf_ts = track_res.frame_ts
+
+                    rth_out = self.rth.step(frame, track_res.detections)
+                    self._rth_last_corr = rth_out.matched_corr
+                    if rth_out.finished:
+                        is_ok = rth_out.stop_reason in ("PILOT_FOUND", "PILOT_REACHED")
+                        self._stop_rth(rth_out.stop_reason, emergency=not is_ok)
+                    else:
+                        jcx, jcy = self._joystick_center
+                        ljcx, ljcy = self._left_joystick_center
+                        if rth_out.state == "VISUAL_APPROACH" and rth_out.matched_det is not None:
+                            pd_out = self.pd.compute_approach_step(
+                                target_cx=rth_out.matched_det.cx,
+                                frame_width=fw,
+                                pitch_pct=rth_out.pitch_pct,
+                                dt=dt,
+                                joy_cx=jcx,
+                                joy_cy=jcy,
+                                left_joy_cx=ljcx,
+                                left_joy_cy=ljcy,
+                            )
+                        else:
+                            pd_out = self.pd.apply_open_loop_slew(
+                                rth_out.roll_pct,
+                                rth_out.pitch_pct,
+                                rth_out.yaw_pct,
+                                rth_out.throttle_pct,
+                                dt,
+                                jcx,
+                                jcy,
+                                ljcx,
+                                ljcy,
+                            )
+                        if not demo_mode and self._rth_active:
+                            right_xy = self._clamp_frame_touch(pd_out.touch_x, pd_out.touch_y, fw, fh)
+                            adb_right_xy = right_xy
+                            adb_t0 = time.perf_counter()
+                            if pd_out.left_touch_x is not None and pd_out.left_touch_y is not None:
+                                left_xy = self._clamp_frame_touch(pd_out.left_touch_x, pd_out.left_touch_y, fw, fh)
+                                adb_left_xy = left_xy
+                                adb_packet_sent = self.adb.send_dual_touch(
+                                    left_xy, right_xy, fw, fh, autonomous=True
+                                )
+                            adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
+            elif self._autonomy_active:
                 # Immediately lift touch if inference stalled or no locked/coasting target
                 self._release_touch_or_alarm()
 
@@ -1093,6 +1191,11 @@ class MainWindow(QMainWindow):
                     dynamic_conf_thresh=track_res.dynamic_conf_thresh,
                     coast_taper=track_res.coast_taper,
                     search_yaw_active=self._yaw_search_active,
+                    rth_state=self.rth.state if self._rth_active else "",
+                    rth_scan_step=self.rth.scan_step if self._rth_active else 0,
+                    rth_fps=self._rth_fps if self._rth_active else 0.0,
+                    pilot_hist_corr=self._rth_last_corr if self._rth_active else 0.0,
+                    rth_stop_reason=self._rth_last_stop_reason,
                 )
                 self.blackbox.submit_sample(bb_sample, small_frame)
 
@@ -1111,6 +1214,16 @@ class MainWindow(QMainWindow):
                 if self._fps_smooth == 0.0
                 else (0.85 * self._fps_smooth + 0.15 * inst_fps)
             )
+            pilot_cand = (
+                self.tracker.get_active_pilot_candidate(fw, fh, track_res.detections)
+                if self._pilot_capture_mode
+                else None
+            )
+            self.canvas.set_pilot_capture_state(
+                self._pilot_capture_mode,
+                pilot_cand,
+                self.tracker.pilot_profile is not None,
+            )
             self.canvas.update_frame(
                 frame,
                 track_res.detections,
@@ -1121,6 +1234,9 @@ class MainWindow(QMainWindow):
                 track_state=track_res.track_state,
                 blur_score=track_res.blur_score,
                 yaw_search_active=self._yaw_search_active,
+                rth_state=self.rth.state if self._rth_active else "",
+                rth_scan_step=self.rth.scan_step if self._rth_active else 0,
+                rth_total_steps=int(self.config.rth_step_scan_steps),
             )
             self.fps_lbl.setText(f"{self._fps_smooth:.1f} FPS")
             self.latency_lbl.setText(f"{inf_ms:.1f} ms")
@@ -1128,12 +1244,15 @@ class MainWindow(QMainWindow):
             # Never trigger reconnect/restart/timer creation if a demo frame is None
             return
         else:
-            freeze_alert = self.health.check_frame_freeze(is_flying=self._is_tracking)
-            if freeze_alert is not None and self._is_tracking:
-                self._on_freeze_alert(freeze_alert)
+            freeze_alert = self.health.check_frame_freeze(is_flying=self._autonomy_active)
+            if freeze_alert is not None and self._autonomy_active:
+                if self._rth_active:
+                    self._stop_rth("FRAME_FREEZE", emergency=True)
+                else:
+                    self._on_freeze_alert(freeze_alert)
 
         self.canvas.set_manual_sticks(lx, ly, rx, ry)
-        self.canvas.set_manual_active(ds_active and not self._is_tracking)
+        self.canvas.set_manual_active(ds_active and not self._autonomy_active)
 
     def _on_status_tick(self) -> None:
         """1000 ms timer: update device status dots, alerts, telemetry, and Win USER handles."""
@@ -1149,13 +1268,13 @@ class MainWindow(QMainWindow):
 
         lx, ly, rx, ry, ds_active = self.dualsense.get_latest_sticks()
         self.wizard.set_dualsense_telemetry(lx, ly, rx, ry, ds_active)
-        if ds_active and not self._is_tracking:
+        if ds_active and not self._autonomy_active:
             self.wizard.set_manual_flight_active(True)
 
         is_streaming = self._fps_smooth > 0.0 and self._last_frame_w > 0
         self.health_worker.set_context(
             self.scrcpy.is_demo_mode,
-            self._is_tracking,
+            self._autonomy_active,
             self._last_frame_w,
             self._last_frame_h,
             is_streaming=is_streaming,
@@ -1169,12 +1288,29 @@ class MainWindow(QMainWindow):
         )
         self.wizard.set_left_joystick_enabled(left_allowed)
         self.canvas.set_left_joystick_enabled(left_allowed)
-        if self._is_tracking and alert.severity == "critical":
-            rel_ok = self._set_tracking(False)
-            if rel_ok:
-                self.canvas.set_critical_overlay(alert.instruction)
-                self.wizard.set_alert(alert)
-        elif not (ds_active and not self._is_tracking):
+        rth_ready = (
+            self._rth_active
+            or (
+                self._rth_enabled
+                and self.tracker.pilot_profile is not None
+                and self.adb.supports_dual_touch
+                and self.tracker.models_warmed_up
+                and self._joystick_center is not None
+                and self._left_joystick_center is not None
+            )
+        )
+        self.wizard.set_rth_ready(rth_ready)
+        self.wizard.set_rth_active(self._rth_active)
+        if self._autonomy_active and alert.severity == "critical":
+            if self._rth_active:
+                reason = "PHONE_BATTERY_LOW" if "Telefon Bataryası" in alert.title else "HEALTH_CRITICAL"
+                self._stop_rth(reason, emergency=True)
+            else:
+                rel_ok = self._set_tracking(False)
+                if rel_ok:
+                    self.canvas.set_critical_overlay(alert.instruction)
+                    self.wizard.set_alert(alert)
+        elif not (ds_active and not self._autonomy_active):
             self.wizard.set_alert(alert)
 
         if not phone_ok and self._scrcpy_started and not is_demo:
@@ -1284,6 +1420,11 @@ class MainWindow(QMainWindow):
                 self._set_step(3)
             return
 
+        if self._pilot_capture_mode:
+            # Pilot candidate selection has priority over tracking target selection
+            self.tracker.select_pilot_candidate_at(fx, fy, fw, fh)
+            return
+
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_target_at(fx, fy)
             if chosen is not None:
@@ -1296,6 +1437,11 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self.health.check_orientation(fw, fh) is not None:
             return
+        if self._pilot_capture_mode:
+            # Pilot candidate selection has priority over tracking target selection
+            self.tracker.select_pilot_candidate_at(fx, fy, fw, fh)
+            return
+
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_roi(x1, y1, x2, y2)
             if chosen is not None:
@@ -1378,6 +1524,40 @@ class MainWindow(QMainWindow):
         self.pd.set_speed_limit(pct / 100.0)
         self._save_calibration_profile()
 
+    def _on_rth_enabled_changed(self, enabled: bool) -> None:
+        self._rth_enabled = bool(enabled)
+
+    def _on_pilot_capture_mode_changed(self, active: bool) -> None:
+        self._pilot_capture_mode = bool(active)
+
+    def _on_pilot_save_requested(self) -> None:
+        prof, err_msg = self.tracker.capture_pilot_profile()
+        if prof is None:
+            self.wizard.set_alert(
+                Alert(
+                    severity="warning",
+                    title="Pilot Kaydedilemedi",
+                    instruction=err_msg or "Uygun pilot adayı seçilemedi.",
+                )
+            )
+            return
+        self._pilot_capture_mode = False
+        self.wizard.set_pilot_capture_mode(False)
+        self.wizard.set_pilot_profile_locked(True)
+        self.canvas.set_pilot_capture_state(False, None, True, flash_saved=True)
+        self.wizard.set_alert(
+            Alert(
+                severity="ok",
+                title="HOME LOCKED",
+                instruction="Pilot profili belleğe kaydedildi.",
+            )
+        )
+
+    def _on_pilot_reset_requested(self) -> None:
+        self.tracker.clear_pilot_profile()
+        self.wizard.set_pilot_profile_locked(False)
+        self.canvas.set_pilot_capture_state(self._pilot_capture_mode, None, False)
+
     def _trigger_manual_bookmark(self, source: str = "DualSense Ucgen tusu") -> None:
         if not self.blackbox.is_active:
             return
@@ -1426,15 +1606,28 @@ class MainWindow(QMainWindow):
         t.start()
 
     def _ui_watchdog_loop(self) -> None:
-        """Watch 16ms UI tick heartbeat while tracking; does NOT protect against hard process crashes."""
+        """Watch 16ms UI tick heartbeat while autonomous flight active; NOT hard process-crash protection."""
         while not self._watchdog_stop_event.wait(0.05):
-            if not self._is_tracking:
+            if not self._autonomy_active:
                 continue
             elapsed = time.monotonic() - self._ui_heartbeat_ts
             if elapsed > self.config.ui_watchdog_timeout_sec:
+                was_rth = self._rth_active
                 self._is_tracking = False
+                self._rth_active = False
                 ok = self.adb.release_touch(emergency=True)
-                if ok:
+                if was_rth:
+                    if ok:
+                        self.watchdog_triggered.emit(
+                            "RTH Başarısız/İptal",
+                            "RTH Başarısız/İptal — Dron Havada Sabit, Kontrolü Devralın",
+                        )
+                    else:
+                        self.watchdog_triggered.emit(
+                            "Sanal Joystick Bırakılamadı! Kontrolü Devralın",
+                            "Sanal Joystick Bırakılamadı! Kontrolü Devralın",
+                        )
+                elif ok:
                     self.watchdog_triggered.emit(
                         "UI Donması Algılandı (Watchdog)",
                         f"Arayüz {elapsed:.2f} sn yanıt vermedi. Güvenlik için joystick bırakıldı.",
@@ -1446,9 +1639,115 @@ class MainWindow(QMainWindow):
                     )
 
     def _on_watchdog_triggered(self, title: str, instruction: str) -> None:
-        self._set_tracking(False, emergency=True)
+        if self._rth_active or self.tracker.active_model_mode == "pose":
+            self._stop_rth("WATCHDOG", emergency=True)
+        else:
+            self._set_tracking(False, emergency=True)
         self.canvas.set_critical_overlay(instruction)
         self.wizard.set_alert(Alert(severity="critical", title=title, instruction=instruction))
+
+    def _toggle_rth(self) -> None:
+        if self._rth_active:
+            self._stop_rth("USER_CANCEL", emergency=True)
+        else:
+            self._try_start_rth(notify_if_blocked=True)
+
+    def _try_start_rth(self, notify_if_blocked: bool = False) -> bool:
+        """Start Hybrid RTH when preconditions hold (DualSense optional); keep BlackBox session open."""
+        prof = self.tracker.pilot_profile
+        missing_reason = ""
+        if not self._rth_enabled:
+            missing_reason = "Önce 'Hibrit RTH Aktif' anahtarını açın."
+        elif prof is None:
+            missing_reason = "Önce 'Pilot Kayıt Modu' ile pilotu kaydedin (HOME LOCKED)."
+        elif not self.adb.supports_dual_touch:
+            missing_reason = "RTH için çift joystick (scrcpy kontrol köprüsü) gereklidir."
+        elif not self.tracker.models_warmed_up:
+            missing_reason = "Pose modeli henüz ısınıyor, birkaç saniye bekleyin."
+        elif self._joystick_center is None or self._left_joystick_center is None:
+            missing_reason = "Sol ve sağ joystick merkezlerini kalibre edin."
+
+        if missing_reason:
+            if notify_if_blocked:
+                self.wizard.set_alert(
+                    Alert(severity="warning", title="RTH Başlatılamadı", instruction=missing_reason)
+                )
+            return False
+
+        self._wait_blackbox_stop()
+        # Quietly release tracking without calling _set_tracking(False) so BlackBox/watchdog stay intact
+        self._is_tracking = False
+        self._yaw_search_active = False
+        self._was_coasting = False
+        self.tracker.set_yaw_search_active(False)
+        self.tracker.set_ego_motion_px(0.0)
+        self.tracker.clear_target()
+        self.adb.clear_estop_latch()
+        self.tracker.set_active_model_mode("pose")
+        self._ui_heartbeat_ts = time.monotonic()
+        self._rth_active = True
+        self._rth_last_inf_ts = 0.0
+        self._rth_last_seq = 0
+        self._rth_fps = 0.0
+        self._rth_last_corr = 0.0
+        self._rth_last_stop_reason = ""
+        self.dualsense.set_autonomous_active(True)
+        self.health.mark_frame_received()
+        self.pd.reset()
+        self._prev_cmd_tuple = (0.0, 0.0, 0.0)
+        if not self.blackbox.is_active:
+            self.blackbox.start_session(
+                {
+                    "profile": self._flight_profile,
+                    "flight_mode": "RTH",
+                    "demo_mode": self.scrcpy.is_demo_mode,
+                    "speed_limit_pct": self.pd.speed_limit_pct,
+                }
+            )
+        safe_mode_active = self.pd.speed_limit_pct <= (self.config.safe_mode_speed_limit + 1e-6)
+        self.rth.start(prof, safe_mode_active=safe_mode_active)
+        self.canvas.set_tracking_active(False)
+        self.wizard.set_tracking_active(False)
+        self.wizard.set_rth_active(True)
+        self.wizard.set_rth_ready(True)
+        self.canvas.set_critical_overlay("")
+        return True
+
+    def _stop_rth(self, stop_reason: str, emergency: bool) -> bool:
+        self._rth_last_stop_reason = stop_reason
+        if self.rth.is_active:
+            self.rth.cancel(stop_reason, is_emergency=emergency)
+        rel_ok = self._release_touch_or_alarm(emergency=emergency)
+        self._rth_active = False
+        self.wizard.set_rth_active(False)
+        self.dualsense.set_autonomous_active(False)
+        self.tracker.set_active_model_mode("det")
+        self._stop_blackbox_async()
+        if stop_reason in ("PILOT_FOUND", "PILOT_REACHED"):
+            if rel_ok:
+                self.wizard.set_alert(
+                    Alert(
+                        severity="ok",
+                        title="Pilot Bulundu",
+                        instruction="Pilot onaylandı, dron havada sabit.",
+                    )
+                )
+        elif rel_ok:
+            msg = "RTH Başarısız/İptal — Dron Havada Sabit, Kontrolü Devralın"
+            self.canvas.set_critical_overlay(msg)
+            self.wizard.set_alert(
+                Alert(severity="critical", title=f"RTH ({stop_reason})", instruction=msg)
+            )
+        return rel_ok
+
+    def _on_rth_stick_override(self) -> None:
+        if self._rth_active:
+            if self.blackbox.is_active:
+                self.blackbox.trigger_incident("PILOT_OVERRIDE", "RTH sag cubuk mudahalesi")
+            self._stop_rth("STICK_OVERRIDE", emergency=True)
+            self._flight_mode = "MANUAL"
+            self.wizard.set_flight_mode("MANUAL")
+            self.canvas.set_flight_mode("MANUAL")
 
     def _on_dualsense_disconnected(self) -> None:
         rel_ok = self._set_tracking(False, emergency=True)
@@ -1607,6 +1906,9 @@ class MainWindow(QMainWindow):
             self.wizard.set_alert(Alert("critical", "Arka Plan Hatası", message))
 
     def emergency_stop(self) -> None:
+        if self._rth_active:
+            self._stop_rth("USER_CANCEL", emergency=True)
+            return
         self._yaw_search_active = False
         self.tracker.set_yaw_search_active(False)
         rel_ok = self._set_tracking(False, emergency=True)

@@ -68,6 +68,13 @@ class VideoCanvas(QWidget):
         self._track_state: str = "LOST"
         self._blur_score: float = 100.0
         self._yaw_search_active: bool = False
+        self._rth_state: str = ""
+        self._rth_scan_step: int = 0
+        self._rth_total_steps: int = 0
+        self._pilot_capture_mode: bool = False
+        self._pilot_candidate: Optional[Detection] = None
+        self._pilot_home_locked: bool = False
+        self._pilot_saved_flash_ts: float = 0.0
 
         # Handle drag state for interactive radius resizing and ROI box selection
         self._dragging_radius_side: Optional[str] = None
@@ -127,6 +134,20 @@ class VideoCanvas(QWidget):
         self._critical_overlay_msg = message
         self.update()
 
+    def set_pilot_capture_state(
+        self,
+        capture_mode: bool,
+        candidate: Optional[Detection],
+        home_locked: bool,
+        flash_saved: bool = False,
+    ) -> None:
+        self._pilot_capture_mode = capture_mode
+        self._pilot_candidate = candidate
+        self._pilot_home_locked = home_locked
+        if flash_saved:
+            self._pilot_saved_flash_ts = time.perf_counter()
+        self.update()
+
     def update_frame(
         self,
         bgr_frame: Optional[np.ndarray],
@@ -138,6 +159,9 @@ class VideoCanvas(QWidget):
         track_state: str = "LOST",
         blur_score: float = 100.0,
         yaw_search_active: bool = False,
+        rth_state: str = "",
+        rth_scan_step: int = 0,
+        rth_total_steps: int = 0,
     ) -> None:
         self._detections = detections
         new_locked_id = locked_target.track_id if locked_target is not None else None
@@ -151,6 +175,9 @@ class VideoCanvas(QWidget):
         self._track_state = track_state
         self._blur_score = blur_score
         self._yaw_search_active = yaw_search_active
+        self._rth_state = rth_state
+        self._rth_scan_step = rth_scan_step
+        self._rth_total_steps = rth_total_steps
 
         if bgr_frame is not None and bgr_frame.size > 0:
             h, w = bgr_frame.shape[:2]
@@ -459,7 +486,20 @@ class VideoCanvas(QWidget):
         )
 
     def _draw_status_capsule(self, painter: QPainter) -> None:
-        if self._is_tracking:
+        if self._rth_state:
+            if self._rth_state == "STEP_SCAN":
+                mode_str = f"RTH STEP_SCAN {self._rth_scan_step}/{self._rth_total_steps}"
+                dot_color = QColor("#0A84FF")
+            elif self._rth_state == "VISUAL_APPROACH":
+                mode_str = "RTH APPROACH"
+                dot_color = QColor("#FF9F0A")
+            elif self._rth_state == "CLIMB_SAFE":
+                mode_str = "RTH CLIMB"
+                dot_color = QColor("#0A84FF")
+            else:
+                mode_str = f"RTH {self._rth_state}"
+                dot_color = QColor("#30D158")
+        elif self._is_tracking:
             if self._yaw_search_active:
                 mode_str = "YAW SEARCH"
                 dot_color = QColor("#0A84FF")
@@ -507,6 +547,15 @@ class VideoCanvas(QWidget):
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             text,
         )
+
+        if self._pilot_home_locked:
+            home_rect = QRectF(capsule.right() + 8, capsule.top(), 116, 28)
+            painter.setBrush(QColor(48, 209, 88, 38))
+            painter.setPen(QPen(QColor("#30D158"), 1))
+            painter.drawRoundedRect(home_rect, 6, 6)
+            painter.setPen(QColor("#30D158"))
+            painter.setFont(QFont("Menlo", 10, QFont.Weight.DemiBold))
+            painter.drawText(home_rect, Qt.AlignmentFlag.AlignCenter, "HOME LOCKED")
 
     def _draw_minimal_reticles(self, painter: QPainter) -> None:
         locked_id = self._locked_target.track_id if self._locked_target else None
@@ -560,6 +609,23 @@ class VideoCanvas(QWidget):
                     QPointF(r.left(), max(16.0, r.top() - 6)),
                     label_txt,
                 )
+
+        if self._pilot_capture_mode and self._pilot_candidate is not None:
+            pc = self._pilot_candidate
+            p_rect = QRectF(
+                self._frame_to_widget(pc.x1, pc.y1),
+                self._frame_to_widget(pc.x2, pc.y2),
+            )
+            flash_active = (time.perf_counter() - self._pilot_saved_flash_ts) < 1.5
+            p_color = QColor("#30D158") if flash_active else QColor("#FFD60A")
+            painter.setPen(QPen(p_color, 2.0, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(p_rect)
+            painter.setFont(QFont("Menlo", 10, QFont.Weight.DemiBold))
+            painter.drawText(
+                QPointF(p_rect.left(), max(16.0, p_rect.top() - 6)),
+                "PILOT ADAYI",
+            )
 
         if self._locked_target is None and self._coasting_pt is not None:
             cp = self._frame_to_widget(self._coasting_pt[0], self._coasting_pt[1])

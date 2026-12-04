@@ -28,6 +28,9 @@ class DualSenseGuard:
         triangle_button_index: int = 3,
         bookmark_debounce_sec: float = 0.5,
         estop_button_index: int = 1,
+        pilot_save_button_index: int = 2,
+        rth_button_index: int = 9,
+        rth_hold_sec: float = 0.80,
     ) -> None:
         self._on_override = on_override_triggered
         self._on_manual_sticks = on_manual_sticks
@@ -37,6 +40,9 @@ class DualSenseGuard:
         self.bookmark_debounce_sec = bookmark_debounce_sec
         # SDL2 DualSense mapping: 0=Cross/A, 1=Circle/B, 2=Square/X, 3=Triangle/Y
         self.estop_button_index = estop_button_index
+        self.pilot_save_button_index = pilot_save_button_index
+        self.rth_button_index = rth_button_index
+        self.rth_hold_sec = max(0.1, float(rth_hold_sec))
 
         self.joystick: Optional[pygame.joystick.JoystickType] = None
         self._connected: bool = False
@@ -47,6 +53,11 @@ class DualSenseGuard:
         self._last_bookmark_ts: float = 0.0
         self._estop_pending: bool = False
         self._prev_estop_pressed: bool = False
+        self._pilot_save_pending: bool = False
+        self._prev_pilot_save_pressed: bool = False
+        self._rth_hold_start_ts: Optional[float] = None
+        self._rth_wait_release: bool = False
+        self._rth_hold_pending: bool = False
         self._disconnect_pending: bool = False
         self._autonomous_active: bool = False
         self._manual_was_active: bool = False
@@ -151,6 +162,60 @@ class DualSenseGuard:
                 return True
             return False
 
+    def process_pilot_save_button(self, pressed: bool) -> bool:
+        """Detect rising-edge Square/X button press for explicit pilot profile save."""
+        triggered = False
+        if pressed and not self._prev_pilot_save_pressed:
+            with self._lock:
+                self._pilot_save_pending = True
+            triggered = True
+        self._prev_pilot_save_pressed = pressed
+        return triggered
+
+    def consume_pilot_save_event(self) -> bool:
+        with self._lock:
+            if self._pilot_save_pending:
+                self._pilot_save_pending = False
+                return True
+            return False
+
+    def process_rth_button(self, pressed: bool, now: Optional[float] = None) -> bool:
+        """Detect L1 hold (>= rth_hold_sec) with physical release latch to prevent re-trigger."""
+        ts = time.monotonic() if now is None else float(now)
+        if not pressed:
+            self._rth_hold_start_ts = None
+            self._rth_wait_release = False
+            return False
+        if self._rth_wait_release:
+            return False
+        if self._rth_hold_start_ts is None:
+            self._rth_hold_start_ts = ts
+            return False
+        if (ts - self._rth_hold_start_ts) >= self.rth_hold_sec:
+            self._rth_wait_release = True
+            self._rth_hold_start_ts = None
+            with self._lock:
+                self._rth_hold_pending = True
+            return True
+        return False
+
+    def consume_rth_hold_event(self) -> bool:
+        with self._lock:
+            if self._rth_hold_pending:
+                self._rth_hold_pending = False
+                return True
+            return False
+
+    def _log_pressed_buttons_on_connect(self) -> None:
+        if self.joystick is None:
+            return
+        try:
+            n = self.joystick.get_numbuttons()
+            pressed = [i for i in range(n) if self.joystick.get_button(i)]
+            print(f"[DUALSENSE] Baglandi (basili tus indeksleri: {pressed}) [SAHA TESTİNDE DOĞRULANACAK]")
+        except Exception:
+            print("[DUALSENSE] Baglandi")
+
     @staticmethod
     def apply_manual_deadzone(value: float, deadzone: float = 0.10) -> float:
         """Return 0.0 inside deadzone, otherwise pass normalized [-1.0, 1.0] value."""
@@ -218,13 +283,13 @@ class DualSenseGuard:
                         self.joystick.init()
                         with self._lock:
                             self._connected = True
-                        print("[DUALSENSE] Baglandi")
+                        self._log_pressed_buttons_on_connect()
             elif self.joystick is None or not self.joystick.get_init():
                 self.joystick = pygame.joystick.Joystick(0)
                 self.joystick.init()
                 with self._lock:
                     self._connected = True
-                print("[DUALSENSE] Baglandi")
+                self._log_pressed_buttons_on_connect()
 
             if self.joystick is not None and self.joystick.get_init():
                 num_axes = self.joystick.get_numaxes()
@@ -247,11 +312,25 @@ class DualSenseGuard:
                         if self.estop_button_index < num_btns
                         else False
                     )
+                    pilot_save_pressed = (
+                        bool(self.joystick.get_button(self.pilot_save_button_index))
+                        if self.pilot_save_button_index < num_btns
+                        else False
+                    )
+                    rth_pressed = (
+                        bool(self.joystick.get_button(self.rth_button_index))
+                        if self.rth_button_index < num_btns
+                        else False
+                    )
                 except Exception:
                     tri_pressed = False
                     estop_pressed = False
+                    pilot_save_pressed = False
+                    rth_pressed = False
                 self.process_bookmark_button(tri_pressed)
                 self.process_estop_button(estop_pressed)
+                self.process_pilot_save_button(pilot_save_pressed)
+                self.process_rth_button(rth_pressed)
 
                 if override_fired and self._on_override is not None:
                     self._on_override()

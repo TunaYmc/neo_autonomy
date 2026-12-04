@@ -677,12 +677,17 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 fake_pt = Path(tmpdir) / "yolov8n.pt"
+                fake_pose_pt = Path(tmpdir) / "yolov8n-pose.pt"
                 fake_pt.write_bytes(b"\x00" * 1_100_000)
-                cfg_pt = AppConfig(yolo_model_path=str(fake_pt))
+                fake_pose_pt.write_bytes(b"\x00" * 1_100_000)
+                cfg_pt = AppConfig(
+                    yolo_model_path=str(fake_pt),
+                    yolo_pose_model_path=str(fake_pose_pt),
+                )
                 vt = VisionTracker(cfg_pt, load_model=False)
                 vt.device = "mps"
                 vt.load_model()
-                self.assertEqual(moved_to, ["mps"])
+                self.assertEqual(moved_to, ["mps", "mps"])
         finally:
             vt_mod.YOLO = orig_yolo
 
@@ -1472,7 +1477,6 @@ class TestPhase1SafetyAndReliability(unittest.TestCase):
         guard = HealthGuard(AppConfig(health_screen_lock_fail_limit=3))
         orig_locked = HealthGuard.is_screen_locked
         orig_cli = HealthGuard.check_cli_tools
-        orig_orient = HealthGuard.check_orientation
         orig_bat = HealthGuard.get_battery_level
         HealthGuard.check_cli_tools = staticmethod(lambda: None)
         HealthGuard.get_battery_level = classmethod(lambda cls, *_a: 85)
@@ -1509,7 +1513,6 @@ class TestPhase1SafetyAndReliability(unittest.TestCase):
         finally:
             HealthGuard.is_screen_locked = orig_locked
             HealthGuard.check_cli_tools = orig_cli
-            HealthGuard.check_orientation = orig_orient
             HealthGuard.get_battery_level = orig_bat
 
     def test_vision_tracker_load_model_rejects_small_or_missing_file(self) -> None:
@@ -2143,6 +2146,488 @@ class TestPhase4TelemetryAndHUD(unittest.TestCase):
             out = pd.step_slew_only(0.05, 1000.0, 400.0, speed_scale=0.5)
         assert out is not None
         self.assertLessEqual(abs(out.roll_offset), half_limit + 1e-6)
+
+
+class TestRTHStage1PilotAndDualModel(unittest.TestCase):
+    def test_pilot_candidate_filter_edges_blur_luma(self) -> None:
+        from core.pilot_profile import filter_pilot_candidates
+
+        dets = [
+            vision_mod.Detection(1, 0, "Insan", 0.9, 100, 10, 200, 300),   # top edge (y1 <= 0.05*500=25)
+            vision_mod.Detection(2, 0, "Insan", 0.9, 100, 100, 200, 490),  # bottom edge (y2 >= 0.95*500=475)
+            vision_mod.Detection(3, 2, "Arac", 0.9, 250, 100, 350, 300),   # not person
+            vision_mod.Detection(4, 0, "Insan", 0.9, 400, 100, 500, 300),  # valid
+        ]
+        valid = filter_pilot_candidates(dets, 1000, 500, blur_score=60.0, frame_luma=120.0)
+        self.assertEqual([d.track_id for d in valid], [4])
+        # Too blurry or extreme luma -> empty
+        self.assertEqual(filter_pilot_candidates(dets, 1000, 500, blur_score=20.0, frame_luma=120.0), [])
+        self.assertEqual(filter_pilot_candidates(dets, 1000, 500, blur_score=60.0, frame_luma=220.0), [])
+
+    def test_pilot_proximity_center_default_click_and_explicit_save_reset(self) -> None:
+        import numpy as np
+
+        cfg = AppConfig()
+        self.assertFalse(cfg.rth_enabled)
+        self.assertFalse(cfg.rth_approach_enabled)
+        vt = VisionTracker(cfg, load_model=False)
+        frame = np.full((500, 1000, 3), (60, 150, 110), dtype=np.uint8)
+        vt._last_frame = frame
+        vt._current_frame_luma = 120.0
+        vt._current_blur_score = 80.0
+
+        d_side = vision_mod.Detection(1, 0, "Insan", 0.9, 100, 100, 180, 300)
+        d_center = vision_mod.Detection(2, 0, "Insan", 0.9, 460, 100, 540, 300)
+        d_too_close = vision_mod.Detection(3, 0, "Insan", 0.9, 700, 50, 860, 450)  # height=400 > 0.65*500=325
+        vt.evaluate_detections([d_side, d_center, d_too_close], now=1.0)
+
+        # Default candidate is closest to horizontal center (500)
+        default_c = vt.get_active_pilot_candidate(1000, 500)
+        assert default_c is not None
+        self.assertEqual(default_c.track_id, 2)
+
+        # Clicking selects d_side without locking tracking target
+        chosen = vt.select_pilot_candidate_at(140, 200, 1000, 500)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.track_id, 1)  # type: ignore[union-attr]
+        self.assertIsNone(vt.locked_track_id)
+
+        # Proximity guard blocks too-close candidate
+        prof_bad, msg = vt.capture_pilot_profile(det=d_too_close, frame=frame, frame_h=500)
+        self.assertIsNone(prof_bad)
+        self.assertTrue(len(msg) > 0)
+
+        # Explicit save succeeds and reset clears
+        prof_ok, err = vt.capture_pilot_profile(det=d_side, frame=frame, frame_h=500)
+        self.assertIsNotNone(prof_ok)
+        self.assertEqual(err, "")
+        self.assertIsNotNone(vt.pilot_profile)
+        vt.clear_pilot_profile()
+        self.assertIsNone(vt.pilot_profile)
+
+    def test_dual_model_switch_resets_lock_bytetrack_and_warmup(self) -> None:
+        import time
+
+        reset_calls = {"n": 0}
+
+        class _FakeTracker:
+            def reset(self):
+                reset_calls["n"] += 1
+
+        class _FakeModel:
+            def __init__(self):
+                self.predictor = types.SimpleNamespace(trackers=[_FakeTracker()])
+                self.warmed = False
+
+            def predict(self, _img, **_kw):
+                self.warmed = True
+                return []
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        vt._det_model = _FakeModel()  # type: ignore[assignment]
+        vt._pose_model = _FakeModel()  # type: ignore[assignment]
+        vt.locked_track_id = 42
+
+        vt.set_active_model_mode("pose")
+        self.assertEqual(vt.active_model_mode, "pose")
+        self.assertIsNone(vt.locked_track_id)
+        self.assertGreaterEqual(reset_calls["n"], 2)
+
+        vt.set_active_model_mode("det")
+        self.assertEqual(vt.active_model_mode, "det")
+
+        vt.warmup_models_async()
+        deadline = time.monotonic() + 2.0
+        while not vt.models_warmed_up and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(vt.models_warmed_up)
+        self.assertTrue(vt._det_model.warmed)  # type: ignore[attr-defined]
+        self.assertTrue(vt._pose_model.warmed)  # type: ignore[attr-defined]
+
+    def test_pilot_matches_fail_closed_hsv_and_wrists_raised(self) -> None:
+        import numpy as np
+        from core.pilot_profile import build_pilot_profile, pilot_matches, wrists_raised
+
+        frame = np.full((300, 400, 3), (40, 180, 90), dtype=np.uint8)
+        det = vision_mod.Detection(1, 0, "Insan", 0.9, 100, 50, 200, 250)
+        prof = build_pilot_profile(frame, det, 300)
+        assert prof is not None
+
+        same_crop = np.full((200, 100, 3), (40, 180, 90), dtype=np.uint8)
+        diff_color = np.full((200, 100, 3), (200, 40, 40), dtype=np.uint8)
+        diff_aspect = np.full((100, 200, 3), (40, 180, 90), dtype=np.uint8)
+        self.assertTrue(pilot_matches(same_crop, prof))
+        self.assertFalse(pilot_matches(diff_color, prof))
+        self.assertFalse(pilot_matches(diff_aspect, prof))
+        self.assertFalse(pilot_matches(None, prof))
+
+        # Synthetic COCO-17 keypoints
+        kpts_up = np.zeros((17, 3), dtype=float)
+        kpts_up[5] = [100, 120, 0.9]
+        kpts_up[6] = [140, 120, 0.9]
+        kpts_up[9] = [95, 80, 0.9]
+        kpts_up[10] = [145, 85, 0.9]
+        self.assertTrue(wrists_raised(kpts_up))
+
+        kpts_one = kpts_up.copy()
+        kpts_one[10] = [145, 160, 0.9]  # right wrist below shoulder
+        self.assertFalse(wrists_raised(kpts_one))
+
+        kpts_low_conf = kpts_up.copy()
+        kpts_low_conf[9, 2] = 0.2
+        self.assertFalse(wrists_raised(kpts_low_conf))
+        self.assertFalse(wrists_raised(np.zeros((5, 3))))
+
+    def test_pose_keypoint_rescaling_with_inference_scale(self) -> None:
+        import numpy as np
+
+        class _FakeBoxes:
+            xyxy = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([[100.0, 50.0, 150.0, 250.0]])))
+            cls = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([0.0])))
+            conf = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([0.92])))
+            id = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([7.0])))
+
+        kpts_inf = np.zeros((1, 17, 3), dtype=float)
+        kpts_inf[0, 5] = [110.0, 100.0, 0.9]
+        kpts_inf[0, 6] = [140.0, 100.0, 0.9]
+        kpts_inf[0, 9] = [108.0, 60.0, 0.9]
+        kpts_inf[0, 10] = [142.0, 60.0, 0.9]
+
+        class _FakePoseModel:
+            def __init__(self):
+                self.seen_classes = None
+
+            def track(self, _img, **kw):
+                self.seen_classes = kw.get("classes")
+                return [
+                    types.SimpleNamespace(
+                        boxes=_FakeBoxes(),
+                        keypoints=types.SimpleNamespace(
+                            data=types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: kpts_inf))
+                        ),
+                    )
+                ]
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        pose_m = _FakePoseModel()
+        vt._pose_model = pose_m  # type: ignore[assignment]
+        vt.set_active_model_mode("pose")
+
+        # 1280x720 downscales to 640x360 -> scale_x = 2.0, scale_y = 2.0
+        frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        res = vt.update(frame, now=1.0)
+        self.assertEqual(pose_m.seen_classes, [0])
+        self.assertEqual(len(res.detections), 1)
+        det = res.detections[0]
+        assert det.keypoints is not None
+        self.assertAlmostEqual(float(det.keypoints[9, 0]), 216.0)
+        self.assertAlmostEqual(float(det.keypoints[9, 1]), 120.0)
+
+
+class TestRTHStage2StateMachine(unittest.TestCase):
+    @staticmethod
+    def _make_pilot_frame_and_det(with_raised_wrists: bool = True):
+        import numpy as np
+        from core.pilot_profile import build_pilot_profile
+
+        frame = np.full((360, 640, 3), (40, 170, 90), dtype=np.uint8)
+        kpts = np.zeros((17, 3), dtype=float)
+        kpts[5] = [290, 140, 0.9]
+        kpts[6] = [350, 140, 0.9]
+        if with_raised_wrists:
+            kpts[9] = [285, 90, 0.9]
+            kpts[10] = [355, 90, 0.9]
+        else:
+            kpts[9] = [285, 200, 0.9]
+            kpts[10] = [355, 200, 0.9]
+        det = vision_mod.Detection(
+            track_id=10, cls_id=0, label="Insan", conf=0.9,
+            x1=260, y1=60, x2=380, y2=300, keypoints=kpts,
+        )
+        prof = build_pilot_profile(frame, det, 360)
+        assert prof is not None
+        return frame, det, prof
+
+    def test_rth_climb_skip_and_step_scan_timeline(self) -> None:
+        from core.rth_controller import RTHController
+
+        frame, det, prof = self._make_pilot_frame_and_det(with_raised_wrists=True)
+
+        # 1. rth_climb_enabled=False -> skips CLIMB_SAFE directly to STEP_SCAN
+        rth = RTHController(AppConfig(rth_climb_enabled=False))
+        rth.start(prof, safe_mode_active=False, now=10.0)
+        self.assertEqual(rth.state, "STEP_SCAN")
+        self.assertEqual(rth.scan_step, 1)
+
+        # 2. rth_climb_enabled=True but safe_mode_active=True -> skips CLIMB_SAFE
+        rth_safe = RTHController(AppConfig(rth_climb_enabled=True))
+        rth_safe.start(prof, safe_mode_active=True, now=10.0)
+        self.assertEqual(rth_safe.state, "STEP_SCAN")
+
+        # 3. rth_climb_enabled=True and safe_mode_active=False -> CLIMB_SAFE for 1.20s
+        rth_climb = RTHController(AppConfig(rth_climb_enabled=True, rth_climb_duration_sec=1.20))
+        rth_climb.start(prof, safe_mode_active=False, now=10.0)
+        out_c = rth_climb.step(frame, [], now=10.5)
+        self.assertEqual(out_c.state, "CLIMB_SAFE")
+        self.assertGreater(out_c.throttle_pct, 0.0)
+        out_s = rth_climb.step(frame, [], now=11.25)
+        self.assertEqual(out_s.state, "STEP_SCAN")
+
+        # 4. First 0.15s of dwell ignores pilot even with raised wrists; 10 steps -> SCAN_EXHAUSTED
+        rth_scan = RTHController(
+            AppConfig(rth_step_scan_steps=2, rth_step_scan_turn_sec=0.5, rth_step_scan_dwell_sec=0.5, rth_scan_skip_first_sec=0.15)
+        )
+        rth_scan.start(prof, safe_mode_active=True, now=0.0)
+        self.assertGreater(rth_scan.step(frame, [], now=0.2).yaw_pct, 0.0)
+        # Enter DWELL at t=0.5; at t=0.55 (< 0.15s skip) raised wrists must NOT start hold
+        rth_scan.step(frame, [det], now=0.55)
+        self.assertIsNone(rth_scan._wrist_hold_start_ts)
+        # No detections -> step 2 -> SCAN_EXHAUSTED
+        rth_scan.step(frame, [], now=1.05)  # step 2 TURN
+        rth_scan.step(frame, [], now=1.60)  # step 2 DWELL
+        res_end = rth_scan.step(frame, [], now=2.15)
+        self.assertTrue(res_end.finished)
+        self.assertEqual(res_end.stop_reason, "SCAN_EXHAUSTED")
+        self.assertTrue(res_end.is_emergency)
+
+        # 5. Timeout at rth_max_total_duration_sec
+        rth_to = RTHController(AppConfig(rth_max_total_duration_sec=30.0))
+        rth_to.start(prof, safe_mode_active=True, now=100.0)
+        res_to = rth_to.step(frame, [], now=130.1)
+        self.assertTrue(res_to.finished)
+        self.assertEqual(res_to.stop_reason, "TIMEOUT")
+        self.assertTrue(res_to.is_emergency)
+
+    def test_rth_dwell_window_lock_and_ambiguous_candidate(self) -> None:
+        from core.rth_controller import RTHController
+
+        frame, det, prof = self._make_pilot_frame_and_det(with_raised_wrists=True)
+        rth = RTHController(
+            AppConfig(rth_step_scan_turn_sec=0.5, rth_step_scan_dwell_sec=1.0, rth_scan_skip_first_sec=0.15, rth_wrist_hold_sec=0.60)
+        )
+        rth.start(prof, safe_mode_active=True, now=0.0)
+        rth.step(frame, [], now=0.5)  # enter DWELL at t=0.5
+
+        # Wrist-raise starts near end of dwell (t=1.35 -> dwell_elapsed=0.85)
+        rth.step(frame, [det], now=1.35)
+        self.assertIsNotNone(rth._wrist_hold_start_ts)
+        # At t=1.60 (dwell_elapsed=1.10 > 1.00s) dwell lock must hold step 1 (not advance to step 2)
+        mid = rth.step(frame, [det], now=1.60)
+        self.assertFalse(mid.finished)
+        self.assertEqual(mid.scan_step, 1)
+        # At t=1.96 (wrist_hold=0.61s >= 0.60s) -> PILOT_FOUND_HOVER
+        done = rth.step(frame, [det], now=1.96)
+        self.assertTrue(done.finished)
+        self.assertEqual(done.stop_reason, "PILOT_FOUND")
+        self.assertFalse(done.is_emergency)
+
+        # Ambiguous candidate: two matching persons in same frame -> AMBIGUOUS_CANDIDATE
+        det2 = vision_mod.Detection(
+            track_id=11, cls_id=0, label="Insan", conf=0.9,
+            x1=262, y1=60, x2=382, y2=300, keypoints=det.keypoints,
+        )
+        rth2 = RTHController(AppConfig(rth_step_scan_turn_sec=0.5, rth_scan_skip_first_sec=0.15))
+        rth2.start(prof, safe_mode_active=True, now=0.0)
+        rth2.step(frame, [], now=0.5)
+        amb = rth2.step(frame, [det, det2], now=0.8)
+        self.assertEqual(amb.reject_reason, "AMBIGUOUS_CANDIDATE")
+        self.assertIsNone(rth2._wrist_hold_start_ts)
+
+    def test_rth_l1_hold_and_physical_release_latch(self) -> None:
+        guard = DualSenseGuard(rth_button_index=9, rth_hold_sec=0.80)
+        self.assertFalse(guard.process_rth_button(True, now=10.0))
+        self.assertFalse(guard.process_rth_button(True, now=10.5))
+        self.assertTrue(guard.process_rth_button(True, now=10.85))
+        self.assertTrue(guard.consume_rth_hold_event())
+
+        # Still holding L1 -> must NOT re-trigger cancel until physically released
+        self.assertFalse(guard.process_rth_button(True, now=12.0))
+        self.assertFalse(guard.consume_rth_hold_event())
+
+        # Physical release + press again for >= 0.80s -> triggers cancel
+        self.assertFalse(guard.process_rth_button(False, now=12.1))
+        self.assertFalse(guard.process_rth_button(True, now=12.2))
+        self.assertTrue(guard.process_rth_button(True, now=13.05))
+        self.assertTrue(guard.consume_rth_hold_event())
+
+    def test_rth_circle_cancel_no_latch_and_phone_battery_critical(self) -> None:
+        adb = ADBBridge()
+        adb._touch_active = True
+        orig_write = adb._write_cmd_locked
+        adb._write_cmd_locked = lambda _c, reset_touch_flags=True: True  # type: ignore[method-assign]
+        try:
+            # Circle (1) during RTH uses emergency=False -> no _estop_latched -> manual & normal open
+            self.assertTrue(adb.release_touch(emergency=False))
+            self.assertFalse(adb.is_estop_latched)
+            ok_manual, _, _ = adb.send_touch_move(200.0, 300.0, autonomous=False)
+            self.assertTrue(ok_manual)
+
+            # Emergency stop sets latch -> blocks autonomous=True, allows autonomous=False
+            self.assertTrue(adb.release_touch(emergency=True))
+            self.assertTrue(adb.is_estop_latched)
+            ok_auto, _, _ = adb.send_touch_move(200.0, 300.0, autonomous=True)
+            ok_man, _, _ = adb.send_touch_move(200.0, 300.0, autonomous=False)
+            self.assertFalse(ok_auto)
+            self.assertTrue(ok_man)
+        finally:
+            adb._write_cmd_locked = orig_write  # type: ignore[method-assign]
+
+        # Phone battery <= 12% during flight -> critical alert mentioning "telefon bataryası"
+        hg = HealthGuard(AppConfig(phone_battery_critical_pct=12))
+        orig_cli = HealthGuard.check_cli_tools
+        orig_lock = HealthGuard.is_screen_locked
+        orig_bat = HealthGuard.get_battery_level
+        HealthGuard.check_cli_tools = staticmethod(lambda: None)
+        HealthGuard.is_screen_locked = staticmethod(lambda *_a: False)
+        HealthGuard.get_battery_level = classmethod(lambda cls, *_a: 10)
+        try:
+            alert = hg.evaluate_device_health(
+                "device", is_demo_mode=False, is_flying=True, frame_w=1280, frame_h=576, is_streaming=True
+            )
+            self.assertEqual(alert.severity, "critical")
+            self.assertIn("telefon bataryası", alert.instruction.lower())
+        finally:
+            HealthGuard.check_cli_tools = orig_cli
+            HealthGuard.is_screen_locked = orig_lock
+            HealthGuard.get_battery_level = orig_bat
+
+    def test_pd_apply_open_loop_slew(self) -> None:
+        pd = PDController(AppConfig())
+        out = pd.apply_open_loop_slew(0.0, 0.0, 0.25, 0.22, dt=0.05, joy_cx=1000.0, joy_cy=400.0, left_joy_cx=240.0, left_joy_cy=400.0)
+        self.assertGreater(out.yaw_offset, 0.0)
+        assert out.left_touch_y is not None
+        self.assertLess(out.left_touch_y, 400)
+
+
+class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
+    def test_rth_safe_mode_blocks_visual_approach(self) -> None:
+        from core.rth_controller import RTHController
+
+        frame, det, prof = TestRTHStage2StateMachine._make_pilot_frame_and_det(True)
+        rth = RTHController(
+            AppConfig(rth_approach_enabled=True, rth_step_scan_turn_sec=0.5, rth_scan_skip_first_sec=0.1, rth_wrist_hold_sec=0.5)
+        )
+        rth.start(prof, safe_mode_active=True, now=0.0)
+        rth.step(frame, [], now=0.5)
+        rth.step(frame, [det], now=0.7)
+        res = rth.step(frame, [det], now=1.25)
+        self.assertTrue(res.finished)
+        self.assertEqual(res.stop_reason, "PILOT_FOUND")
+
+    def test_rth_visual_approach_lost_frames_and_hsv_drop_trigger_hover(self) -> None:
+        import numpy as np
+        from core.rth_controller import RTHController
+
+        frame, det, prof = TestRTHStage2StateMachine._make_pilot_frame_and_det(True)
+        # Small box (height=120 < min(204, 198)=198) so approach runs
+        small_det = vision_mod.Detection(
+            track_id=10, cls_id=0, label="Insan", conf=0.9,
+            x1=290, y1=120, x2=350, y2=240, keypoints=det.keypoints,
+        )
+        rth = RTHController(
+            AppConfig(
+                rth_approach_enabled=True,
+                rth_step_scan_turn_sec=0.5,
+                rth_scan_skip_first_sec=0.1,
+                rth_wrist_hold_sec=0.5,
+                rth_approach_lost_max_frames=2,
+            )
+        )
+        rth.start(prof, safe_mode_active=False, now=0.0)
+        rth.step(frame, [], now=0.5)
+        rth.step(frame, [det], now=0.7)
+        enter = rth.step(frame, [small_det], now=1.25)
+        self.assertEqual(enter.state, "VISUAL_APPROACH")
+        self.assertAlmostEqual(enter.pitch_pct, 0.18)
+
+        # 1st lost frame -> stays in VISUAL_APPROACH with 0 pitch (NO coasting)
+        miss1 = rth.step(frame, [], now=1.30)
+        self.assertFalse(miss1.finished)
+        self.assertEqual(miss1.pitch_pct, 0.0)
+
+        # 2nd consecutive lost frame -> APPROACH_LOST
+        miss2 = rth.step(frame, [], now=1.35)
+        self.assertTrue(miss2.finished)
+        self.assertEqual(miss2.stop_reason, "APPROACH_LOST")
+        self.assertTrue(miss2.is_emergency)
+
+        # HSV mismatch drops match immediately -> 2 frames -> APPROACH_LOST
+        wrong_frame = np.full((360, 640, 3), (200, 40, 40), dtype=np.uint8)
+        rth.start(prof, safe_mode_active=False, now=10.0)
+        rth.step(frame, [], now=10.5)
+        rth.step(frame, [det], now=10.7)
+        rth.step(frame, [small_det], now=11.25)
+        rth.step(wrong_frame, [small_det], now=11.30)
+        hsv_drop = rth.step(wrong_frame, [small_det], now=11.35)
+        self.assertTrue(hsv_drop.finished)
+        self.assertEqual(hsv_drop.stop_reason, "APPROACH_LOST")
+
+    def test_rth_visual_approach_min_stop_height_and_pilot_reached(self) -> None:
+        from core.rth_controller import RTHController
+
+        frame, det, prof = TestRTHStage2StateMachine._make_pilot_frame_and_det(True)
+        # prof.ref_height_px=240 -> 240*0.85=204; frame_h*0.55=198 -> min is 198
+        rth = RTHController(
+            AppConfig(rth_approach_enabled=True, rth_step_scan_turn_sec=0.5, rth_scan_skip_first_sec=0.1, rth_wrist_hold_sec=0.5)
+        )
+        rth.start(prof, safe_mode_active=False, now=0.0)
+        rth.step(frame, [], now=0.5)
+        rth.step(frame, [det], now=0.7)
+        rth.step(frame, [det], now=1.25)  # enters VISUAL_APPROACH
+
+        # height=199 >= 198 -> PILOT_REACHED
+        near_det = vision_mod.Detection(
+            track_id=10, cls_id=0, label="Insan", conf=0.9,
+            x1=270, y1=80, x2=370, y2=279, keypoints=det.keypoints,
+        )
+        reached = rth.step(frame, [near_det], now=1.30)
+        self.assertTrue(reached.finished)
+        self.assertEqual(reached.stop_reason, "PILOT_REACHED")
+        self.assertFalse(reached.is_emergency)
+
+    def test_rth_telemetry_fields_and_flight_report_summary(self) -> None:
+        import csv
+        import tempfile
+        import time
+        from core.blackbox import BlackBoxRecorder, BlackBoxSample
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = AppConfig(blackbox_flush_interval_sec=0.05, blackbox_ring_post_sec=0.05)
+            bb = BlackBoxRecorder(cfg, base_dir=Path(tmpdir))
+            session_dir = bb.start_session({"profile": "BALANCED", "flight_mode": "RTH"})
+            assert session_dir is not None
+            for col in ("rth_state", "rth_stop_reason", "rth_scan_step", "rth_fps", "pilot_hist_corr"):
+                self.assertIn(col, BlackBoxRecorder.CSV_HEADERS)
+
+            frame = types.SimpleNamespace(size=1, tobytes=lambda: b"FAKEJPG")
+            bb.submit_sample(
+                BlackBoxSample(
+                    timestamp_ms=1000,
+                    dt_ms=50.0,
+                    frame_age_ms=10.0,
+                    yolo_inf_ms=8.0,
+                    adb_write_ms=1.0,
+                    dropped_frames=0,
+                    rth_state="STEP_SCAN",
+                    rth_stop_reason="PILOT_REACHED",
+                    rth_scan_step=3,
+                    rth_fps=24.5,
+                    pilot_hist_corr=0.82,
+                ),
+                frame,
+            )
+            time.sleep(0.15)
+            report_path = bb.stop_session()
+            assert report_path is not None
+            report_txt = report_path.read_text(encoding="utf-8")
+            self.assertIn("Hibrit RTH Özeti", report_txt)
+            self.assertIn("PILOT_REACHED", report_txt)
+            self.assertIn("24.5 FPS", report_txt)
+            self.assertIn("Gizlilik Notu", report_txt)
+
+            with open(session_dir / "telemetry.csv", "r", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(len(rows), 2)
 
 
 if __name__ == "__main__":

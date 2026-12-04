@@ -17,6 +17,7 @@ class AppConfig:
 
     # --- Vision / YOLOv8n + ByteTrack & EMA Filtering ---
     yolo_model_path: str = "yolov8n.pt"
+    yolo_pose_model_path: str = "yolov8n-pose.pt"
     yolo_tracker: str = "bytetrack.yaml"
     # COCO classes: 0=person, 1=bicycle, 2=car, 3=motorcycle, 5=bus, 7=truck, 8=boat, 56=chair
     yolo_classes: Tuple[int, ...] = (0, 1, 2, 3, 5, 7, 8, 56)
@@ -81,6 +82,32 @@ class AppConfig:
     dualsense_poll_hz: int = 100
     dualsense_deadzone: float = 0.12
     dualsense_estop_button: int = 1
+    dualsense_pilot_save_button: int = 2
+    dualsense_rth_button: int = 9
+    dualsense_rth_hold_sec: float = 0.80
+
+    # --- Hybrid RTH ("Find Pilot & Hover") ---
+    rth_enabled: bool = False
+    rth_approach_enabled: bool = False
+    pilot_max_capture_height_ratio: float = 0.65
+    pilot_home_hsv_min_corr: float = 0.45
+    pilot_aspect_tolerance: float = 0.35
+    rth_climb_enabled: bool = False
+    rth_climb_duration_sec: float = 1.20
+    rth_climb_throttle_pct: float = 0.22
+    rth_step_scan_yaw_pct: float = 0.25
+    rth_step_scan_turn_sec: float = 0.85
+    rth_step_scan_dwell_sec: float = 1.00
+    rth_step_scan_steps: int = 10
+    rth_scan_skip_first_sec: float = 0.15
+    rth_scan_direction: int = 1
+    rth_max_total_duration_sec: float = 30.0
+    rth_wrist_hold_sec: float = 0.60
+    phone_battery_critical_pct: int = 12
+    rth_approach_speed_pct: float = 0.18
+    rth_stop_height_ratio: float = 0.85
+    rth_max_person_height_frame_ratio: float = 0.55
+    rth_approach_lost_max_frames: int = 2
 
     # --- ADB & UI Watchdog ---
     adb_device_serial: Optional[str] = None

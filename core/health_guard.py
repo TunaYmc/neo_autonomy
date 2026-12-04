@@ -370,6 +370,19 @@ class HealthGuard:
             if self.device_serial
             else self.get_battery_level()
         )
+        if (
+            is_flying
+            and battery is not None
+            and battery <= self.config.phone_battery_critical_pct
+        ):
+            return Alert(
+                severity="critical",
+                title=f"Telefon Bataryası Kritik (%{battery})",
+                instruction=(
+                    f"Telefon bataryası %{battery} seviyesine düştü! "
+                    "Otonomi durduruldu, kontrolü devralın."
+                ),
+            )
         if battery is not None and battery < self.config.low_battery_pct:
             return Alert(
                 severity="warning",
