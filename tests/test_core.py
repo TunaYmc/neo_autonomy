@@ -2803,6 +2803,49 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
             vt._maybe_empty_device_cache(force=True)
             self.assertEqual(calls, ["empty", "empty"])
 
+    def test_rth_works_without_pilot_profile_optional(self) -> None:
+        import numpy as np
+        from core.rth_controller import RTHController
+
+        cfg = AppConfig(
+            rth_climb_enabled=False,
+            rth_step_scan_turn_sec=0.5,
+            rth_step_scan_dwell_sec=1.5,
+            rth_wrist_hold_sec=0.6,
+            rth_approach_enabled=True,
+            rth_max_person_height_frame_ratio=0.55,
+        )
+        ctrl = RTHController(cfg)
+        ctrl.start(None, safe_mode_active=False, now=0.0)
+        self.assertEqual(ctrl.state, "STEP_SCAN")
+
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        kpts = np.zeros((17, 3), dtype=float)
+        kpts[5] = [290, 140, 0.9]
+        kpts[6] = [350, 140, 0.9]
+        kpts[9] = [285, 90, 0.9]
+        kpts[10] = [355, 90, 0.9]
+        det_far = vision_mod.Detection(
+            track_id=5, cls_id=0, label="Insan", conf=0.9,
+            x1=280, y1=120, x2=360, y2=240, keypoints=kpts,
+        )
+        # Advance past TURN (0.5s) -> DWELL, then start and hold wrists for >= 0.6s
+        out1 = ctrl.step(frame, [det_far], now=0.6)
+        self.assertEqual(out1.state, "STEP_SCAN")
+        out2 = ctrl.step(frame, [det_far], now=1.0)
+        self.assertEqual(out2.state, "STEP_SCAN")
+        out3 = ctrl.step(frame, [det_far], now=1.7)
+        self.assertEqual(out3.state, "VISUAL_APPROACH")
+
+        # Approach reaches >= 55% frame height (360 * 0.55 = 198px) -> PILOT_REACHED
+        det_near = vision_mod.Detection(
+            track_id=5, cls_id=0, label="Insan", conf=0.9,
+            x1=240, y1=40, x2=400, y2=280, keypoints=None,
+        )
+        out4 = ctrl.step(frame, [det_near], now=1.9)
+        self.assertTrue(out4.finished)
+        self.assertEqual(out4.stop_reason, "PILOT_REACHED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1146,6 +1146,10 @@ class MainWindow(QMainWindow):
                                 adb_packet_sent = self.adb.send_dual_touch(
                                     left_xy, right_xy, fw, fh, autonomous=True
                                 )
+                            else:
+                                adb_packet_sent = self.adb.send_touch(
+                                    right_xy[0], right_xy[1], fw, fh, autonomous=True
+                                )
                             adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
             elif self._autonomy_active:
                 # Immediately lift touch if inference stalled or no locked/coasting target
@@ -1338,11 +1342,8 @@ class MainWindow(QMainWindow):
             self._rth_active
             or (
                 self._rth_enabled
-                and self.tracker.pilot_profile is not None
-                and self.adb.supports_dual_touch
-                and self.tracker.models_warmed_up
-                and self._joystick_center is not None
-                and self._left_joystick_center is not None
+                and self.tracker.models_ready
+                and (self.scrcpy.is_demo_mode or self._joystick_center is not None)
             )
         )
         self.wizard.set_rth_ready(rth_ready)
@@ -1834,19 +1835,15 @@ class MainWindow(QMainWindow):
             self._try_start_rth(notify_if_blocked=True)
 
     def _try_start_rth(self, notify_if_blocked: bool = False) -> bool:
-        """Start Hybrid RTH when preconditions hold (DualSense optional); keep BlackBox session open."""
+        """Start Hybrid RTH; pilot profile and dual-touch are optional."""
         prof = self.tracker.pilot_profile
         missing_reason = ""
         if not self._rth_enabled:
             missing_reason = "Önce 'Hibrit RTH Aktif' anahtarını açın."
-        elif prof is None:
-            missing_reason = "Önce 'Pilot Kayıt Modu' ile pilotu kaydedin (HOME LOCKED)."
-        elif not self.adb.supports_dual_touch:
-            missing_reason = "RTH için çift joystick (scrcpy kontrol köprüsü) gereklidir."
-        elif not self.tracker.models_warmed_up:
-            missing_reason = "Pose modeli henüz ısınıyor, birkaç saniye bekleyin."
-        elif self._joystick_center is None or self._left_joystick_center is None:
-            missing_reason = "Sol ve sağ joystick merkezlerini kalibre edin."
+        elif not self.tracker.models_ready:
+            missing_reason = "AI modelleri henüz yükleniyor, birkaç saniye bekleyin."
+        elif not self.scrcpy.is_demo_mode and self._joystick_center is None:
+            missing_reason = "Sağ joystick merkezini kalibre edin."
 
         if missing_reason:
             if notify_if_blocked:

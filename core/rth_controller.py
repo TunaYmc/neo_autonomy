@@ -56,7 +56,7 @@ class RTHController:
 
     def start(
         self,
-        profile: PilotProfile,
+        profile: Optional[PilotProfile],
         safe_mode_active: bool,
         now: Optional[float] = None,
     ) -> None:
@@ -106,10 +106,34 @@ class RTHController:
         return frame[y1:y2, x1:x2]
 
     def _evaluate_dwell_candidates(
-        self, frame: Optional[np.ndarray], detections: Sequence[Any]
+        self,
+        frame: Optional[np.ndarray],
+        detections: Sequence[Any],
+        require_wrists_if_no_profile: bool = False,
     ) -> tuple[Optional[Any], float, str]:
         if self._profile is None:
-            return (None, 0.0, "")
+            persons = [d for d in detections if int(getattr(d, "cls_id", -1)) == 0]
+            if not persons:
+                return (None, 0.0, "")
+            if require_wrists_if_no_profile:
+                raised = [
+                    d for d in persons if wrists_raised(getattr(d, "keypoints", None))
+                ]
+                if len(raised) > 1:
+                    return (None, 0.0, "AMBIGUOUS_CANDIDATE")
+                if len(raised) == 1:
+                    return (raised[0], 1.0, "")
+                return (None, 0.0, "")
+            if self._wrist_track_id is not None:
+                for d in persons:
+                    if int(getattr(d, "track_id", -1)) == self._wrist_track_id:
+                        return (d, 1.0, "")
+            raised = [d for d in persons if wrists_raised(getattr(d, "keypoints", None))]
+            if len(raised) == 1:
+                return (raised[0], 1.0, "")
+            if len(persons) == 1:
+                return (persons[0], 1.0, "")
+            return (None, 0.0, "AMBIGUOUS_CANDIDATE")
         matches: list[tuple[Any, float]] = []
         for det in detections:
             if int(getattr(det, "cls_id", -1)) != 0:
@@ -186,7 +210,7 @@ class RTHController:
             reject_reason = ""
             if dwell_elapsed >= self.config.rth_scan_skip_first_sec:
                 matched_det, corr, reject_reason = self._evaluate_dwell_candidates(
-                    frame, detections
+                    frame, detections, require_wrists_if_no_profile=True
                 )
                 if matched_det is not None and wrists_raised(getattr(matched_det, "keypoints", None)):
                     self._last_corr = corr
