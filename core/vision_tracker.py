@@ -24,6 +24,7 @@ from config import AppConfig
 from core.pilot_profile import (
     PilotProfile,
     build_pilot_profile,
+    diagnose_pilot_candidates,
     filter_pilot_candidates,
     select_default_pilot_candidate,
 )
@@ -261,6 +262,9 @@ class VisionTracker:
         self._warmup_thread: Optional[threading.Thread] = None
         self._pilot_profile: Optional[PilotProfile] = None
         self._selected_pilot_candidate: Optional[Detection] = None
+        self._pilot_capture_mode: bool = False
+        self._pilot_cand_cache: Optional[Detection] = None
+        self._pilot_cand_cache_ts: float = 0.0
         self._lock = threading.RLock()
         self._model_load_lock = threading.Lock()
 
@@ -439,30 +443,69 @@ class VisionTracker:
                 self._reset_model_bytetrack(self._det_model)
                 self._reset_model_bytetrack(self._pose_model)
 
-    def get_pilot_candidates(
+    def set_pilot_capture_mode(self, active: bool) -> None:
+        """Enable/disable Pilot Capture Mode (lowers conf to 0.25 and enables 0.75s anti-flicker)."""
+        with self._lock:
+            self._pilot_capture_mode = bool(active)
+            if not self._pilot_capture_mode:
+                self._pilot_cand_cache = None
+                self._pilot_cand_cache_ts = 0.0
+
+    def get_pilot_candidate_diagnostics(
         self, frame_w: int, frame_h: int, detections: Optional[List[Detection]] = None
-    ) -> List[Detection]:
+    ) -> Tuple[List[Detection], List[Tuple[Detection, str]]]:
         with self._lock:
             dets = list(detections) if detections is not None else list(self._last_detections)
             luma = self._current_frame_luma
             blur = self._current_blur_score
-        return filter_pilot_candidates(
-            dets, frame_w, frame_h, blur, luma, blur_low_threshold=self.config.blur_low_threshold
+        return diagnose_pilot_candidates(
+            dets,
+            frame_w,
+            frame_h,
+            blur,
+            luma,
+            blur_low_threshold=self.config.blur_low_threshold,
+            max_capture_height_ratio=self.config.pilot_max_capture_height_ratio,
         )
 
-    def get_active_pilot_candidate(
+    def get_pilot_candidates(
         self, frame_w: int, frame_h: int, detections: Optional[List[Detection]] = None
+    ) -> List[Detection]:
+        cands, _ = self.get_pilot_candidate_diagnostics(frame_w, frame_h, detections=detections)
+        return cands
+
+    def get_active_pilot_candidate(
+        self,
+        frame_w: int,
+        frame_h: int,
+        detections: Optional[List[Detection]] = None,
+        now: Optional[float] = None,
     ) -> Optional[Detection]:
+        ts = time.monotonic() if now is None else float(now)
         cands = self.get_pilot_candidates(frame_w, frame_h, detections=detections)
-        if not cands:
-            return None
         with self._lock:
             sel = self._selected_pilot_candidate
-        if sel is not None:
-            matched = next((c for c in cands if c.track_id == sel.track_id and c.track_id >= 0), None)
-            if matched is not None:
-                return matched
-        return select_default_pilot_candidate(cands, frame_w)
+            capture_mode = self._pilot_capture_mode
+            if cands:
+                chosen: Optional[Detection] = None
+                if sel is not None:
+                    chosen = next(
+                        (c for c in cands if c.track_id == sel.track_id and c.track_id >= 0),
+                        None,
+                    )
+                if chosen is None:
+                    chosen = select_default_pilot_candidate(cands, frame_w)
+                self._pilot_cand_cache = chosen
+                self._pilot_cand_cache_ts = ts
+                return chosen
+            if (
+                capture_mode
+                and self._pilot_cand_cache is not None
+                and (ts - self._pilot_cand_cache_ts) <= 0.75
+            ):
+                return self._pilot_cand_cache
+            self._pilot_cand_cache = None
+            return None
 
     def select_pilot_candidate_at(
         self,
@@ -882,11 +925,13 @@ class VisionTracker:
             self._current_blur_score = blur_score
             has_locked = self.locked_track_id is not None
             in_coast = self._in_kalman_coast
-            eff_conf = (
-                float(self.config.yolo_min_conf_gated)
-                if (has_locked and extreme_luma)
-                else float(self.config.yolo_conf_threshold)
-            )
+            capture_mode = self._pilot_capture_mode
+            if capture_mode:
+                eff_conf = 0.25
+            elif has_locked and extreme_luma:
+                eff_conf = float(self.config.yolo_min_conf_gated)
+            else:
+                eff_conf = float(self.config.yolo_conf_threshold)
             self._current_conf_thresh = eff_conf
             pred_cx = self._kalman.cx if self._kalman.initialized else (self._smooth_cx or 0.0)
             pred_cy = self._kalman.cy if self._kalman.initialized else (self._smooth_cy or 0.0)

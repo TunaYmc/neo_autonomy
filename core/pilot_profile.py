@@ -127,6 +127,59 @@ def pilot_matches(
     return matched
 
 
+def diagnose_pilot_candidates(
+    detections: Sequence[Any],
+    frame_w: int,
+    frame_h: int,
+    blur_score: float,
+    frame_luma: float,
+    blur_low_threshold: float = 35.0,
+    max_capture_height_ratio: float = 0.65,
+) -> Tuple[List[Any], List[Tuple[Any, str]]]:
+    """Evaluate person detections for pilot capture, returning (valid, [(rejected, reason)]).
+
+    Indoor mode (max_capture_height_ratio >= 0.75) relaxes edge/luma/blur thresholds and
+    allows half-body/seated poses; outdoor mode (< 0.75) enforces stricter framing/lighting.
+    """
+    if frame_w <= 0 or frame_h <= 0:
+        return ([], [])
+
+    is_indoor = float(max_capture_height_ratio) >= 0.75
+    edge_margin = 0.01 if is_indoor else 0.03
+    luma_min, luma_max = (25.0, 235.0) if is_indoor else (45.0, 210.0)
+    eff_blur = (float(blur_low_threshold) * 0.5) if is_indoor else float(blur_low_threshold)
+    min_h = float(frame_h) * 0.15
+    max_h = float(frame_h) * float(max_capture_height_ratio)
+    top_min = float(frame_h) * edge_margin
+    bot_max = float(frame_h) * (1.0 - edge_margin)
+    light_or_blur_bad = (
+        blur_score < eff_blur or frame_luma < luma_min or frame_luma > luma_max
+    )
+
+    valid: List[Any] = []
+    rejected: List[Tuple[Any, str]] = []
+    for d in detections:
+        if int(getattr(d, "cls_id", -1)) != 0:
+            continue
+        y1 = float(getattr(d, "y1", 0.0))
+        y2 = float(getattr(d, "y2", frame_h))
+        box_h = float(getattr(d, "height", max(0.0, y2 - y1)))
+        if box_h > max_h:
+            rejected.append((d, "ÇOK YAKIN: Uzaklaşın"))
+            continue
+        if box_h < min_h:
+            rejected.append((d, "ÇOK UZAK: Yaklaşın"))
+            continue
+        if y1 <= top_min or y2 >= bot_max:
+            rejected.append((d, "KADRAJ KENARI: Ortaya geçin"))
+            continue
+        if light_or_blur_bad:
+            rejected.append((d, "IŞIK/NETLİK DÜŞÜK"))
+            continue
+        valid.append(d)
+    return (valid, rejected)
+
+
 def filter_pilot_candidates(
     detections: Sequence[Any],
     frame_w: int,
@@ -134,31 +187,35 @@ def filter_pilot_candidates(
     blur_score: float,
     frame_luma: float,
     blur_low_threshold: float = 35.0,
+    max_capture_height_ratio: float = 0.65,
 ) -> List[Any]:
-    """Filter person detections (cls 0) away from frame edges under valid blur/luma."""
-    if frame_w <= 0 or frame_h <= 0:
-        return []
-    if blur_score < blur_low_threshold or frame_luma < 45.0 or frame_luma > 210.0:
-        return []
-    top_min = frame_h * 0.05
-    bot_max = frame_h * 0.95
-    return [
-        d
-        for d in detections
-        if int(getattr(d, "cls_id", -1)) == 0
-        and float(getattr(d, "y1", 0.0)) > top_min
-        and float(getattr(d, "y2", frame_h)) < bot_max
-    ]
+    """Filter person detections (cls 0) under indoor/outdoor edge, size, and blur/luma rules."""
+    valid, _ = diagnose_pilot_candidates(
+        detections,
+        frame_w,
+        frame_h,
+        blur_score,
+        frame_luma,
+        blur_low_threshold=blur_low_threshold,
+        max_capture_height_ratio=max_capture_height_ratio,
+    )
+    return valid
 
 
 def select_default_pilot_candidate(
     candidates: Sequence[Any], frame_w: int
 ) -> Optional[Any]:
-    """Pick the pilot candidate closest to horizontal frame center."""
+    """Pick the pilot candidate closest to horizontal frame center (tie-break: largest area)."""
     if not candidates or frame_w <= 0:
         return None
     center_x = frame_w * 0.5
-    return min(candidates, key=lambda d: abs(float(getattr(d, "cx", 0.0)) - center_x))
+    return min(
+        candidates,
+        key=lambda d: (
+            abs(float(getattr(d, "cx", 0.0)) - center_x),
+            -float(getattr(d, "area", 0.0)),
+        ),
+    )
 
 
 def build_pilot_profile(

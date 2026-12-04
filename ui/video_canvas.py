@@ -73,6 +73,7 @@ class VideoCanvas(QWidget):
         self._rth_total_steps: int = 0
         self._pilot_capture_mode: bool = False
         self._pilot_candidate: Optional[Detection] = None
+        self._pilot_rejected_candidates: List[Tuple[Detection, str]] = []
         self._pilot_home_locked: bool = False
         self._pilot_saved_flash_ts: float = 0.0
 
@@ -140,9 +141,11 @@ class VideoCanvas(QWidget):
         candidate: Optional[Detection],
         home_locked: bool,
         flash_saved: bool = False,
+        rejected_candidates: Optional[List[Tuple[Detection, str]]] = None,
     ) -> None:
         self._pilot_capture_mode = capture_mode
         self._pilot_candidate = candidate
+        self._pilot_rejected_candidates = list(rejected_candidates) if rejected_candidates else []
         self._pilot_home_locked = home_locked
         if flash_saved:
             self._pilot_saved_flash_ts = time.perf_counter()
@@ -610,6 +613,21 @@ class VideoCanvas(QWidget):
                     label_txt,
                 )
 
+        if self._pilot_capture_mode:
+            for rc, reason in self._pilot_rejected_candidates:
+                r_rect = QRectF(
+                    self._frame_to_widget(rc.x1, rc.y1),
+                    self._frame_to_widget(rc.x2, rc.y2),
+                )
+                painter.setPen(QPen(QColor("#FF9F0A"), 2.0, Qt.PenStyle.DashLine))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(r_rect)
+                painter.setFont(QFont("Menlo", 9, QFont.Weight.DemiBold))
+                painter.drawText(
+                    QPointF(r_rect.left(), max(16.0, r_rect.top() - 6)),
+                    reason,
+                )
+
         if self._pilot_capture_mode and self._pilot_candidate is not None:
             pc = self._pilot_candidate
             p_rect = QRectF(
@@ -618,13 +636,14 @@ class VideoCanvas(QWidget):
             )
             flash_active = (time.perf_counter() - self._pilot_saved_flash_ts) < 1.5
             p_color = QColor("#30D158") if flash_active else QColor("#FFD60A")
-            painter.setPen(QPen(p_color, 2.0, Qt.PenStyle.DashLine))
+            painter.setPen(QPen(p_color, 3.0, Qt.PenStyle.SolidLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(p_rect)
-            painter.setFont(QFont("Menlo", 10, QFont.Weight.DemiBold))
+            painter.setFont(QFont("Menlo", 10, QFont.Weight.Bold))
+            conf_pct = int(round(float(getattr(pc, "conf", 0.0)) * 100))
             painter.drawText(
                 QPointF(p_rect.left(), max(16.0, p_rect.top() - 6)),
-                "PILOT ADAYI",
+                f"PILOT ADAYI (%{conf_pct})",
             )
 
         if self._locked_target is None and self._coasting_pt is not None:

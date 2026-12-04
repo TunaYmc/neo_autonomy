@@ -1264,15 +1264,21 @@ class MainWindow(QMainWindow):
                 if self._fps_smooth == 0.0
                 else (0.85 * self._fps_smooth + 0.15 * inst_fps)
             )
-            pilot_cand = (
-                self.tracker.get_active_pilot_candidate(fw, fh, track_res.detections)
-                if self._pilot_capture_mode
-                else None
-            )
+            if self._pilot_capture_mode:
+                pilot_cand = self.tracker.get_active_pilot_candidate(
+                    fw, fh, track_res.detections
+                )
+                _, rejected_cands = self.tracker.get_pilot_candidate_diagnostics(
+                    fw, fh, track_res.detections
+                )
+            else:
+                pilot_cand = None
+                rejected_cands = []
             self.canvas.set_pilot_capture_state(
                 self._pilot_capture_mode,
                 pilot_cand,
                 self.tracker.pilot_profile is not None,
+                rejected_candidates=rejected_cands,
             )
             self.canvas.update_frame(
                 frame,
@@ -1714,6 +1720,7 @@ class MainWindow(QMainWindow):
 
     def _on_pilot_capture_mode_changed(self, active: bool) -> None:
         self._pilot_capture_mode = bool(active)
+        self.tracker.set_pilot_capture_mode(self._pilot_capture_mode)
 
     def _on_pilot_save_requested(self) -> None:
         prof, err_msg = self.tracker.capture_pilot_profile()
@@ -1727,6 +1734,7 @@ class MainWindow(QMainWindow):
             )
             return
         self._pilot_capture_mode = False
+        self.tracker.set_pilot_capture_mode(False)
         self.wizard.set_pilot_capture_mode(False)
         self.wizard.set_pilot_profile_locked(True)
         self.canvas.set_pilot_capture_state(False, None, True, flash_saved=True)

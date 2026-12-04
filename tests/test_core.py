@@ -3050,6 +3050,67 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertEqual(res_next.detections, [])
         self.assertTrue(hasattr(pose_m.predictor, "trackers"))
 
+    def test_pilot_capture_indoor_vs_outdoor_isolation_and_antiflicker(self) -> None:
+        import numpy as np
+
+        class _CaptureConfFakeModel:
+            def __init__(self) -> None:
+                self.seen_conf = None
+
+            def track(self, _img, **kw):
+                self.seen_conf = kw.get("conf")
+                return []
+
+        # 1. Indoor mode (0.85): half-body (0.35*H), edge 0.015, luma 30, half-blur, conf=0.30
+        cfg_in = AppConfig(pilot_max_capture_height_ratio=0.85, blur_low_threshold=40.0)
+        vt_in = VisionTracker(cfg_in, load_model=False)
+        fake_m = _CaptureConfFakeModel()
+        vt_in._det_model = fake_m  # type: ignore[assignment]
+        vt_in.set_pilot_capture_mode(True)
+
+        frame = np.full((400, 800, 3), 100, dtype=np.uint8)
+        vt_in.update(frame, now=1.0)
+        self.assertAlmostEqual(float(fake_m.seen_conf or 0.0), 0.25)
+
+        vt_in._current_frame_luma = 30.0
+        vt_in._current_blur_score = 24.0  # >= 40 * 0.5 = 20.0
+        det_half = vision_mod.Detection(
+            11, 0, "Insan", 0.30, 340, 6, 460, 146  # y1=0.015*400, h=140=0.35*400
+        )
+        cand = vt_in.get_active_pilot_candidate(800, 400, detections=[det_half], now=2.0)
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand.track_id, 11)  # type: ignore[union-attr]
+
+        # 0.75s anti-flicker keeps candidate for <= 0.75s when detections drop
+        cand_hold = vt_in.get_active_pilot_candidate(800, 400, detections=[], now=2.50)
+        self.assertIsNotNone(cand_hold)
+        self.assertEqual(cand_hold.track_id, 11)  # type: ignore[union-attr]
+        cand_expired = vt_in.get_active_pilot_candidate(800, 400, detections=[], now=2.80)
+        self.assertIsNone(cand_expired)
+
+        # 2. Outdoor mode (0.65): rejects 0.70*H, edge 0.02*H, luma 30, blur 24 with exact reasons
+        cfg_out = AppConfig(pilot_max_capture_height_ratio=0.65, blur_low_threshold=40.0)
+        vt_out = VisionTracker(cfg_out, load_model=False)
+        vt_out._current_frame_luma = 30.0
+        vt_out._current_blur_score = 24.0
+        det_close = vision_mod.Detection(21, 0, "Insan", 0.80, 300, 40, 450, 320)   # h=280=0.70*400
+        det_edge = vision_mod.Detection(22, 0, "Insan", 0.80, 300, 8, 450, 208)     # y1=0.02*400
+        det_light = vision_mod.Detection(23, 0, "Insan", 0.80, 300, 100, 450, 260)  # valid geom, low light/blur
+        valid_out, rejected_out = vt_out.get_pilot_candidate_diagnostics(
+            800, 400, detections=[det_close, det_edge, det_light]
+        )
+        self.assertEqual(valid_out, [])
+        reasons = {d.track_id: r for d, r in rejected_out}
+        self.assertEqual(reasons[21], "ÇOK YAKIN: Uzaklaşın")
+        self.assertEqual(reasons[22], "KADRAJ KENARI: Ortaya geçin")
+        self.assertEqual(reasons[23], "IŞIK/NETLİK DÜŞÜK")
+
+        # Valid outdoor lighting & blur accepts det_light
+        vt_out._current_frame_luma = 120.0
+        vt_out._current_blur_score = 60.0
+        valid_out2, _ = vt_out.get_pilot_candidate_diagnostics(800, 400, detections=[det_light])
+        self.assertEqual([d.track_id for d in valid_out2], [23])
+
 
 if __name__ == "__main__":
     unittest.main()
