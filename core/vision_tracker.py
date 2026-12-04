@@ -6,6 +6,7 @@ if it is not already cached locally.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 import sys
 import threading
@@ -373,22 +374,41 @@ class VisionTracker:
 
         def _do_warmup() -> None:
             dummy = np.zeros((320, 320, 3), dtype=np.uint8)
-            for model in (self._det_model, self._pose_model):
-                if model is None:
-                    continue
-                try:
-                    if hasattr(model, "predict"):
-                        model.predict(dummy, imgsz=320, device=self.device, verbose=False)
-                    elif hasattr(model, "track"):
-                        model.track(dummy, persist=False, imgsz=320, device=self.device, verbose=False)
-                except Exception:
-                    pass
+            inf_ctx = (
+                torch.inference_mode()
+                if hasattr(torch, "inference_mode")
+                else nullcontext()
+            )
+            with inf_ctx:
+                for model in (self._det_model, self._pose_model):
+                    if model is None:
+                        continue
+                    try:
+                        if hasattr(model, "predict"):
+                            model.predict(dummy, imgsz=320, device=self.device, verbose=False)
+                        elif hasattr(model, "track"):
+                            model.track(dummy, persist=False, imgsz=320, device=self.device, verbose=False)
+                    except Exception:
+                        pass
+            self._maybe_empty_device_cache(force=True)
             self._models_warmed_up = True
 
         self._warmup_thread = threading.Thread(
             target=_do_warmup, name="VisionWarmupThread", daemon=True
         )
         self._warmup_thread.start()
+
+    def _maybe_empty_device_cache(self, force: bool = False) -> None:
+        if self.device != "mps":
+            return
+        if not force and (self._seq_counter % 120) != 0:
+            return
+        mps_mod = getattr(torch, "mps", None)
+        if mps_mod is not None and hasattr(mps_mod, "empty_cache"):
+            try:
+                mps_mod.empty_cache()
+            except Exception:
+                pass
 
     @staticmethod
     def _reset_model_bytetrack(model: Optional[YOLO]) -> None:
@@ -883,16 +903,22 @@ class VisionTracker:
 
         classes_arg = [0] if active_mode == "pose" else list(self.config.yolo_classes)
         # Run track() unlocked so model switches on UI thread are never blocked by inference
-        results = active_model.track(
-            yolo_input,
-            persist=True,
-            tracker=self.config.yolo_tracker,
-            classes=classes_arg,
-            conf=eff_conf,
-            imgsz=self.config.yolo_imgsz,
-            device=self.device,
-            verbose=False,
+        inf_ctx = (
+            torch.inference_mode()
+            if hasattr(torch, "inference_mode")
+            else nullcontext()
         )
+        with inf_ctx:
+            results = active_model.track(
+                yolo_input,
+                persist=True,
+                tracker=self.config.yolo_tracker,
+                classes=classes_arg,
+                conf=eff_conf,
+                imgsz=self.config.yolo_imgsz,
+                device=self.device,
+                verbose=False,
+            )
 
         detections: List[Detection] = []
         if results and len(results) > 0 and results[0].boxes is not None:
@@ -943,6 +969,8 @@ class VisionTracker:
                             continue
                 detections.append(det)
 
+        del results
+        self._maybe_empty_device_cache()
         return self.evaluate_detections(detections, now=now)
 
     _COMPAT_CLASS_GROUPS = (

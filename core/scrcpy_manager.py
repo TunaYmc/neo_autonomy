@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import os
@@ -11,7 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterator, Optional, Tuple
 
 import cv2
 import mss
@@ -22,8 +23,23 @@ if sys.platform == "darwin":
         import Quartz  # type: ignore
     except ImportError:
         Quartz = None
+    try:
+        import objc  # type: ignore
+    except ImportError:
+        objc = None
 else:
     Quartz = None
+    objc = None
+
+
+@contextmanager
+def _macos_autorelease_pool() -> Iterator[None]:
+    """Drain PyObjC NSAutoreleasePool in worker threads so Quartz/CoreGraphics objects never leak."""
+    if sys.platform == "darwin" and objc is not None and hasattr(objc, "autorelease_pool"):
+        with objc.autorelease_pool():
+            yield
+    else:
+        yield
 
 
 def _win_no_window_flags() -> int:
@@ -471,69 +487,82 @@ class ScrcpyManager:
             return None
         if Quartz is None:
             return None
-        window_list = Quartz.CGWindowListCopyWindowInfo(
-            Quartz.kCGWindowListOptionOnScreenOnly,
-            Quartz.kCGNullWindowID,
-        )
-        if not window_list:
-            return None
+        with _macos_autorelease_pool():
+            window_list = Quartz.CGWindowListCopyWindowInfo(
+                Quartz.kCGWindowListOptionOnScreenOnly,
+                Quartz.kCGNullWindowID,
+            )
+            if not window_list:
+                return None
 
-        for win in window_list:
-            name = win.get("kCGWindowName", "") or ""
-            owner = win.get("kCGWindowOwnerName", "") or ""
-            if self.window_title in name or owner.lower() == "scrcpy":
-                bounds = win.get("kCGWindowBounds")
-                if not bounds:
-                    continue
-                left = int(bounds.get("X", 0))
-                top = int(bounds.get("Y", 0))
-                width = int(bounds.get("Width", 0))
-                height = int(bounds.get("Height", 0))
-                if width > 50 and height > 80:
-                    # Trim 28 pt titlebar only when bordered (minimal fallback); 0 pt when borderless
-                    titlebar_pt = 0 if self._borderless else 28
-                    wid = win.get("kCGWindowNumber")
-                    self._macos_window_id = int(wid) if wid is not None else None
-                    if not self._logged_step2:
-                        self._logged_step2 = True
-                        print(f"[SCRCPY-STEP 2] Pencere bulundu (macOS: {width}x{height - titlebar_pt})")
-                    return {
-                        "left": left,
-                        "top": top + titlebar_pt,
-                        "width": width,
-                        "height": height - titlebar_pt,
-                    }
-        return None
+            for win in window_list:
+                name = win.get("kCGWindowName", "") or ""
+                owner = win.get("kCGWindowOwnerName", "") or ""
+                if self.window_title in name or owner.lower() == "scrcpy":
+                    bounds = win.get("kCGWindowBounds")
+                    if not bounds:
+                        continue
+                    left = int(bounds.get("X", 0))
+                    top = int(bounds.get("Y", 0))
+                    width = int(bounds.get("Width", 0))
+                    height = int(bounds.get("Height", 0))
+                    if width > 50 and height > 80:
+                        # Trim 28 pt titlebar only when bordered (minimal fallback); 0 pt when borderless
+                        titlebar_pt = 0 if self._borderless else 28
+                        wid = win.get("kCGWindowNumber")
+                        self._macos_window_id = int(wid) if wid is not None else None
+                        if not self._logged_step2:
+                            self._logged_step2 = True
+                            print(f"[SCRCPY-STEP 2] Pencere bulundu (macOS: {width}x{height - titlebar_pt})")
+                        return {
+                            "left": left,
+                            "top": top + titlebar_pt,
+                            "width": width,
+                            "height": height - titlebar_pt,
+                        }
+            return None
 
     def _capture_window_macos(self, window_id: int) -> Optional[np.ndarray]:
-        """Capture scrcpy window directly via Quartz CGWindowListCreateImage at full Retina resolution."""
+        """Capture scrcpy window via Quartz CGWindowListCreateImage inside an autorelease pool."""
         if Quartz is None or window_id <= 0:
             return None
-        try:
-            img_ref = Quartz.CGWindowListCreateImage(
-                Quartz.CGRectNull,
-                Quartz.kCGWindowListOptionIncludingWindow,
-                window_id,
-                Quartz.kCGWindowImageBoundsIgnoreFraming,
-            )
-            if img_ref is None:
+        with _macos_autorelease_pool():
+            img_ref = None
+            provider = None
+            raw_data = None
+            buf = None
+            arr = None
+            bgra = None
+            try:
+                image_opts = Quartz.kCGWindowImageBoundsIgnoreFraming | int(
+                    getattr(Quartz, "kCGWindowImageNominalResolution", 0)
+                )
+                img_ref = Quartz.CGWindowListCreateImage(
+                    Quartz.CGRectNull,
+                    Quartz.kCGWindowListOptionIncludingWindow,
+                    window_id,
+                    image_opts,
+                )
+                if img_ref is None:
+                    return None
+                w = int(Quartz.CGImageGetWidth(img_ref))
+                h = int(Quartz.CGImageGetHeight(img_ref))
+                bpr = int(Quartz.CGImageGetBytesPerRow(img_ref))
+                if w <= 0 or h <= 0 or bpr < w * 4:
+                    return None
+                provider = Quartz.CGImageGetDataProvider(img_ref)
+                raw_data = Quartz.CGDataProviderCopyData(provider)
+                buf = memoryview(raw_data)
+                arr = np.frombuffer(buf, dtype=np.uint8).reshape((h, bpr // 4, 4))
+                bgra = arr[:, :w, :]
+                bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+                if not self._borderless and h > 28:
+                    bgr = bgr[28:, :, :]
+                return bgr if bgr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(bgr)
+            except Exception:
                 return None
-            w = int(Quartz.CGImageGetWidth(img_ref))
-            h = int(Quartz.CGImageGetHeight(img_ref))
-            bpr = int(Quartz.CGImageGetBytesPerRow(img_ref))
-            if w <= 0 or h <= 0 or bpr < w * 4:
-                return None
-            provider = Quartz.CGImageGetDataProvider(img_ref)
-            raw_data = Quartz.CGDataProviderCopyData(provider)
-            buf = bytes(raw_data)
-            arr = np.frombuffer(buf, dtype=np.uint8).reshape((h, bpr // 4, 4))
-            bgra = arr[:, :w, :]
-            bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
-            if not self._borderless and h > 28:
-                bgr = bgr[28:, :, :]
-            return bgr if bgr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(bgr)
-        except Exception:
-            return None
+            finally:
+                del bgra, arr, buf, raw_data, provider, img_ref
 
     def _find_bounds_windows(self) -> Optional[Dict[str, int]]:
         """Locate scrcpy HWND via FindWindowW fast-path, then EnumWindows by scrcpy* exe/PID/title."""
@@ -872,11 +901,13 @@ class ScrcpyManager:
             elif sys.platform == "darwin" and self._macos_window_id:
                 bgr = self._capture_window_macos(self._macos_window_id)
                 if bgr is None:
-                    if self._sct is None:
-                        self._sct = mss.mss()
-                    raw = self._sct.grab(bounds)
-                    bgra = np.asarray(raw, dtype=np.uint8)
-                    bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+                    with _macos_autorelease_pool():
+                        if self._sct is None:
+                            self._sct = mss.mss()
+                        raw = self._sct.grab(bounds)
+                        bgra = np.asarray(raw, dtype=np.uint8)
+                        bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+                        del bgra, raw
             else:
                 if self._sct is None:
                     self._sct = mss.mss()

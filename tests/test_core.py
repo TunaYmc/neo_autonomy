@@ -2724,6 +2724,85 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
 
         self.assertEqual(findings, [], f"Structural AST issues detected: {findings}")
 
+    def test_macos_quartz_capture_drains_autorelease_pool_and_uses_nominal_res(self) -> None:
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        import numpy as np
+
+        pool_events: list[str] = []
+        captured_opts: list[int] = []
+
+        @contextmanager
+        def _fake_pool():
+            pool_events.append("enter")
+            try:
+                yield
+            finally:
+                pool_events.append("exit")
+
+        fake_bgra = np.zeros((100, 200, 4), dtype=np.uint8)
+        raw_bytes = fake_bgra.tobytes()
+
+        class _FakeQuartz:
+            CGRectNull = None
+            kCGWindowListOptionIncludingWindow = 8
+            kCGWindowImageBoundsIgnoreFraming = 1
+            kCGWindowImageNominalResolution = 16
+
+            @staticmethod
+            def CGWindowListCreateImage(_rect, _opt, _wid, image_opts):
+                captured_opts.append(int(image_opts))
+                return object()
+
+            @staticmethod
+            def CGImageGetWidth(_img):
+                return 200
+
+            @staticmethod
+            def CGImageGetHeight(_img):
+                return 100
+
+            @staticmethod
+            def CGImageGetBytesPerRow(_img):
+                return 200 * 4
+
+            @staticmethod
+            def CGImageGetDataProvider(_img):
+                return object()
+
+            @staticmethod
+            def CGDataProviderCopyData(_prov):
+                return raw_bytes
+
+        fake_objc = types.SimpleNamespace(autorelease_pool=_fake_pool)
+        mgr = scrcpy_mod.ScrcpyManager()
+        with patch.object(scrcpy_mod, "Quartz", _FakeQuartz), patch.object(
+            scrcpy_mod, "objc", fake_objc
+        ), patch.object(scrcpy_mod.sys, "platform", "darwin"):
+            frame = mgr._capture_window_macos(1234)
+
+        self.assertIsNotNone(frame)
+        self.assertEqual(pool_events, ["enter", "exit"])
+        self.assertEqual(captured_opts, [1 | 16])
+
+    def test_vision_tracker_mps_empty_cache_periodic(self) -> None:
+        from unittest.mock import patch
+
+        calls: list[str] = []
+        fake_mps = types.SimpleNamespace(empty_cache=lambda: calls.append("empty"))
+        vt = VisionTracker(AppConfig(), load_model=False)
+        vt.device = "mps"
+        with patch.object(vision_mod.torch, "mps", fake_mps, create=True):
+            vt._seq_counter = 1
+            vt._maybe_empty_device_cache(force=False)
+            self.assertEqual(calls, [])
+            vt._seq_counter = 120
+            vt._maybe_empty_device_cache(force=False)
+            self.assertEqual(calls, ["empty"])
+            vt._seq_counter = 121
+            vt._maybe_empty_device_cache(force=True)
+            self.assertEqual(calls, ["empty", "empty"])
+
 
 if __name__ == "__main__":
     unittest.main()
