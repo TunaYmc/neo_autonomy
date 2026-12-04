@@ -362,15 +362,16 @@ class SettingsDialog(QDialog):
             0.05,
             2,
         )
-        self._add_double(
+        self._add_combo(
             rth_lay,
             "pilot_max_capture_height_ratio",
-            "Kayıt Yakınlık Sınırı",
-            "Pilot ekranın bu oranından büyükse çok yakın uyarısı verip kaydı engeller.",
-            0.30,
-            0.90,
-            0.05,
-            2,
+            "Pilot Tanıma Uzaklığı",
+            "Dronun seni kaydedebilmesi için ne kadar uzakta durman gerektiğini belirler. "
+            "Ev içinde dar odada deneme yaparken 'Ev İçi' seçeneğini seç; dışarıda uçarken mutlaka 'Dış Mekan'a geri al.",
+            [
+                ("Dış Mekan — Normal Mesafe (Önerilen)", 0.65),
+                ("Ev İçi — Yakın Mesafe Testi", 0.85),
+            ],
         )
         rth_lay.addStretch(1)
 
@@ -577,7 +578,7 @@ class SettingsDialog(QDialog):
         self._widgets[key] = sp
         self._add_row(lay, title, desc, sp)
 
-    def _add_combo(self, lay: QVBoxLayout, key: str, title: str, desc: str, items: list[tuple[str, int]]) -> None:
+    def _add_combo(self, lay: QVBoxLayout, key: str, title: str, desc: str, items: list[tuple[str, Any]]) -> None:
         cb = QComboBox()
         for label, val in items:
             cb.addItem(label, val)
@@ -601,7 +602,20 @@ class SettingsDialog(QDialog):
             elif isinstance(w, QDoubleSpinBox):
                 w.setValue(float(v))
             elif isinstance(w, QComboBox):
-                idx = w.findData(int(v))
+                idx = w.findData(v)
+                if idx < 0 and isinstance(v, (int, float)):
+                    for i in range(w.count()):
+                        d = w.itemData(i)
+                        if isinstance(d, (int, float)) and abs(float(d) - float(v)) < 1e-6:
+                            idx = i
+                            break
+                    if idx < 0 and key == "pilot_max_capture_height_ratio":
+                        target = 0.85 if float(v) >= 0.75 else 0.65
+                        for i in range(w.count()):
+                            d = w.itemData(i)
+                            if isinstance(d, (int, float)) and abs(float(d) - target) < 1e-6:
+                                idx = i
+                                break
                 if idx >= 0:
                     w.setCurrentIndex(idx)
             elif isinstance(w, QKeySequenceEdit):

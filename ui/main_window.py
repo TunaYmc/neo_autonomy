@@ -1668,6 +1668,9 @@ class MainWindow(QMainWindow):
             if hasattr(self.config, key):
                 setattr(self.config, key, val)
 
+        if float(self.config.pilot_max_capture_height_ratio) >= 0.75:
+            self.config.rth_approach_enabled = False
+
         self._rth_enabled = bool(self.config.rth_enabled)
         self.wizard.set_rth_enabled(self._rth_enabled)
 
