@@ -350,26 +350,49 @@ class VisionTracker:
             return "cuda"
         return "cpu"
 
+    @staticmethod
+    def resolve_model_path(pt_path: str, use_ncnn: bool = True) -> str:
+        """Prefer `<stem>_ncnn_model/` directory when `use_ncnn` is True, else `.pt` path."""
+        p = Path(pt_path)
+        if use_ncnn:
+            ncnn_dir = p.parent / f"{p.stem}_ncnn_model"
+            if ncnn_dir.is_dir():
+                has_param = any(ncnn_dir.glob("*.param"))
+                has_bin = any(ncnn_dir.glob("*.bin"))
+                if has_param and has_bin:
+                    return str(ncnn_dir)
+        return pt_path
+
     def _load_single_yolo(self, model_path: str) -> YOLO:
+        model_file = Path(str(model_path))
+        if model_file.is_dir():
+            model = YOLO(str(model_file), task="pose" if "pose" in model_file.name else "detect")
+            return model
         model = YOLO(model_path)
         ckpt = getattr(model, "ckpt_path", None) or model_path
-        model_file = Path(str(ckpt))
-        if not model_file.is_file() or model_file.stat().st_size <= 1_000_000:
+        ckpt_file = Path(str(ckpt))
+        if not ckpt_file.is_file() or ckpt_file.stat().st_size <= 1_000_000:
             raise RuntimeError(
-                f"YOLOv8 model dosyasi gecersiz veya bozuk: {model_file}"
+                f"YOLOv8 model dosyasi gecersiz veya bozuk: {ckpt_file}"
             )
         if hasattr(model, "to"):
             model.to(self.device)
         return model
 
     def load_model(self) -> None:
-        """Load both yolov8n.pt and yolov8n-pose.pt weights and verify (> 1 MB)."""
+        """Load detection and pose models (preferring NCNN dirs if enabled) and verify."""
+        det_path = self.resolve_model_path(
+            self.config.yolo_model_path, self.config.use_ncnn_models
+        )
+        pose_path = self.resolve_model_path(
+            self.config.yolo_pose_model_path, self.config.use_ncnn_models
+        )
         with self._model_load_lock:
             if self._det_model is None:
-                self._det_model = self._load_single_yolo(self.config.yolo_model_path)
+                self._det_model = self._load_single_yolo(det_path)
             if self._pose_model is None:
-                self._pose_model = self._load_single_yolo(self.config.yolo_pose_model_path)
-        print(f"[VISION] YOLOv8 cihazi: {self.device.upper()}")
+                self._pose_model = self._load_single_yolo(pose_path)
+        print(f"[VISION] YOLOv8 cihazi: {self.device.upper()} (det={det_path}, pose={pose_path})")
 
     def warmup_models_async(self) -> None:
         """Warm up both detection and pose models with dummy frames off the UI thread."""
@@ -377,7 +400,8 @@ class VisionTracker:
             return
 
         def _do_warmup() -> None:
-            dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+            imgsz = int(getattr(self.config, "inference_imgsz", 320))
+            dummy = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
             inf_ctx = (
                 torch.inference_mode()
                 if hasattr(torch, "inference_mode")
@@ -389,9 +413,9 @@ class VisionTracker:
                         continue
                     try:
                         if hasattr(model, "predict"):
-                            model.predict(dummy, imgsz=320, device=self.device, verbose=False)
+                            model.predict(dummy, imgsz=imgsz, device=self.device, verbose=False)
                         elif hasattr(model, "track"):
-                            model.track(dummy, persist=False, imgsz=320, device=self.device, verbose=False)
+                            model.track(dummy, persist=False, imgsz=imgsz, device=self.device, verbose=False)
                     except Exception:
                         pass
             self._maybe_empty_device_cache(force=True)
@@ -957,6 +981,7 @@ class VisionTracker:
             if hasattr(torch, "inference_mode")
             else nullcontext()
         )
+        inf_imgsz = int(getattr(self.config, "inference_imgsz", self.config.yolo_imgsz))
         with inf_ctx:
             try:
                 results = active_model.track(
@@ -965,13 +990,25 @@ class VisionTracker:
                     tracker=self.config.yolo_tracker,
                     classes=classes_arg,
                     conf=eff_conf,
-                    imgsz=self.config.yolo_imgsz,
+                    imgsz=inf_imgsz,
                     device=self.device,
                     verbose=False,
                 )
             except IndexError:
                 self._reset_model_bytetrack(active_model)
-                return self.evaluate_detections([], now=now)
+                try:
+                    results = active_model.track(
+                        yolo_input,
+                        persist=False,
+                        tracker=self.config.yolo_tracker,
+                        classes=classes_arg,
+                        conf=eff_conf,
+                        imgsz=inf_imgsz,
+                        device=self.device,
+                        verbose=False,
+                    )
+                except Exception:
+                    return self.evaluate_detections([], now=now)
 
         detections: List[Detection] = []
         if results and len(results) > 0 and results[0].boxes is not None:

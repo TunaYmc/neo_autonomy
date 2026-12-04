@@ -232,6 +232,7 @@ class ScrcpyManager:
         max_fps: int = 60,
         bounds_cache_sec: float = 0.5,
         device_serial: Optional[str] = None,
+        headless_mode: bool = False,
     ) -> None:
         self.window_title = window_title
         self.max_size = max_size
@@ -239,8 +240,14 @@ class ScrcpyManager:
         self.max_fps = max(15, int(max_fps))
         self.bounds_cache_sec = max(0.0, float(bounds_cache_sec))
         self.device_serial: Optional[str] = device_serial.strip() if device_serial else None
+        self.headless_mode: bool = bool(headless_mode)
 
         self._scrcpy_proc: Optional[subprocess.Popen[bytes]] = None
+        self._ffmpeg_proc: Optional[subprocess.Popen[bytes]] = None
+        self._headless_thread: Optional[threading.Thread] = None
+        self._headless_stop = threading.Event()
+        self._headless_lock = threading.Lock()
+        self._headless_latest_frame: Optional[np.ndarray] = None
         self._sct: Optional[mss.mss] = None
         self._logged_step2: bool = False
         self._logged_step3: bool = False
@@ -283,6 +290,8 @@ class ScrcpyManager:
         return self._demo_path
 
     def _spawn_scrcpy(self, cmd: list[str]) -> bool:
+        if self._is_headless_linux():
+            return self._spawn_headless_scrcpy_stream(cmd)
         try:
             # Strip SDL_VIDEODRIVER=dummy (set for pygame in dualsense_guard) so scrcpy
             # creates a real OS window instead of rendering to SDL's dummy/offscreen driver.
@@ -328,6 +337,94 @@ class ScrcpyManager:
         except Exception:
             pass
 
+    def _is_headless_linux(self) -> bool:
+        return sys.platform.startswith("linux") and (
+            self.headless_mode
+            or (not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
+        )
+
+    def _spawn_headless_scrcpy_stream(self, cmd: list[str]) -> bool:
+        """Run scrcpy --no-window -> ffmpeg mjpeg pipe for headless Linux (Raspberry Pi OS Lite)."""
+        ffmpeg_exe = shutil.which("ffmpeg") or "ffmpeg"
+        try:
+            self._headless_stop.clear()
+            with self._headless_lock:
+                self._headless_latest_frame = None
+            self._scrcpy_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self._ffmpeg_proc = subprocess.Popen(
+                [
+                    ffmpeg_exe,
+                    "-loglevel",
+                    "quiet",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-q:v",
+                    "5",
+                    "-",
+                ],
+                stdin=self._scrcpy_proc.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            if self._scrcpy_proc.stdout is not None:
+                self._scrcpy_proc.stdout.close()
+            self.is_running = True
+            print(f"[SCRCPY-HEADLESS] Arka plan akisi baslatildi (PID: {self._scrcpy_proc.pid})")
+            threading.Thread(
+                target=self._drain_pipe,
+                args=(self._scrcpy_proc.stderr, "[SCRCPY-ERR]"),
+                daemon=True,
+            ).start()
+            self._headless_thread = threading.Thread(
+                target=self._read_headless_mjpeg_loop,
+                name="ScrcpyHeadlessReader",
+                daemon=True,
+            )
+            self._headless_thread.start()
+            return True
+        except (FileNotFoundError, subprocess.SubprocessError) as exc:
+            print(f"[SCRCPY-HEADLESS-ERR] Baslatma hatasi: {exc}")
+            self.stop_live_scrcpy()
+            return False
+
+    def _read_headless_mjpeg_loop(self) -> None:
+        proc = self._ffmpeg_proc
+        if proc is None or proc.stdout is None:
+            return
+        buf = bytearray()
+        while not self._headless_stop.is_set():
+            chunk = proc.stdout.read(32768)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                start = buf.find(b"\xff\xd8")
+                if start < 0:
+                    if len(buf) > 1048576:
+                        buf.clear()
+                    break
+                end = buf.find(b"\xff\xd9", start + 2)
+                if end < 0:
+                    if start > 0:
+                        del buf[:start]
+                    break
+                jpg_bytes = bytes(buf[start : end + 2])
+                del buf[: end + 2]
+                arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if frame is not None and frame.size > 0:
+                    with self._headless_lock:
+                        self._headless_latest_frame = frame
+
     def start_live_scrcpy(self, minimal: bool = False) -> bool:
         """Launch `scrcpy` subprocess with fixed window title and borderless bounds."""
         self.stop_demo_video()
@@ -366,6 +463,20 @@ class ScrcpyManager:
                 "--window-width=1280",
                 "--window-height=576",
             ]
+        elif self._is_headless_linux():
+            cmd = [
+                exe,
+                "--no-window",
+                "--no-audio",
+                f"--max-size={self.max_size}",
+                f"--max-fps={self.max_fps}",
+                f"--video-bit-rate={self.bitrate}",
+                "--record=-",
+                "--record-format=mkv",
+            ]
+            if self.device_serial:
+                cmd.extend(["--serial", self.device_serial])
+            return self._spawn_scrcpy(cmd)
         else:
             cmd = [
                 exe,
@@ -387,6 +498,20 @@ class ScrcpyManager:
         self._cached_bounds = None
         self._cached_bounds_ts = 0.0
         self.is_running = False
+        self._headless_stop.set()
+        if self._ffmpeg_proc is not None:
+            try:
+                self._ffmpeg_proc.terminate()
+                self._ffmpeg_proc.wait(timeout=1.0)
+            except (OSError, subprocess.SubprocessError):
+                self._ffmpeg_proc.kill()
+            finally:
+                self._ffmpeg_proc = None
+        if self._headless_thread is not None:
+            self._headless_thread.join(timeout=1.0)
+            self._headless_thread = None
+        with self._headless_lock:
+            self._headless_latest_frame = None
         if self._scrcpy_proc is not None:
             try:
                 self._scrcpy_proc.terminate()
@@ -887,12 +1012,20 @@ class ScrcpyManager:
                 user32.ReleaseDC(hwnd, wnd_dc)
 
     def _read_scrcpy_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        bounds = self.find_scrcpy_window_bounds()
-        if bounds is None:
-            return (False, None)
+        if self._is_headless_linux():
+            with self._headless_lock:
+                bgr = self._headless_latest_frame
+            if bgr is None:
+                return (False, None)
+        else:
+            bounds = self.find_scrcpy_window_bounds()
+            if bounds is None:
+                return (False, None)
 
         try:
-            if sys.platform == "win32" and self._last_hwnd:
+            if self._is_headless_linux():
+                pass
+            elif sys.platform == "win32" and self._last_hwnd:
                 bgr = self._capture_window_windows(
                     self._last_hwnd, bounds["width"], bounds["height"]
                 )

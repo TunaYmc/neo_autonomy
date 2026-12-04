@@ -3043,9 +3043,11 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
 
         # Even if predictor.trackers is externally corrupted to [], update() catches IndexError and recovers
         pose_m.predictor.trackers = []
+        calls_before = pose_m.track_calls
         res_recovered = vt.update(frame, now=1.1)
         self.assertEqual(res_recovered.detections, [])
-        self.assertFalse(hasattr(pose_m.predictor, "trackers"))
+        self.assertEqual(pose_m.track_calls, calls_before + 2)
+        self.assertTrue(hasattr(pose_m.predictor, "trackers"))
         res_next = vt.update(frame, now=1.2)
         self.assertEqual(res_next.detections, [])
         self.assertTrue(hasattr(pose_m.predictor, "trackers"))
@@ -3110,6 +3112,162 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         vt_out._current_blur_score = 60.0
         valid_out2, _ = vt_out.get_pilot_candidate_diagnostics(800, 400, detections=[det_light])
         self.assertEqual([d.track_id for d in valid_out2], [23])
+
+    def test_autonomy_engine_runs_without_pyside6_and_backward_compat_profile(self) -> None:
+        import json
+        import sys
+        import tempfile
+        import pathlib
+        import numpy as np
+        from unittest.mock import patch
+
+        with patch.dict(sys.modules, {"PySide6": None}):
+            from core.autonomy_engine import AutonomyEngine
+
+            cfg = AppConfig(headless_mode=True, blackbox_enabled=False)
+            self.assertEqual(cfg.inference_imgsz, 320)
+            self.assertTrue(cfg.use_ncnn_models)
+            self.assertAlmostEqual(cfg.inference_stale_timeout_sec, 0.65)
+            self.assertAlmostEqual(cfg.rth_scan_skip_first_sec, 0.25)
+
+            engine = AutonomyEngine(cfg, load_models_sync=False)
+            with tempfile.TemporaryDirectory() as td:
+                old_prof = pathlib.Path(td) / "calibration_profile.json"
+                old_prof.write_text(
+                    json.dumps(
+                        {
+                            "max_speed_pct": 60,
+                            "advanced_settings": {"safe_mode_enabled": False, "unknown_legacy_key": 123},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                engine.load_calibration_profile(old_prof)
+                self.assertFalse(engine._safe_mode_enabled)
+                self.assertEqual(engine.config.inference_imgsz, 320)
+
+            with engine._frame_lock:
+                engine._latest_raw_frame = np.zeros((180, 320, 3), dtype=np.uint8)
+            jpg = engine.get_latest_jpeg()
+            self.assertIsNotNone(jpg)
+            assert jpg is not None
+            self.assertTrue(jpg.startswith(b"\xff\xd8"))
+            snap = engine.get_status_snapshot()
+            self.assertIn("flight_phase", snap)
+            engine.stop()
+
+    def test_ncnn_model_resolution_and_pt_fallback(self) -> None:
+        import tempfile
+        import pathlib
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            pt_file = root / "yolov8n.pt"
+            pt_file.write_bytes(b"0" * 100)
+            # Without NCNN dir -> falls back to .pt
+            self.assertEqual(VisionTracker.resolve_model_path(str(pt_file), use_ncnn=True), str(pt_file))
+
+            ncnn_dir = root / "yolov8n_ncnn_model"
+            ncnn_dir.mkdir()
+            (ncnn_dir / "model.ncnn.param").write_text("7767517\n", encoding="utf-8")
+            (ncnn_dir / "model.ncnn.bin").write_bytes(b"\x00\x01")
+            self.assertEqual(VisionTracker.resolve_model_path(str(pt_file), use_ncnn=True), str(ncnn_dir))
+            self.assertEqual(VisionTracker.resolve_model_path(str(pt_file), use_ncnn=False), str(pt_file))
+
+        class _ImgszModel:
+            def __init__(self) -> None:
+                self.seen_imgsz = None
+
+            def track(self, _img, **kw):
+                self.seen_imgsz = kw.get("imgsz")
+                return []
+
+        vt = VisionTracker(AppConfig(inference_imgsz=320), load_model=False)
+        m = _ImgszModel()
+        vt._det_model = m  # type: ignore[assignment]
+        vt.update(np.zeros((240, 320, 3), dtype=np.uint8), now=1.0)
+        self.assertEqual(m.seen_imgsz, 320)
+
+    def test_dualsense_headless_sets_sdl_dummy_drivers(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SDL_VIDEODRIVER", None)
+            os.environ.pop("SDL_AUDIODRIVER", None)
+            _ = DualSenseGuard(headless_mode=True)
+            self.assertEqual(os.environ.get("SDL_VIDEODRIVER"), "dummy")
+            self.assertEqual(os.environ.get("SDL_AUDIODRIVER"), "dummy")
+
+    def test_web_ui_endpoints_and_safe_shutdown_closes_blackbox(self) -> None:
+        import tempfile
+        from core.autonomy_engine import AutonomyEngine
+        from web_ui.server import WebHandlers
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(headless_mode=True, blackbox_enabled=True, blackbox_logs_dir=td)
+            engine = AutonomyEngine(cfg, load_models_sync=False)
+            engine.blackbox.start_session({"flight_mode": "FOLLOW"})
+            self.assertTrue(engine.blackbox.is_active)
+
+            shutdown_called = {"n": 0}
+            handlers = WebHandlers(
+                engine, shutdown_executor=lambda: shutdown_called.__setitem__("n", shutdown_called["n"] + 1)
+            )
+
+            st = handlers.status()
+            self.assertIn("flight_phase", st)
+
+            gs = handlers.get_settings()
+            self.assertIn("schema", gs)
+            self.assertIn("values", gs)
+
+            ps = handlers.post_settings({"pilot_max_capture_height_ratio": 0.85, "rth_approach_enabled": True})
+            self.assertTrue(ps["ok"])
+            self.assertAlmostEqual(float(ps["values"]["pilot_max_capture_height_ratio"]), 0.85)
+            self.assertFalse(ps["values"]["rth_approach_enabled"])
+
+            act_stop = handlers.action("emergency_stop")
+            self.assertEqual(act_stop["status"], 200)
+
+            sd = handlers.system_shutdown()
+            self.assertTrue(sd["ok"])
+            self.assertFalse(engine.blackbox.is_active)
+            self.assertEqual(shutdown_called["n"], 1)
+
+    def test_web_ui_no_forbidden_technical_terms_or_external_cdns(self) -> None:
+        import pathlib
+        from web_ui.server import SETTINGS_SCHEMA
+
+        html_path = pathlib.Path(__file__).resolve().parent.parent / "web_ui" / "static" / "index.html"
+        html_txt = html_path.read_text(encoding="utf-8")
+        self.assertNotIn("http://", html_txt.lower())
+        self.assertNotIn("https://", html_txt.lower())
+
+        texts = [html_txt.lower()]
+        for item in SETTINGS_SCHEMA:
+            texts.append(str(item.get("title", "")).lower())
+            texts.append(str(item.get("desc", "")).lower())
+            for opt in item.get("options", []):
+                texts.append(str(opt.get("label", "")).lower())
+
+        combined = "\n".join(texts)
+        forbidden = (
+            "oran",
+            "piksel",
+            "threshold",
+            "luma",
+            "slew",
+            "fps",
+            "latency",
+            "ncnn",
+            "mjpeg",
+            "histogram",
+            "bytetrack",
+        )
+        for term in forbidden:
+            self.assertNotIn(term, combined, f"Forbidden technical term found in Web UI: {term}")
 
 
 if __name__ == "__main__":

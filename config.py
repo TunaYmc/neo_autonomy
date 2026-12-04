@@ -29,7 +29,7 @@ class AppConfig:
     target_lost_timeout_sec: float = 1.20
     coasting_velocity_decay: float = 2.0
     reid_min_distance_px: float = 140.0
-    inference_stale_timeout_sec: float = 0.40
+    inference_stale_timeout_sec: float = 0.65
     ema_alpha_pos: float = 0.25
     ema_alpha_area: float = 0.12
 
@@ -99,7 +99,7 @@ class AppConfig:
     rth_step_scan_turn_sec: float = 0.85
     rth_step_scan_dwell_sec: float = 1.00
     rth_step_scan_steps: int = 10
-    rth_scan_skip_first_sec: float = 0.15
+    rth_scan_skip_first_sec: float = 0.25
     rth_scan_direction: int = 1
     rth_max_total_duration_sec: float = 30.0
     rth_wrist_hold_sec: float = 0.60
@@ -130,6 +130,11 @@ class AppConfig:
     key_rth_toggle: str = "R"
     inference_max_width_px: int = 640
     yolo_imgsz: int = 480
+    inference_imgsz: int = 320
+    use_ncnn_models: bool = True
+    headless_mode: bool = False
+    web_host: str = "0.0.0.0"
+    web_port: int = 8000
     ghost_joystick_center_ratio: Tuple[float, float] = field(
         default_factory=lambda: (0.786, 0.750)
     )
