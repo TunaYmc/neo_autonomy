@@ -420,7 +420,11 @@ class VisionTracker:
                 for trk in predictor.trackers:
                     if hasattr(trk, "reset"):
                         trk.reset()
-                predictor.trackers = []
+            except Exception:
+                pass
+            try:
+                if hasattr(predictor, "trackers"):
+                    delattr(predictor, "trackers")
             except Exception:
                 pass
 
@@ -909,16 +913,20 @@ class VisionTracker:
             else nullcontext()
         )
         with inf_ctx:
-            results = active_model.track(
-                yolo_input,
-                persist=True,
-                tracker=self.config.yolo_tracker,
-                classes=classes_arg,
-                conf=eff_conf,
-                imgsz=self.config.yolo_imgsz,
-                device=self.device,
-                verbose=False,
-            )
+            try:
+                results = active_model.track(
+                    yolo_input,
+                    persist=True,
+                    tracker=self.config.yolo_tracker,
+                    classes=classes_arg,
+                    conf=eff_conf,
+                    imgsz=self.config.yolo_imgsz,
+                    device=self.device,
+                    verbose=False,
+                )
+            except IndexError:
+                self._reset_model_bytetrack(active_model)
+                return self.evaluate_detections([], now=now)
 
         detections: List[Detection] = []
         if results and len(results) > 0 and results[0].boxes is not None:

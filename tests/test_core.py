@@ -2996,6 +2996,60 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
             self.assertAlmostEqual(fake_mw.config.pilot_max_capture_height_ratio, 0.85)
             self.assertFalse(fake_mw.config.rth_approach_enabled)
 
+    def test_bytetrack_reset_deletes_trackers_attr_and_recovers_from_index_error(self) -> None:
+        import numpy as np
+
+        class _FakeTrackerObj:
+            def __init__(self) -> None:
+                self.reset_called = False
+
+            def reset(self) -> None:
+                self.reset_called = True
+
+        class _FakeUltralyticsModel:
+            def __init__(self, initial_trackers) -> None:
+                self.predictor = types.SimpleNamespace(trackers=initial_trackers)
+                self.track_calls = 0
+
+            def track(self, _img, **_kw):
+                self.track_calls += 1
+                if hasattr(self.predictor, "trackers"):
+                    # Mirrors ultralytics: type(predictor.trackers[0]) raises IndexError if []
+                    _ = type(self.predictor.trackers[0])
+                else:
+                    self.predictor.trackers = [_FakeTrackerObj()]
+                return []
+
+        det_trk = _FakeTrackerObj()
+        pose_trk = _FakeTrackerObj()
+        det_m = _FakeUltralyticsModel([det_trk])
+        pose_m = _FakeUltralyticsModel([pose_trk])
+
+        vt = VisionTracker(AppConfig(), load_model=False)
+        vt._det_model = det_m  # type: ignore[assignment]
+        vt._pose_model = pose_m  # type: ignore[assignment]
+
+        # Switching mode resets trackers and deletes predictor.trackers instead of setting []
+        vt.set_active_model_mode("pose")
+        self.assertTrue(det_trk.reset_called)
+        self.assertTrue(pose_trk.reset_called)
+        self.assertFalse(hasattr(det_m.predictor, "trackers"))
+        self.assertFalse(hasattr(pose_m.predictor, "trackers"))
+
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        res_ok = vt.update(frame, now=1.0)
+        self.assertEqual(res_ok.detections, [])
+        self.assertTrue(hasattr(pose_m.predictor, "trackers"))
+
+        # Even if predictor.trackers is externally corrupted to [], update() catches IndexError and recovers
+        pose_m.predictor.trackers = []
+        res_recovered = vt.update(frame, now=1.1)
+        self.assertEqual(res_recovered.detections, [])
+        self.assertFalse(hasattr(pose_m.predictor, "trackers"))
+        res_next = vt.update(frame, now=1.2)
+        self.assertEqual(res_next.detections, [])
+        self.assertTrue(hasattr(pose_m.predictor, "trackers"))
+
 
 if __name__ == "__main__":
     unittest.main()
