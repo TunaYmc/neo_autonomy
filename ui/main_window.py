@@ -38,6 +38,7 @@ from core.pd_controller import PDController, PDOutput
 from core.rth_controller import RTHController
 from core.scrcpy_manager import ScrcpyManager
 from core.vision_tracker import TrackResult, VisionTracker
+from ui.settings_dialog import SettingsDialog
 from ui.video_canvas import VideoCanvas
 from ui.wizard_panel import WizardPanel
 
@@ -162,7 +163,7 @@ class InferenceWorker:
                 frame_ts = self._pending_frame_ts
                 self._pending_frame = None
 
-            if frame is None:
+            if frame is None or not self._tracker.models_ready:
                 continue
 
             t0 = time.perf_counter()
@@ -332,7 +333,9 @@ class MainWindow(QMainWindow):
             bounds_cache_sec=self.config.scrcpy_bounds_cache_sec,
             device_serial=self.config.adb_device_serial,
         )
-        self.tracker = VisionTracker(self.config, load_model=True)
+        self.tracker = VisionTracker(self.config, load_model=False)
+        self._model_load_error: Optional[str] = None
+        self._model_load_thread: Optional[threading.Thread] = None
         self.pd = PDController(self.config)
         self.health = HealthGuard(self.config)
         self.dualsense = DualSenseGuard(
@@ -389,13 +392,10 @@ class MainWindow(QMainWindow):
         self._rth_last_corr: float = 0.0
         self._rth_last_stop_reason: str = ""
         self._pilot_capture_mode: bool = False
-
-    @property
-    def _autonomy_active(self) -> bool:
-        return self._is_tracking or self._rth_active
+        self._safe_mode_enabled: bool = bool(self.config.safe_mode_enabled_default)
 
         self._build_ui()
-        for btn in (self.demo_btn, self.estop_btn):
+        for btn in (self.demo_btn, self.settings_btn, self.estop_btn):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._wire_signals()
         self.thread_error_occurred.connect(self._on_thread_error)
@@ -422,7 +422,7 @@ class MainWindow(QMainWindow):
         self.capture_worker.start()
         self.inference_worker.start()
         self.health_worker.start()
-        self.tracker.warmup_models_async()
+        self._start_model_loader_async()
 
         # Exactly 2 persistent QTimers in __init__: ui_timer (16ms / 60Hz) & status_timer (1000ms)
         self.ui_timer = QTimer(self)
@@ -435,6 +435,31 @@ class MainWindow(QMainWindow):
         self.status_timer.setInterval(1000)
         self.status_timer.timeout.connect(self._on_status_tick)
         self.status_timer.start()
+
+    @property
+    def _autonomy_active(self) -> bool:
+        return self._is_tracking or self._rth_active
+
+    def _start_model_loader_async(self) -> None:
+        """Download/load YOLO weights in the background so the UI opens immediately."""
+        if self._model_load_thread is not None and self._model_load_thread.is_alive():
+            return
+
+        def _load_and_warmup() -> None:
+            try:
+                self.tracker.load_model()
+                self._model_load_error = None
+                self.tracker.warmup_models_async()
+            except Exception as exc:
+                self._model_load_error = str(exc)
+                self.thread_error_occurred.emit(
+                    f"AI modeli indirilemedi veya yüklenemedi: {exc}"
+                )
+
+        self._model_load_thread = threading.Thread(
+            target=_load_and_warmup, name="ModelLoadThread", daemon=True
+        )
+        self._model_load_thread.start()
 
     @staticmethod
     def get_win_user_handle_count() -> Optional[int]:
@@ -478,6 +503,16 @@ class MainWindow(QMainWindow):
         )
         self.demo_btn.clicked.connect(self._on_open_demo_video)
         top_bar.addWidget(self.demo_btn)
+
+        self.settings_btn = QPushButton("⚙ Ayarlar")
+        self.settings_btn.setStyleSheet(
+            "QPushButton { background: #1F2229; color: #F5F5F7; "
+            "border: 1px solid rgba(255,255,255,0.08); border-radius: 7px; "
+            "padding: 6px 12px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: #282C35; }"
+        )
+        self.settings_btn.clicked.connect(self._open_settings_dialog)
+        top_bar.addWidget(self.settings_btn)
         top_bar.addStretch(1)
 
         self.fps_lbl = QLabel("0.0 FPS")
@@ -534,15 +569,22 @@ class MainWindow(QMainWindow):
         self.wizard.pilot_reset_requested.connect(self._on_pilot_reset_requested)
         self.wizard.rth_toggle_requested.connect(self._toggle_rth)
 
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_tracking)
-        esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.emergency_stop)
-        esc_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
-        QShortcut(
-            QKeySequence(Qt.Key.Key_G),
-            self,
-            lambda: self._trigger_manual_bookmark("Klavye G tusu"),
+        self._sc_toggle_tracking = QShortcut(
+            QKeySequence(self.config.key_toggle_tracking), self, self._toggle_tracking
         )
-        QShortcut(QKeySequence(Qt.Key.Key_R), self, self._toggle_rth)
+        self._sc_estop = QShortcut(
+            QKeySequence(self.config.key_emergency_stop), self, self.emergency_stop
+        )
+        self._sc_estop.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        self._sc_bookmark = QShortcut(
+            QKeySequence(self.config.key_blackbox_bookmark),
+            self,
+            lambda: self._trigger_manual_bookmark(f"Klavye {self.config.key_blackbox_bookmark} tusu"),
+        )
+        self._sc_rth = QShortcut(
+            QKeySequence(self.config.key_rth_toggle), self, self._toggle_rth
+        )
+        self._apply_keybindings()
 
     # ------------------------------------------------------------------
     # Persistent Calibration Profile (calibration_profile.json)
@@ -620,6 +662,9 @@ class MainWindow(QMainWindow):
             self.wizard.apply_saved_flight_settings(profile, dist_pct, speed_pct)
             self._on_flight_profile_changed(profile, save=False)
             self.pd.set_speed_limit(speed_pct / 100.0)
+            adv = data.get("advanced_settings")
+            if isinstance(adv, dict):
+                self._apply_settings_dict(adv, save=False)
         finally:
             self._loading_profile = False
 
@@ -659,6 +704,7 @@ class MainWindow(QMainWindow):
             "flight_profile": self._flight_profile,
             "follow_distance_pct": self._follow_distance_pct,
             "max_speed_pct": self._max_speed_pct,
+            "advanced_settings": self._collect_settings_dict(),
         }
         try:
             self._profile_path().write_text(
@@ -1311,7 +1357,20 @@ class MainWindow(QMainWindow):
                     self.canvas.set_critical_overlay(alert.instruction)
                     self.wizard.set_alert(alert)
         elif not (ds_active and not self._autonomy_active):
-            self.wizard.set_alert(alert)
+            if self._model_load_error:
+                self.wizard.set_alert(
+                    Alert("critical", "Model Yükleme Hatası", self._model_load_error)
+                )
+            elif not self.tracker.models_ready:
+                self.wizard.set_alert(
+                    Alert(
+                        "warning",
+                        "Modeller Hazırlanıyor",
+                        "YOLOv8n ve Pose modelleri indiriliyor / yükleniyor...",
+                    )
+                )
+            else:
+                self.wizard.set_alert(alert)
 
         if not phone_ok and self._scrcpy_started and not is_demo:
             self._scrcpy_started = False
@@ -1520,12 +1579,134 @@ class MainWindow(QMainWindow):
         self.tracker.set_relative_distance_offset(offset)
 
     def _on_max_speed_changed(self, pct: int) -> None:
+        if self._safe_mode_enabled:
+            limit_pct = int(round(self.config.safe_mode_speed_limit * 100))
+            if pct > limit_pct:
+                pct = limit_pct
+                self.wizard.speed_slider.blockSignals(True)
+                self.wizard.speed_slider.setValue(pct)
+                self.wizard.speed_lbl.setText(f"%{pct}")
+                self.wizard.speed_slider.blockSignals(False)
         self._max_speed_pct = pct
         self.pd.set_speed_limit(pct / 100.0)
         self._save_calibration_profile()
 
     def _on_rth_enabled_changed(self, enabled: bool) -> None:
         self._rth_enabled = bool(enabled)
+        self.config.rth_enabled = self._rth_enabled
+        self._save_calibration_profile()
+
+    def _collect_settings_dict(self) -> dict:
+        return {
+            "safe_mode_enabled": self._safe_mode_enabled,
+            "safe_mode_speed_limit": self.config.safe_mode_speed_limit,
+            "ego_comp_enabled": self.config.ego_comp_enabled,
+            "ego_yaw_px_per_unit": self.config.ego_yaw_px_per_unit,
+            "coast_soft_taper_enabled": self.config.coast_soft_taper_enabled,
+            "yaw_search_enabled": self.config.yaw_search_enabled,
+            "yaw_search_duration_sec": self.config.yaw_search_duration_sec,
+            "yaw_search_speed_pct": self.config.yaw_search_speed_pct,
+            "orbit_auto_lead_framing": self.config.orbit_auto_lead_framing,
+            "framing_offset_x_ratio": self.config.framing_offset_x_ratio,
+            "framing_offset_y_ratio": self.config.framing_offset_y_ratio,
+            "target_lost_timeout_sec": self.config.target_lost_timeout_sec,
+            "deadzone_x_px": self.config.deadzone_x_px,
+            "deadzone_area_ratio": self.config.deadzone_area_ratio,
+            "blackbox_enabled": self.config.blackbox_enabled,
+            "rth_enabled": self._rth_enabled,
+            "rth_climb_enabled": self.config.rth_climb_enabled,
+            "rth_climb_duration_sec": self.config.rth_climb_duration_sec,
+            "rth_climb_throttle_pct": self.config.rth_climb_throttle_pct,
+            "rth_approach_enabled": self.config.rth_approach_enabled,
+            "rth_approach_speed_pct": self.config.rth_approach_speed_pct,
+            "rth_stop_height_ratio": self.config.rth_stop_height_ratio,
+            "rth_max_person_height_frame_ratio": self.config.rth_max_person_height_frame_ratio,
+            "rth_approach_lost_max_frames": self.config.rth_approach_lost_max_frames,
+            "rth_step_scan_steps": self.config.rth_step_scan_steps,
+            "rth_step_scan_turn_sec": self.config.rth_step_scan_turn_sec,
+            "rth_step_scan_dwell_sec": self.config.rth_step_scan_dwell_sec,
+            "rth_step_scan_yaw_pct": self.config.rth_step_scan_yaw_pct,
+            "rth_scan_direction": self.config.rth_scan_direction,
+            "rth_wrist_hold_sec": self.config.rth_wrist_hold_sec,
+            "rth_max_total_duration_sec": self.config.rth_max_total_duration_sec,
+            "pilot_home_hsv_min_corr": self.config.pilot_home_hsv_min_corr,
+            "pilot_aspect_tolerance": self.config.pilot_aspect_tolerance,
+            "pilot_max_capture_height_ratio": self.config.pilot_max_capture_height_ratio,
+            "ui_watchdog_timeout_sec": self.config.ui_watchdog_timeout_sec,
+            "frame_freeze_timeout_sec": self.config.frame_freeze_timeout_sec,
+            "phone_battery_critical_pct": self.config.phone_battery_critical_pct,
+            "low_battery_pct": self.config.low_battery_pct,
+            "dualsense_deadzone": self.config.dualsense_deadzone,
+            "dualsense_rth_hold_sec": self.config.dualsense_rth_hold_sec,
+            "dualsense_bookmark_debounce_sec": self.config.dualsense_bookmark_debounce_sec,
+            "key_toggle_tracking": self.config.key_toggle_tracking,
+            "key_emergency_stop": self.config.key_emergency_stop,
+            "key_blackbox_bookmark": self.config.key_blackbox_bookmark,
+            "key_rth_toggle": self.config.key_rth_toggle,
+            "dualsense_estop_button": self.config.dualsense_estop_button,
+            "dualsense_pilot_save_button": self.config.dualsense_pilot_save_button,
+            "dualsense_triangle_button": self.config.dualsense_triangle_button,
+            "dualsense_rth_button": self.config.dualsense_rth_button,
+        }
+
+    def _apply_keybindings(self) -> None:
+        if hasattr(self, "_sc_toggle_tracking"):
+            self._sc_toggle_tracking.setKey(QKeySequence(self.config.key_toggle_tracking))
+            self._sc_estop.setKey(QKeySequence(self.config.key_emergency_stop))
+            self._sc_bookmark.setKey(QKeySequence(self.config.key_blackbox_bookmark))
+            self._sc_rth.setKey(QKeySequence(self.config.key_rth_toggle))
+        self.wizard.set_rth_key_label(self.config.key_rth_toggle)
+        self.estop_btn.setText(f"Acil Durdur / Hover ({self.config.key_emergency_stop})")
+
+    def _apply_settings_dict(self, vals: dict, save: bool = True) -> None:
+        if "safe_mode_enabled" in vals:
+            self._safe_mode_enabled = bool(vals["safe_mode_enabled"])
+        for key, val in vals.items():
+            if key == "safe_mode_enabled":
+                continue
+            if hasattr(self.config, key):
+                setattr(self.config, key, val)
+
+        self._rth_enabled = bool(self.config.rth_enabled)
+        self.wizard.set_rth_enabled(self._rth_enabled)
+
+        self.pd.deadzone_x_px = float(self.config.deadzone_x_px)
+        self.pd.deadzone_area_ratio = float(self.config.deadzone_area_ratio)
+        limit_pct = int(round(self.config.safe_mode_speed_limit * 100))
+        if self._safe_mode_enabled:
+            new_speed = min(self._max_speed_pct, limit_pct)
+        else:
+            new_speed = max(self._max_speed_pct, 80) if self._max_speed_pct <= limit_pct else self._max_speed_pct
+        self._max_speed_pct = max(20, min(100, new_speed))
+        self.wizard.speed_slider.blockSignals(True)
+        self.wizard.speed_slider.setValue(self._max_speed_pct)
+        self.wizard.speed_lbl.setText(f"%{self._max_speed_pct}")
+        self.wizard.speed_slider.blockSignals(False)
+        self.pd.set_speed_limit(self._max_speed_pct / 100.0)
+
+        self.dualsense.deadzone = float(self.config.dualsense_deadzone)
+        self.dualsense.rth_hold_sec = float(self.config.dualsense_rth_hold_sec)
+        self.dualsense.bookmark_debounce_sec = float(self.config.dualsense_bookmark_debounce_sec)
+        self.dualsense.estop_button_index = int(self.config.dualsense_estop_button)
+        self.dualsense.pilot_save_button_index = int(self.config.dualsense_pilot_save_button)
+        self.dualsense.triangle_button_index = int(self.config.dualsense_triangle_button)
+        self.dualsense.rth_button_index = int(self.config.dualsense_rth_button)
+
+        self._apply_keybindings()
+        if save:
+            self._save_calibration_profile()
+
+    def _open_settings_dialog(self) -> None:
+        dlg = SettingsDialog(self._collect_settings_dict(), parent=self)
+        if dlg.exec():
+            self._apply_settings_dict(dlg.get_values(), save=True)
+            self.wizard.set_alert(
+                Alert(
+                    severity="ok",
+                    title="Ayarlar Güncellendi",
+                    instruction="Gelişmiş uçuş ayarları ve tuş atamaları uygulandı.",
+                )
+            )
 
     def _on_pilot_capture_mode_changed(self, active: bool) -> None:
         self._pilot_capture_mode = bool(active)

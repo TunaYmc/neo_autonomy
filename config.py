@@ -124,6 +124,10 @@ class AppConfig:
     # --- UI & Loop Timing ---
     target_fps: int = 60
     ui_timer_interval_ms: int = 16
+    key_toggle_tracking: str = "Space"
+    key_emergency_stop: str = "Escape"
+    key_blackbox_bookmark: str = "G"
+    key_rth_toggle: str = "R"
     inference_max_width_px: int = 640
     yolo_imgsz: int = 480
     ghost_joystick_center_ratio: Tuple[float, float] = field(

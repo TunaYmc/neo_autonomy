@@ -742,13 +742,26 @@ class WizardPanel(QWidget):
     def set_rth_ready(self, ready: bool) -> None:
         self.rth_start_btn.setEnabled(bool(ready))
 
+    def set_rth_enabled(self, enabled: bool) -> None:
+        self.rth_toggle_btn.blockSignals(True)
+        self.rth_toggle_btn.setChecked(bool(enabled))
+        self.rth_toggle_btn.setText(
+            "Hibrit RTH Aktif: AÇIK" if enabled else "Hibrit RTH Aktif: KAPALI"
+        )
+        self.rth_toggle_btn.blockSignals(False)
+
+    def set_rth_key_label(self, key_str: str) -> None:
+        self._rth_key_str = key_str or "R"
+        self.set_rth_active(self.rth_start_btn.text().startswith("RTH İptal"))
+
     def set_rth_active(self, active: bool) -> None:
+        k_lbl = getattr(self, "_rth_key_str", "R")
         if active:
-            self.rth_start_btn.setText("RTH İptal (R)")
+            self.rth_start_btn.setText(f"RTH İptal ({k_lbl})")
             self.rth_start_btn.setStyleSheet(
                 "background: #FF453A; color: #FFFFFF; border: none; border-radius: 7px; "
                 "padding: 8px 12px; font-size: 12px; font-weight: 600;"
             )
         else:
-            self.rth_start_btn.setText("RTH Başlat (R)")
+            self.rth_start_btn.setText(f"RTH Başlat ({k_lbl})")
             self.rth_start_btn.setStyleSheet("")

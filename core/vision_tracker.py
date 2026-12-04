@@ -261,6 +261,7 @@ class VisionTracker:
         self._pilot_profile: Optional[PilotProfile] = None
         self._selected_pilot_candidate: Optional[Detection] = None
         self._lock = threading.RLock()
+        self._model_load_lock = threading.Lock()
 
         self.locked_track_id: Optional[int] = None
         self.target_area: Optional[float] = None
@@ -325,6 +326,11 @@ class VisionTracker:
         return self._models_warmed_up
 
     @property
+    def models_ready(self) -> bool:
+        """Return True when both detection and pose YOLO weights are loaded."""
+        return self._det_model is not None and self._pose_model is not None
+
+    @property
     def pilot_profile(self) -> Optional[PilotProfile]:
         with self._lock:
             return self._pilot_profile
@@ -353,10 +359,11 @@ class VisionTracker:
 
     def load_model(self) -> None:
         """Load both yolov8n.pt and yolov8n-pose.pt weights and verify (> 1 MB)."""
-        if self._det_model is None:
-            self._det_model = self._load_single_yolo(self.config.yolo_model_path)
-        if self._pose_model is None:
-            self._pose_model = self._load_single_yolo(self.config.yolo_pose_model_path)
+        with self._model_load_lock:
+            if self._det_model is None:
+                self._det_model = self._load_single_yolo(self.config.yolo_model_path)
+            if self._pose_model is None:
+                self._pose_model = self._load_single_yolo(self.config.yolo_pose_model_path)
         print(f"[VISION] YOLOv8 cihazi: {self.device.upper()}")
 
     def warmup_models_async(self) -> None:

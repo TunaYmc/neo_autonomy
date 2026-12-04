@@ -2629,6 +2629,101 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
                 rows = list(csv.reader(f))
             self.assertEqual(len(rows), 2)
 
+    def test_settings_keybindings_and_dualsense_button_rebind(self) -> None:
+        cfg = AppConfig()
+        self.assertEqual(cfg.key_toggle_tracking, "Space")
+        self.assertEqual(cfg.key_emergency_stop, "Escape")
+        self.assertEqual(cfg.key_blackbox_bookmark, "G")
+        self.assertEqual(cfg.key_rth_toggle, "R")
+
+        guard = DualSenseGuard(
+            estop_button_index=cfg.dualsense_estop_button,
+            triangle_button_index=cfg.dualsense_triangle_button,
+            rth_button_index=cfg.dualsense_rth_button,
+        )
+        # Rebind DualSense indices at runtime (as SettingsDialog apply does)
+        guard.estop_button_index = 4
+        guard.triangle_button_index = 5
+        guard.rth_button_index = 10
+        self.assertEqual(guard.estop_button_index, 4)
+        self.assertEqual(guard.triangle_button_index, 5)
+        self.assertEqual(guard.rth_button_index, 10)
+
+    def test_vision_tracker_models_ready_and_threadsafe_load(self) -> None:
+        vt = VisionTracker(AppConfig(), load_model=False)
+        self.assertFalse(vt.models_ready)
+        vt._det_model = object()  # type: ignore[assignment]
+        self.assertFalse(vt.models_ready)
+        vt._pose_model = object()  # type: ignore[assignment]
+        self.assertTrue(vt.models_ready)
+        self.assertTrue(hasattr(vt, "_model_load_lock"))
+
+    def test_no_unreachable_code_or_duplicate_defs_across_repo(self) -> None:
+        import ast
+        import pathlib
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        py_files = sorted(
+            p
+            for p in repo_root.rglob("*.py")
+            if not any(part.startswith(".venv") or part == "__pycache__" for part in p.parts)
+        )
+        self.assertGreater(len(py_files), 0)
+        terminators = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+        findings: list[str] = []
+
+        def check_stmts(stmts, file_path, scope):
+            for i, stmt in enumerate(stmts):
+                if isinstance(stmt, terminators) and i < len(stmts) - 1:
+                    nxt = stmts[i + 1]
+                    findings.append(
+                        f"UNREACHABLE {file_path.name}:{nxt.lineno} in {scope}"
+                    )
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(stmt, attr, None)
+                    if isinstance(sub, list):
+                        name = getattr(stmt, "name", scope)
+                        check_stmts(
+                            sub,
+                            file_path,
+                            f"{scope}.{name}" if hasattr(stmt, "name") else scope,
+                        )
+                if isinstance(stmt, ast.Try):
+                    for h in stmt.handlers:
+                        check_stmts(h.body, file_path, scope)
+
+        def check_dups(node, file_path, scope):
+            seen: dict[str, int] = {}
+            for stmt in getattr(node, "body", []):
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    decs = [ast.unparse(d) for d in stmt.decorator_list]
+                    if stmt.name in seen and not any(
+                        "setter" in d or "overload" in d for d in decs
+                    ):
+                        findings.append(
+                            f"DUPLICATE_DEF {file_path.name}:{stmt.lineno} {scope}.{stmt.name}"
+                        )
+                    seen[stmt.name] = stmt.lineno
+                    check_dups(stmt, file_path, f"{scope}.{stmt.name}")
+                elif isinstance(stmt, ast.ClassDef):
+                    check_dups(stmt, file_path, f"{scope}.{stmt.name}")
+
+        for p in py_files:
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+            check_stmts(tree.body, p, "<module>")
+            check_dups(tree, p, "<module>")
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for child in node.body:
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            args = [a.arg for a in child.args.args]
+                            if args and args[0] == "self":
+                                findings.append(
+                                    f"NESTED_SELF_METHOD {p.name}:{child.lineno} {child.name} in {node.name}"
+                                )
+
+        self.assertEqual(findings, [], f"Structural AST issues detected: {findings}")
+
 
 if __name__ == "__main__":
     unittest.main()
