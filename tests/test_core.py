@@ -2543,7 +2543,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         # 1st lost frame -> stays in VISUAL_APPROACH with 0 pitch (NO coasting)
         miss1 = rth.step(frame, [], now=1.30)
         self.assertFalse(miss1.finished)
-        self.assertGreater(miss1.pitch_pct, 0.0)
+        self.assertEqual(miss1.pitch_pct, 0.0)
 
         # 2nd consecutive lost frame -> TARGET_LOST_DURING_APPROACH
         miss2 = rth.step(frame, [], now=1.35)
@@ -3312,7 +3312,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         from core.autonomy_engine import InferenceWorker
         from core.rth_controller import RTHController
 
-        # 1. RTH CLIMB_SAFE early pilot verification + dt stepping + VISUAL_APPROACH 0.5x bridge
+        # 1. RTH CLIMB_SAFE early pilot verification and dt stepping
         frame = np.full((360, 640, 3), (40, 170, 90), dtype=np.uint8)
         kpts = np.zeros((17, 3), dtype=float)
         kpts[5] = [290, 140, 0.9]
@@ -3327,13 +3327,6 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertEqual(rth_climb.state, "CLIMB_SAFE")
         out_early = rth_climb.step(frame, [det_p], dt=0.1)
         self.assertEqual(out_early.state, "VISUAL_APPROACH")
-
-        # 1 lost frame during approach -> 0.5x damped bridge toward _last_approach_cx (400 > 320)
-        out_bridge = rth_climb.step(frame, [], dt=0.1)
-        self.assertEqual(out_bridge.state, "VISUAL_APPROACH")
-        self.assertFalse(out_bridge.finished)
-        self.assertGreater(out_bridge.pitch_pct, 0.0)
-        self.assertGreater(out_bridge.yaw_pct, 0.0)
 
         # 2. InferenceWorker.clear_latest_result()
         vt = VisionTracker(AppConfig(), load_model=False)

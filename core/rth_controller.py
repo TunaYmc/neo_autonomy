@@ -358,15 +358,8 @@ class RTHController:
                 self._approach_lost_frames += 1
                 if self._approach_lost_frames >= max(1, int(self.config.rth_approach_lost_max_frames)):
                     return self.cancel("TARGET_LOST_DURING_APPROACH", is_emergency=True)
-                frame_w = frame.shape[1] if (frame is not None and getattr(frame, "ndim", 0) >= 2) else 640
-                bridge_yaw = 0.0
-                if self._last_approach_cx is not None and frame_w > 0:
-                    err_norm = max(-1.0, min(1.0, (self._last_approach_cx - frame_w * 0.5) / (frame_w * 0.5)))
-                    bridge_yaw = 0.5 * float(self.config.rth_step_scan_yaw_pct) * err_norm
                 return RTHStepOutput(
                     state="VISUAL_APPROACH",
-                    pitch_pct=0.5 * float(self.config.rth_approach_speed_pct),
-                    yaw_pct=bridge_yaw,
                     scan_step=self.scan_step,
                     total_steps=total_steps,
                     matched_corr=self._last_corr,

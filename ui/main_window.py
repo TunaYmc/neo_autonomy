@@ -824,13 +824,26 @@ class MainWindow(QMainWindow):
                     )
                     rth_out = self.rth.step(frame, track_res.detections, dt=inf_dt)
                     self._rth_last_corr = rth_out.matched_corr
+                    if rth_out.reject_reason == "AMBIGUOUS_CANDIDATE":
+                        self.wizard.set_alert(Alert("warning", "Birden fazla aday", "Pilot doğrulanamıyor; kontrolü devralmaya hazır olun."))
+                    elif rth_out.state == "VISUAL_APPROACH" and rth_out.matched_det is None:
+                        self.wizard.set_alert(Alert("warning", "Pilot kayboldu", "Yaklaşma durduruldu; pilot yeniden aranıyor."))
                     if rth_out.finished:
                         is_ok = rth_out.stop_reason in ("PILOT_FOUND", "PILOT_REACHED")
                         self._stop_rth(rth_out.stop_reason, emergency=not is_ok)
                     else:
                         jcx, jcy = self._joystick_center
                         ljcx, ljcy = self._left_joystick_center
-                        if rth_out.state == "VISUAL_APPROACH" and rth_out.matched_det is not None:
+                        if rth_out.state == "VISUAL_APPROACH" and rth_out.matched_det is None:
+                            self.pd.reset()
+                            if not demo_mode and not self._release_touch_or_alarm(emergency=True):
+                                self._stop_rth("COMMAND_FAILED", emergency=True)
+                            continue_rth = False
+                        else:
+                            continue_rth = True
+                        if not continue_rth:
+                            pass
+                        elif rth_out.state == "VISUAL_APPROACH" and rth_out.matched_det is not None:
                             pd_out = self.pd.compute_approach_step(
                                 target_cx=rth_out.matched_det.cx,
                                 frame_width=fw,
@@ -853,7 +866,7 @@ class MainWindow(QMainWindow):
                                 ljcx,
                                 ljcy,
                             )
-                        if not demo_mode and self._rth_active:
+                        if continue_rth and not demo_mode and self._rth_active:
                             right_xy = self._clamp_frame_touch(pd_out.touch_x, pd_out.touch_y, fw, fh)
                             adb_right_xy = right_xy
                             adb_t0 = time.perf_counter()
@@ -868,6 +881,9 @@ class MainWindow(QMainWindow):
                                     right_xy[0], right_xy[1], fw, fh, autonomous=True
                                 )
                             adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
+                            if not adb_packet_sent:
+                                self._stop_rth("COMMAND_FAILED", emergency=True)
+                                return
             elif self._autonomy_active:
                 # Immediately lift touch if inference stalled or no locked/coasting target
                 self._release_touch_or_alarm()
@@ -1578,6 +1594,8 @@ class MainWindow(QMainWindow):
             missing_reason = "AI modelleri henüz yükleniyor, birkaç saniye bekleyin."
         elif not self.scrcpy.is_demo_mode and self._joystick_center is None:
             missing_reason = "Sağ joystick merkezini kalibre edin."
+        elif not self.scrcpy.is_demo_mode and self._left_joystick_center is None:
+            missing_reason = "Sol joystick merkezini kalibre edin."
 
         if missing_reason:
             if notify_if_blocked:
@@ -1646,14 +1664,25 @@ class MainWindow(QMainWindow):
                     Alert(
                         severity="ok",
                         title="Pilot Bulundu",
-                        instruction="Pilot onaylandı, dron havada sabit.",
+                        instruction="Pilot onaylandı; otonom kontrol komutları bırakıldı.",
                     )
                 )
         elif rel_ok:
-            msg = "RTH Başarısız/İptal — Dron Havada Sabit, Kontrolü Devralın"
+            reasons = {
+                "COMMAND_FAILED": "Kontrol komutu iletilemedi.",
+                "TARGET_LOST_DURING_APPROACH": "Yaklaşma sırasında pilot kayboldu veya eşleşme belirsizleşti.",
+                "SCAN_NOT_FOUND": "Tarama tamamlandı, pilot bulunamadı.",
+                "TIMEOUT": "RTH süresi doldu.",
+                "FRAME_FREEZE": "Görüntü dondu.",
+                "GAMEPAD_DISCONNECT": "Kumanda bağlantısı kesildi.",
+                "STICK_OVERRIDE": "Kumanda müdahalesi algılandı.",
+                "USER_CANCEL": "RTH iptal edildi.",
+                "ORIENTATION_PORTRAIT": "Telefon ekranı dikey konumda.",
+            }
+            msg = reasons.get(stop_reason, "RTH durduruldu.") + " Kontrolü devralın."
             self.canvas.set_critical_overlay(msg)
             self.wizard.set_alert(
-                Alert(severity="critical", title=f"RTH ({stop_reason})", instruction=msg)
+                Alert(severity="critical", title="RTH durduruldu", instruction=msg)
             )
         return rel_ok
 
