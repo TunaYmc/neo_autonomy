@@ -9,6 +9,7 @@ import os
 import random
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -367,20 +368,28 @@ class ScrcpyManager:
             "-loglevel",
             "warning",
             "-fflags",
-            "nobuffer+discardcorrupt",
+            "nobuffer",
             "-flags",
             "low_delay",
+            "-avioflags",
+            "direct",
             "-threads",
             "1",
             "-probesize",
             "32768",
             "-analyzeduration",
             "100000",
-            "-f",
-            input_format,
-            "-i",
-            "pipe:0",
         ]
+        if input_format == "h264":
+            cmd.extend(["-use_wallclock_as_timestamps", "1"])
+        cmd.extend(
+            [
+                "-f",
+                input_format,
+                "-i",
+                "pipe:0",
+            ]
+        )
         rot = int(rotation_deg) % 360
         if rot == 90:
             cmd.extend(["-vf", "transpose=1"])
@@ -390,6 +399,8 @@ class ScrcpyManager:
             cmd.extend(["-vf", "transpose=2"])
         cmd.extend(
             [
+                "-vsync",
+                "passthrough",
                 "-flush_packets",
                 "1",
                 "-f",
@@ -510,18 +521,18 @@ class ScrcpyManager:
                 "com.genymobile.scrcpy.Server",
                 version,
                 f"scid={scid}",
-                "log_level=error",
+                "log_level=warn",
                 "video=true",
                 "audio=false",
                 "control=false",
                 "video_codec=h264",
-                "video_codec_options=repeat-previous-frame-after=100000",
+                "video_codec_options=i-frame-interval=1,repeat-previous-frame-after:long=100000",
                 f"max_size={eff_max}",
                 f"max_fps={eff_fps}",
                 f"video_bit_rate={bps}",
                 "tunnel_forward=true",
                 "send_device_meta=false",
-                "send_frame_meta=false",
+                "send_frame_meta=true",
                 "send_dummy_byte=true",
                 "cleanup=false",
             ]
@@ -577,7 +588,7 @@ class ScrcpyManager:
             ).start()
             self._headless_pump_thread = threading.Thread(
                 target=self._pump_h264_sock_to_ffmpeg,
-                args=(sock, self._ffmpeg_proc),
+                args=(sock, self._ffmpeg_proc, True),
                 name="ScrcpyH264Pump",
                 daemon=True,
             )
@@ -594,11 +605,65 @@ class ScrcpyManager:
             self.stop_live_scrcpy()
             return False
 
+    def _recv_exact(self, sock: socket.socket, size: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < size and not self._headless_stop.is_set():
+            try:
+                chunk = sock.recv(size - len(buf))
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            except (TimeoutError, socket.timeout):
+                continue
+            except OSError:
+                return None
+        return bytes(buf) if len(buf) == size else None
+
     def _pump_h264_sock_to_ffmpeg(
-        self, sock: socket.socket, ff_proc: subprocess.Popen[bytes]
+        self, sock: socket.socket, ff_proc: subprocess.Popen[bytes], framed: bool = False
     ) -> None:
         if ff_proc.stdin is None:
             return
+        if framed:
+            pkt_count = 0
+            try:
+                codec_hdr = self._recv_exact(sock, 12)
+                if codec_hdr is None:
+                    print("[SCRCPY-HEADLESS-ERR] Codec meta basligi alinamadi")
+                    return
+                while not self._headless_stop.is_set():
+                    frame_hdr = self._recv_exact(sock, 12)
+                    if frame_hdr is None:
+                        if not self._headless_stop.is_set():
+                            print(f"[SCRCPY-HEADLESS-ERR] H264 soketi kapandi (paket={pkt_count})")
+                        break
+                    pts_flags, pkt_size = struct.unpack(">QI", frame_hdr)
+                    if pkt_size == 0 or pkt_size > 16_000_000:
+                        print(f"[SCRCPY-HEADLESS-ERR] Gecersiz paket boyutu: {pkt_size}")
+                        break
+                    payload = self._recv_exact(sock, pkt_size)
+                    if payload is None:
+                        if not self._headless_stop.is_set():
+                            print(f"[SCRCPY-HEADLESS-ERR] H264 paket govdesi kesildi (paket={pkt_count})")
+                        break
+                    is_config = bool(pts_flags & (1 << 63))
+                    if is_config:
+                        ff_proc.stdin.write(payload)
+                    else:
+                        # Append H.264 AUD so ffmpeg h264_parser flushes the frame immediately.
+                        ff_proc.stdin.write(payload + b"\x00\x00\x00\x01\x09\xf0")
+                        pkt_count += 1
+                    ff_proc.stdin.flush()
+            except OSError as exc:
+                if not self._headless_stop.is_set():
+                    print(f"[SCRCPY-HEADLESS-ERR] ffmpeg stdin yazma hatasi: {exc}")
+            finally:
+                try:
+                    ff_proc.stdin.close()
+                except Exception:
+                    pass
+            return
+
         synced = False
         sync_buf = bytearray()
         while not self._headless_stop.is_set():

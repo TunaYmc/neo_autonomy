@@ -3416,7 +3416,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
 
         # 1. ffmpeg low-delay flags + transpose filters (0, 90, 180, 270)
         cmd0 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 0)
-        self.assertIn("nobuffer+discardcorrupt", cmd0)
+        self.assertIn("nobuffer", cmd0)
         self.assertIn("low_delay", cmd0)
         self.assertIn("32768", cmd0)
         self.assertIn("matroska", cmd0)
@@ -3465,8 +3465,12 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertEqual(cmd_h264[cmd_h264.index("-f") + 1], "h264")
         self.assertEqual(cmd_h264[cmd_h264.index("-threads") + 1], "1")
         self.assertEqual(cmd_h264[cmd_h264.index("-vf") + 1], "transpose=1")
+        self.assertIn("-use_wallclock_as_timestamps", cmd_h264)
+        self.assertEqual(cmd_h264[cmd_h264.index("-vsync") + 1], "passthrough")
+        self.assertEqual(cmd_h264[cmd_h264.index("-avioflags") + 1], "direct")
 
         import io
+        import struct
 
         class _FakeBytesIO(io.BytesIO):
             def __init__(self) -> None:
@@ -3481,15 +3485,41 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         chunks = [b"h264\x00\x00\x03\x00\x00\x00\x01\x58\x00\x00\x00\x01\x67", b"\x00\x00\x00\x01\x65", b""]
 
         class _FakeVideoSock:
-            def recv(self, _n: int) -> bytes:
-                return chunks.pop(0) if chunks else b""
+            def __init__(self, data_chunks) -> None:
+                self._buf = bytearray(b"".join(data_chunks))
+
+            def recv(self, n: int) -> bytes:
+                if not self._buf:
+                    return b""
+                out = bytes(self._buf[:n])
+                del self._buf[:n]
+                return out
 
         fake_stdin = _FakeBytesIO()
         fake_ff = types.SimpleNamespace(stdin=fake_stdin)
         mgr = scrcpy_mod.ScrcpyManager(headless_mode=True)
-        mgr._pump_h264_sock_to_ffmpeg(_FakeVideoSock(), fake_ff)  # type: ignore[arg-type]
+        mgr._pump_h264_sock_to_ffmpeg(_FakeVideoSock(chunks), fake_ff)  # type: ignore[arg-type]
         self.assertEqual(bytes(fake_stdin.written), b"\x00\x00\x00\x01\x67\x00\x00\x00\x01\x65")
         self.assertTrue(fake_stdin.closed)
+
+        # Framed scrcpy send_frame_meta=true: codec meta + config packet + video frame (AUD appended)
+        sps_pps = b"\x00\x00\x00\x01\x67\x42\x00\x1f"
+        idr = b"\x00\x00\x00\x01\x65\x88\x84"
+        framed_stream = (
+            b"h264\x00\x00\x03\x00\x00\x00\x01\x58"
+            + struct.pack(">QI", 1 << 63, len(sps_pps))
+            + sps_pps
+            + struct.pack(">QI", (1 << 62) | 1234, len(idr))
+            + idr
+        )
+        fake_stdin2 = _FakeBytesIO()
+        fake_ff2 = types.SimpleNamespace(stdin=fake_stdin2)
+        mgr._pump_h264_sock_to_ffmpeg(_FakeVideoSock([framed_stream]), fake_ff2, framed=True)  # type: ignore[arg-type]
+        self.assertEqual(
+            bytes(fake_stdin2.written),
+            sps_pps + idr + b"\x00\x00\x00\x01\x09\xf0",
+        )
+        self.assertTrue(fake_stdin2.closed)
 
 
 if __name__ == "__main__":
