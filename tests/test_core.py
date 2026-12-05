@@ -3465,8 +3465,6 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertEqual(cmd_h264[cmd_h264.index("-f") + 1], "h264")
         self.assertEqual(cmd_h264[cmd_h264.index("-threads") + 1], "1")
         self.assertEqual(cmd_h264[cmd_h264.index("-vf") + 1], "transpose=1")
-        self.assertIn("-use_wallclock_as_timestamps", cmd_h264)
-        self.assertEqual(cmd_h264[cmd_h264.index("-fps_mode") + 1], "passthrough")
 
         import io
         import struct

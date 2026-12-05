@@ -377,17 +377,11 @@ class ScrcpyManager:
             "500000",
             "-analyzeduration",
             "500000",
+            "-f",
+            input_format,
+            "-i",
+            "pipe:0",
         ]
-        if input_format == "h264":
-            cmd.extend(["-use_wallclock_as_timestamps", "1"])
-        cmd.extend(
-            [
-                "-f",
-                input_format,
-                "-i",
-                "pipe:0",
-            ]
-        )
         rot = int(rotation_deg) % 360
         if rot == 90:
             cmd.extend(["-vf", "transpose=1"])
@@ -397,8 +391,6 @@ class ScrcpyManager:
             cmd.extend(["-vf", "transpose=2"])
         cmd.extend(
             [
-                "-fps_mode",
-                "passthrough",
                 "-flush_packets",
                 "1",
                 "-f",
