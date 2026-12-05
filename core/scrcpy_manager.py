@@ -371,14 +371,12 @@ class ScrcpyManager:
             "nobuffer",
             "-flags",
             "low_delay",
-            "-avioflags",
-            "direct",
             "-threads",
             "1",
             "-probesize",
-            "32768",
+            "500000",
             "-analyzeduration",
-            "100000",
+            "500000",
         ]
         if input_format == "h264":
             cmd.extend(["-use_wallclock_as_timestamps", "1"])
@@ -687,15 +685,17 @@ class ScrcpyManager:
                         if len(sync_buf) < 12:
                             continue
                         del sync_buf[:12]
-                    idx = sync_buf.find(b"\x00\x00\x00\x01")
-                    if idx < 0:
-                        idx = sync_buf.find(b"\x00\x00\x01")
-                    if idx < 0:
+                    idx4 = sync_buf.find(b"\x00\x00\x00\x01")
+                    idx3 = sync_buf.find(b"\x00\x00\x01")
+                    cands = [i for i in (idx4, idx3) if i >= 0]
+                    if not cands:
                         if len(sync_buf) > 65536:
                             del sync_buf[:-4]
                         continue
+                    idx = min(cands)
                     synced = True
                     payload = bytes(sync_buf[idx:])
+                    print(f"[SCRCPY-HEADLESS] H264 sync ok (offset={idx}, head={payload[:16].hex()})")
                     sync_buf.clear()
                     ff_proc.stdin.write(payload)
                     ff_proc.stdin.flush()

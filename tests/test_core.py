@@ -3418,7 +3418,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         cmd0 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 0)
         self.assertIn("nobuffer", cmd0)
         self.assertIn("low_delay", cmd0)
-        self.assertIn("32768", cmd0)
+        self.assertIn("500000", cmd0)
         self.assertIn("matroska", cmd0)
         self.assertNotIn("-vf", cmd0)
 
@@ -3467,7 +3467,6 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertEqual(cmd_h264[cmd_h264.index("-vf") + 1], "transpose=1")
         self.assertIn("-use_wallclock_as_timestamps", cmd_h264)
         self.assertEqual(cmd_h264[cmd_h264.index("-fps_mode") + 1], "passthrough")
-        self.assertEqual(cmd_h264[cmd_h264.index("-avioflags") + 1], "direct")
 
         import io
         import struct
