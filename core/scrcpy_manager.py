@@ -399,7 +399,7 @@ class ScrcpyManager:
             cmd.extend(["-vf", "transpose=2"])
         cmd.extend(
             [
-                "-vsync",
+                "-fps_mode",
                 "passthrough",
                 "-flush_packets",
                 "1",
@@ -532,7 +532,7 @@ class ScrcpyManager:
                 f"video_bit_rate={bps}",
                 "tunnel_forward=true",
                 "send_device_meta=false",
-                "send_frame_meta=true",
+                "send_frame_meta=false",
                 "send_dummy_byte=true",
                 "cleanup=false",
             ]
@@ -588,7 +588,7 @@ class ScrcpyManager:
             ).start()
             self._headless_pump_thread = threading.Thread(
                 target=self._pump_h264_sock_to_ffmpeg,
-                args=(sock, self._ffmpeg_proc, True),
+                args=(sock, self._ffmpeg_proc, False),
                 name="ScrcpyH264Pump",
                 daemon=True,
             )
@@ -666,11 +666,19 @@ class ScrcpyManager:
 
         synced = False
         sync_buf = bytearray()
+        total_bytes = 0
+        chunk_count = 0
         while not self._headless_stop.is_set():
             try:
                 data = sock.recv(16384)
                 if not data:
+                    if not self._headless_stop.is_set():
+                        print(f"[SCRCPY-HEADLESS-ERR] Raw H264 soketi kapandi (chunks={chunk_count}, bytes={total_bytes})")
                     break
+                chunk_count += 1
+                total_bytes += len(data)
+                if chunk_count == 50:
+                    print(f"[SCRCPY-HEADLESS] H264 akisi aktif (chunks={chunk_count}, bytes={total_bytes})")
                 if not synced:
                     sync_buf.extend(data)
                     if len(sync_buf) < 4:
@@ -696,7 +704,9 @@ class ScrcpyManager:
                     ff_proc.stdin.flush()
             except (TimeoutError, socket.timeout):
                 continue
-            except OSError:
+            except OSError as exc:
+                if not self._headless_stop.is_set():
+                    print(f"[SCRCPY-HEADLESS-ERR] Raw H264 akis hatasi: {exc} (chunks={chunk_count}, bytes={total_bytes})")
                 break
         try:
             ff_proc.stdin.close()
