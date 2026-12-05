@@ -1657,7 +1657,7 @@ class MainWindow(QMainWindow):
         self.inference_worker.clear_latest_result()
         self.tracker.clear_target()
         self._set_step(3)
-        self.wizard.toggle_btn.setEnabled(False)
+        self.wizard.start_tracking_btn.setEnabled(False)
         self._stop_blackbox_async()
         if stop_reason in ("PILOT_FOUND", "PILOT_REACHED"):
             if rel_ok:

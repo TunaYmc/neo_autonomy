@@ -450,11 +450,6 @@ class VisionTracker:
                         trk.reset()
             except Exception:
                 pass
-            try:
-                if hasattr(predictor, "trackers"):
-                    delattr(predictor, "trackers")
-            except Exception:
-                pass
 
     def set_active_model_mode(self, mode: str) -> None:
         """Switch active model pointer ('det' <-> 'pose') and reset ByteTrack/target lock."""
@@ -464,8 +459,7 @@ class VisionTracker:
             if self._active_model_mode != mode:
                 self._active_model_mode = mode
                 self.clear_target()
-                self._reset_model_bytetrack(self._det_model)
-                self._reset_model_bytetrack(self._pose_model)
+                self._bytetrack_reset_pending = True
 
     def set_pilot_capture_mode(self, active: bool) -> None:
         """Enable/disable Pilot Capture Mode (lowers conf to 0.25 and enables 0.75s anti-flicker)."""
@@ -929,6 +923,12 @@ class VisionTracker:
                 active_model = self._pose_model if self._active_model_mode == "pose" else self._det_model
                 active_mode = self._active_model_mode
         assert active_model is not None
+
+        with self._lock:
+            reset_pending = getattr(self, "_bytetrack_reset_pending", False)
+            self._bytetrack_reset_pending = False
+        if reset_pending:
+            self._reset_model_bytetrack(active_model)
 
         orig_h, orig_w = frame.shape[:2]
         inf_w, inf_h, scale_x, scale_y = compute_inference_scale(

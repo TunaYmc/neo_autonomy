@@ -2231,7 +2231,7 @@ class TestRTHStage1PilotAndDualModel(unittest.TestCase):
         vt.set_active_model_mode("pose")
         self.assertEqual(vt.active_model_mode, "pose")
         self.assertIsNone(vt.locked_track_id)
-        self.assertGreaterEqual(reset_calls["n"], 2)
+        self.assertEqual(reset_calls["n"], 0)  # reset is deferred to the inference thread
 
         vt.set_active_model_mode("det")
         self.assertEqual(vt.active_model_mode, "det")
@@ -2996,7 +2996,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
             self.assertAlmostEqual(fake_mw.config.pilot_max_capture_height_ratio, 0.85)
             self.assertFalse(fake_mw.config.rth_approach_enabled)
 
-    def test_bytetrack_reset_deletes_trackers_attr_and_recovers_from_index_error(self) -> None:
+    def test_bytetrack_reset_is_deferred_and_preserves_tracker_callbacks(self) -> None:
         import numpy as np
 
         class _FakeTrackerObj:
@@ -3029,27 +3029,15 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         vt._det_model = det_m  # type: ignore[assignment]
         vt._pose_model = pose_m  # type: ignore[assignment]
 
-        # Switching mode resets trackers and deletes predictor.trackers instead of setting []
+        # Switching mode must not mutate a predictor while inference may be running.
         vt.set_active_model_mode("pose")
-        self.assertTrue(det_trk.reset_called)
-        self.assertTrue(pose_trk.reset_called)
-        self.assertFalse(hasattr(det_m.predictor, "trackers"))
-        self.assertFalse(hasattr(pose_m.predictor, "trackers"))
+        self.assertFalse(det_trk.reset_called)
+        self.assertFalse(pose_trk.reset_called)
 
         frame = np.zeros((360, 640, 3), dtype=np.uint8)
         res_ok = vt.update(frame, now=1.0)
         self.assertEqual(res_ok.detections, [])
-        self.assertTrue(hasattr(pose_m.predictor, "trackers"))
-
-        # Even if predictor.trackers is externally corrupted to [], update() catches IndexError and recovers
-        pose_m.predictor.trackers = []
-        calls_before = pose_m.track_calls
-        res_recovered = vt.update(frame, now=1.1)
-        self.assertEqual(res_recovered.detections, [])
-        self.assertEqual(pose_m.track_calls, calls_before + 2)
-        self.assertTrue(hasattr(pose_m.predictor, "trackers"))
-        res_next = vt.update(frame, now=1.2)
-        self.assertEqual(res_next.detections, [])
+        self.assertTrue(pose_trk.reset_called)
         self.assertTrue(hasattr(pose_m.predictor, "trackers"))
 
     def test_pilot_capture_indoor_vs_outdoor_isolation_and_antiflicker(self) -> None:
