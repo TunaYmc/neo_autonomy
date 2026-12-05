@@ -360,7 +360,10 @@ class ScrcpyManager:
 
     @staticmethod
     def build_ffmpeg_headless_cmd(
-        ffmpeg_exe: str, rotation_deg: int = 0, input_format: str = "matroska"
+        ffmpeg_exe: str,
+        rotation_deg: int = 0,
+        input_format: str = "matroska",
+        input_path: str = "pipe:0",
     ) -> list[str]:
         """Build low-latency ffmpeg MJPEG pipe command with optional transpose rotation."""
         cmd = [
@@ -380,7 +383,7 @@ class ScrcpyManager:
             "-f",
             input_format,
             "-i",
-            "pipe:0",
+            input_path,
         ]
         rot = int(rotation_deg) % 360
         if rot == 90:
@@ -736,15 +739,15 @@ class ScrcpyManager:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 )
-                fifo_fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
-                ff_cmd = self.build_ffmpeg_headless_cmd(ffmpeg_exe, self.stream_rotation_deg)
+                ff_cmd = self.build_ffmpeg_headless_cmd(
+                    ffmpeg_exe, self.stream_rotation_deg, input_path=fifo_path
+                )
                 self._ffmpeg_proc = subprocess.Popen(
                     ff_cmd,
-                    stdin=fifo_fd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-                os.close(fifo_fd)
             else:
                 self._scrcpy_proc = subprocess.Popen(
                     cmd,
@@ -799,6 +802,8 @@ class ScrcpyManager:
             if not chunk:
                 break
             buf.extend(chunk)
+            # Drain to the latest complete JPEG in buf so queued frames never add latency.
+            latest_jpg: Optional[bytes] = None
             while True:
                 start = buf.find(b"\xff\xd8")
                 if start < 0:
@@ -810,25 +815,27 @@ class ScrcpyManager:
                     if start > 0:
                         del buf[:start]
                     break
-                jpg_bytes = bytes(buf[start : end + 2])
+                latest_jpg = bytes(buf[start : end + 2])
                 del buf[: end + 2]
-                arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+            if latest_jpg is not None:
+                arr = np.frombuffer(latest_jpg, dtype=np.uint8)
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 if frame is not None and frame.size > 0:
                     now_ts = time.monotonic()
                     with self._headless_lock:
                         self._headless_latest_frame = frame
-                        self._headless_latest_jpeg = jpg_bytes
+                        self._headless_latest_jpeg = latest_jpg
                         self._headless_frame_seq += 1
                         if self._headless_prev_ts > 0.0:
                             dt_ms = (now_ts - self._headless_prev_ts) * 1000.0
-                            inst_fps = 1000.0 / max(1.0, dt_ms)
-                            self._headless_frame_ms = (
-                                dt_ms if self._headless_frame_ms == 0.0 else (0.8 * self._headless_frame_ms + 0.2 * dt_ms)
-                            )
-                            self._headless_stream_fps = (
-                                inst_fps if self._headless_stream_fps == 0.0 else (0.8 * self._headless_stream_fps + 0.2 * inst_fps)
-                            )
+                            if 1.0 <= dt_ms <= 2000.0:
+                                inst_fps = 1000.0 / dt_ms
+                                self._headless_frame_ms = (
+                                    dt_ms if self._headless_frame_ms == 0.0 else (0.8 * self._headless_frame_ms + 0.2 * dt_ms)
+                                )
+                                self._headless_stream_fps = (
+                                    inst_fps if self._headless_stream_fps == 0.0 else (0.8 * self._headless_stream_fps + 0.2 * inst_fps)
+                                )
                         self._headless_prev_ts = now_ts
                     self.last_fresh_frame_ts = now_ts
                     self.last_frame_is_stale = False
@@ -972,6 +979,10 @@ class ScrcpyManager:
         with self._headless_lock:
             self._headless_latest_frame = None
             self._headless_latest_jpeg = None
+            self._headless_frame_seq = 0
+            self._headless_prev_ts = 0.0
+            self._headless_frame_ms = 0.0
+            self._headless_stream_fps = 0.0
         if self._scrcpy_proc is not None:
             try:
                 self._scrcpy_proc.terminate()

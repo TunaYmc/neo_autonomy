@@ -249,11 +249,15 @@ def create_app(
                         + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
                     )
                     yield header + jpg + b"\r\n"
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.01)
 
         return StreamingResponse(
             _frame_gen(),
             media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+            },
         )
 
     @app.get("/api/status")

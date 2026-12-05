@@ -462,6 +462,12 @@
       }
     }
 
+    const liveImg = document.getElementById("liveFeed");
+    if (liveImg) {
+      liveImg.onerror = () => {
+        setTimeout(() => { liveImg.src = "/video_feed?t=" + Date.now(); }, 1000);
+      };
+    }
     window.addEventListener("resize", drawRings);
     loadCalibration();
     setInterval(refreshStatus, 1000);

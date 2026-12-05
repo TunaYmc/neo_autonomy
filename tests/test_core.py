@@ -3465,6 +3465,10 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertEqual(cmd_h264[cmd_h264.index("-f") + 1], "h264")
         self.assertEqual(cmd_h264[cmd_h264.index("-threads") + 1], "1")
         self.assertEqual(cmd_h264[cmd_h264.index("-vf") + 1], "transpose=1")
+        cmd_fifo = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd(
+            "ffmpeg", 0, input_format="matroska", input_path="/tmp/test.mkv"
+        )
+        self.assertEqual(cmd_fifo[cmd_fifo.index("-i") + 1], "/tmp/test.mkv")
 
         import io
         import struct
