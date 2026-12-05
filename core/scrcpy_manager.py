@@ -688,17 +688,16 @@ class ScrcpyManager:
                         h_idx = -1
                     if h_idx == -2:
                         continue
-                    idx4 = sync_buf.find(b"\x00\x00\x00\x01")
-                    idx3 = sync_buf.find(b"\x00\x00\x01")
-                    cands = [i for i in (idx4, idx3) if i >= 0]
-                    if not cands:
+                    idx = sync_buf.find(b"\x00\x00\x00\x01")
+                    if idx < 0:
                         if len(sync_buf) > 65536:
                             del sync_buf[:-4]
                         continue
-                    idx = min(cands)
                     synced = True
                     payload = bytes(sync_buf[idx:])
-                    print(f"[SCRCPY-HEADLESS] H264 sync ok (offset={idx}, head={payload[:16].hex()})")
+                    print(
+                        f"[SCRCPY-HEADLESS] H264 sync ok (offset={idx}, skipped={bytes(sync_buf[:idx]).hex()}, head={payload[:16].hex()})"
+                    )
                     sync_buf.clear()
                     ff_proc.stdin.write(payload)
                     ff_proc.stdin.flush()
