@@ -8,7 +8,7 @@ from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -76,6 +76,10 @@ class VideoCanvas(QWidget):
         self._pilot_rejected_candidates: List[Tuple[Detection, str]] = []
         self._pilot_home_locked: bool = False
         self._pilot_saved_flash_ts: float = 0.0
+        self._rth_candidate: Optional[Detection] = None
+        self._rth_candidate_reason = ""
+        self._rth_candidate_confirmed = False
+        self._rth_candidate_until = 0.0
 
         # Handle drag state for interactive radius resizing and ROI box selection
         self._dragging_radius_side: Optional[str] = None
@@ -151,6 +155,15 @@ class VideoCanvas(QWidget):
             self._pilot_saved_flash_ts = time.perf_counter()
         self.update()
 
+    def set_rth_candidate(self, candidate: Optional[Detection], reason: str = "", confirmed: bool = False, duration: float = 0.0) -> None:
+        self._rth_candidate = candidate
+        self._rth_candidate_reason = reason
+        self._rth_candidate_confirmed = confirmed
+        self._rth_candidate_until = time.monotonic() + duration if candidate is not None and duration > 0 else 0.0
+        if self._rth_candidate_until:
+            QTimer.singleShot(int(duration * 1000) + 1, self.update)
+        self.update()
+
     def update_frame(
         self,
         bgr_frame: Optional[np.ndarray],
@@ -205,6 +218,7 @@ class VideoCanvas(QWidget):
         self._frame_w = 0
         self._frame_h = 0
         self._detections = []
+        self._rth_candidate = None
         self._locked_target = None
         self._pd_output = None
         self.update()
@@ -612,6 +626,17 @@ class VideoCanvas(QWidget):
                     QPointF(r.left(), max(16.0, r.top() - 6)),
                     label_txt,
                 )
+
+        if self._rth_candidate is not None and (not self._rth_candidate_until or time.monotonic() < self._rth_candidate_until):
+            candidate = self._rth_candidate
+            rect = QRectF(self._frame_to_widget(candidate.x1, candidate.y1), self._frame_to_widget(candidate.x2, candidate.y2))
+            color = QColor("#30D158" if self._rth_candidate_confirmed else "#FFD60A")
+            painter.setPen(QPen(color, 3.0, Qt.PenStyle.SolidLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(rect)
+            painter.setFont(QFont("Menlo", 10, QFont.Weight.Bold))
+            label = "HOME · Pilot onaylandı" if self._rth_candidate_confirmed else "Pilot adayı"
+            painter.drawText(QPointF(rect.left(), max(16.0, rect.top() - 6)), f"{label} · {self._rth_candidate_reason}")
 
         if self._pilot_capture_mode:
             for rc, reason in self._pilot_rejected_candidates:

@@ -388,6 +388,11 @@ class WizardPanel(QWidget):
         rth_row2.addWidget(self.pilot_reset_btn, stretch=1)
         m_layout.addLayout(rth_row2)
 
+        self.pilot_colors_lbl = QLabel("Pilot profili kaydedilmedi")
+        self.pilot_colors_lbl.setWordWrap(True)
+        self.pilot_colors_lbl.setStyleSheet("font-size: 11px; color: #A1A1AA; border: none;")
+        m_layout.addWidget(self.pilot_colors_lbl)
+
         self.rth_start_btn = QPushButton("RTH Başlat (R)")
         self.rth_start_btn.setObjectName("PrimaryBtn")
         self.rth_start_btn.setEnabled(False)
@@ -738,6 +743,15 @@ class WizardPanel(QWidget):
 
     def set_pilot_profile_locked(self, locked: bool) -> None:
         self.pilot_reset_btn.setEnabled(locked)
+
+    def set_pilot_colors(self, colors, locked: bool = True) -> None:
+        if not locked:
+            self.pilot_colors_lbl.setText("Pilot profili kaydedilmedi")
+            return
+        palette = {"Siyah": "#333333", "Beyaz": "#ffffff", "Gri": "#999999", "Kırmızı": "#ef4444", "Turuncu": "#f97316", "Sarı": "#eab308", "Yeşil": "#22c55e", "Camgöbeği": "#06b6d4", "Mavi": "#3b82f6", "Mor": "#a855f7", "Pembe": "#ec4899", "Diğer": "#a1a1aa"}
+        items = [f'<span style="color:{palette.get(name, "#a1a1aa")}">●</span> {name} %{percent:.1f}' for name, percent in colors]
+        summary = " · ".join(items) if items else "Renk bilgisi kullanılamıyor"
+        self.pilot_colors_lbl.setText("Kayıtlı pilotun görüntüsündeki renkler:<br>" + summary + "<br>Kıyafet, cilt ve arka planı içerebilir.")
 
     def set_rth_ready(self, ready: bool) -> None:
         self.rth_start_btn.setEnabled(bool(ready))

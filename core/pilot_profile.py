@@ -19,6 +19,47 @@ class PilotProfile:
     ref_height_px: float
     ref_height_ratio: float
     captured_ts: float = 0.0
+    color_distribution: Tuple[Tuple[str, float], ...] = ()
+
+
+def pilot_color_distribution(frame: Optional[np.ndarray], x1: float, y1: float, x2: float, y2: float) -> Tuple[Tuple[str, float], ...]:
+    """Summarize colors in the same inner crop used by the pilot profile."""
+    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] != 3 or min(frame.shape[:2]) < 8:
+        return ()
+    fh, fw = frame.shape[:2]
+    w, h = float(x2 - x1), float(y2 - y1)
+    if w <= 0 or h <= 0:
+        return ()
+    left = max(0, min(fw, int(round(x1 + w * 0.125))))
+    right = max(0, min(fw, int(round(x2 - w * 0.125))))
+    top = max(0, min(fh, int(round(y1 + h * 0.125))))
+    bottom = max(0, min(fh, int(round(y2 - h * 0.125))))
+    if right <= left or bottom <= top:
+        return ()
+    hsv = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    dark = val < 50
+    neutral = (sat < 45) & ~dark
+    chromatic = ~(dark | neutral)
+    masks = {
+        "Siyah": dark, "Beyaz": neutral & (val >= 200), "Gri": neutral & (val < 200),
+        "Kırmızı": chromatic & ((hue < 10) | (hue >= 170)),
+        "Turuncu": chromatic & (hue >= 10) & (hue < 20),
+        "Sarı": chromatic & (hue >= 20) & (hue < 35),
+        "Yeşil": chromatic & (hue >= 35) & (hue < 85),
+        "Camgöbeği": chromatic & (hue >= 85) & (hue < 100),
+        "Mavi": chromatic & (hue >= 100) & (hue < 130),
+        "Mor": chromatic & (hue >= 130) & (hue < 155),
+        "Pembe": chromatic & (hue >= 155) & (hue < 170),
+    }
+    counts = sorted(((name, int(np.count_nonzero(mask))) for name, mask in masks.items()), key=lambda item: -item[1])
+    counts = [(name, count) for name, count in counts if count]
+    total = float(hue.size)
+    result = [(name, count * 100.0 / total) for name, count in counts[:4]]
+    remaining = sum(count for _, count in counts[4:])
+    if remaining:
+        result.append(("Diğer", remaining * 100.0 / total))
+    return tuple(result)
 
 
 def extract_core_hsv_hist(
@@ -234,4 +275,5 @@ def build_pilot_profile(
         ref_height_px=float(det.height),
         ref_height_ratio=float(det.height) / float(frame_h),
         captured_ts=time.monotonic() if now is None else now,
+        color_distribution=pilot_color_distribution(frame, det.x1, det.y1, det.x2, det.y2),
     )

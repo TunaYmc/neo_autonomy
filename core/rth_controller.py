@@ -29,6 +29,8 @@ class RTHStepOutput:
     matched_det: Optional[Any] = None
     matched_corr: float = 0.0
     reject_reason: str = ""
+    selection_reason: str = ""
+    pilot_confirmed: bool = False
 
 
 class RTHController:
@@ -175,6 +177,9 @@ class RTHController:
             frame, detections, require_wrists_if_no_profile=True
         )
 
+    def _selection_reason(self) -> str:
+        return "Pilot profili + el hareketi" if self._profile is not None else "El hareketi"
+
     def step(
         self,
         frame: Optional[np.ndarray],
@@ -223,6 +228,8 @@ class RTHController:
                             scan_step=0,
                             total_steps=total_steps,
                             matched_det=climb_det,
+                            selection_reason=self._selection_reason(),
+                            pilot_confirmed=True,
                             matched_corr=climb_corr,
                         )
                     self.state = "PILOT_FOUND_HOVER"
@@ -235,6 +242,8 @@ class RTHController:
                         stop_reason="PILOT_FOUND",
                         is_emergency=False,
                         matched_det=climb_det,
+                        selection_reason=self._selection_reason(),
+                        pilot_confirmed=True,
                         matched_corr=climb_corr,
                     )
             if (ts - self._phase_start_ts) < self.config.rth_climb_duration_sec:
@@ -282,6 +291,7 @@ class RTHController:
             # DWELL phase: zero stick outputs (stationary hover)
             dwell_elapsed = ts - self._phase_start_ts
             reject_reason = ""
+            matched_det = None
             if dwell_elapsed >= self.config.rth_scan_skip_first_sec:
                 matched_det, corr, reject_reason = self._evaluate_dwell_candidates(
                     frame, detections, require_wrists_if_no_profile=True
@@ -305,6 +315,8 @@ class RTHController:
                                 scan_step=self.scan_step,
                                 total_steps=total_steps,
                                 matched_det=matched_det,
+                                selection_reason=self._selection_reason(),
+                                pilot_confirmed=True,
                                 matched_corr=corr,
                             )
                         self.state = "PILOT_FOUND_HOVER"
@@ -317,6 +329,8 @@ class RTHController:
                             stop_reason="PILOT_FOUND",
                             is_emergency=False,
                             matched_det=matched_det,
+                            selection_reason=self._selection_reason(),
+                            pilot_confirmed=True,
                             matched_corr=corr,
                         )
                 else:
@@ -349,6 +363,11 @@ class RTHController:
                 total_steps=total_steps,
                 matched_corr=self._last_corr,
                 reject_reason=reject_reason,
+                matched_det=matched_det,
+                selection_reason=(
+                    self._selection_reason() if wrists_raised(getattr(matched_det, "keypoints", None))
+                    else "Pilot profili" if self._profile is not None else ""
+                ) if matched_det is not None else "",
             )
 
         if self.state == "VISUAL_APPROACH":
@@ -387,6 +406,8 @@ class RTHController:
                     stop_reason="PILOT_REACHED",
                     is_emergency=False,
                     matched_det=matched_det,
+                    selection_reason=self._selection_reason(),
+                    pilot_confirmed=True,
                     matched_corr=corr,
                 )
 
@@ -396,6 +417,8 @@ class RTHController:
                 scan_step=self.scan_step,
                 total_steps=total_steps,
                 matched_det=matched_det,
+                selection_reason=self._selection_reason(),
+                pilot_confirmed=True,
                 matched_corr=corr,
             )
 

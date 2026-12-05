@@ -825,6 +825,7 @@ class MainWindow(QMainWindow):
                     )
                     rth_out = self.rth.step(frame, track_res.detections, dt=inf_dt)
                     self._rth_last_corr = rth_out.matched_corr
+                    self.canvas.set_rth_candidate(rth_out.matched_det, rth_out.selection_reason, rth_out.pilot_confirmed)
                     if rth_out.reject_reason == "AMBIGUOUS_CANDIDATE":
                         self.wizard.set_alert(Alert("warning", "Birden fazla aday", "Pilot doğrulanamıyor; kontrolü devralmaya hazır olun."))
                     elif rth_out.state == "VISUAL_APPROACH" and rth_out.matched_det is None:
@@ -832,6 +833,8 @@ class MainWindow(QMainWindow):
                     if rth_out.finished:
                         is_ok = rth_out.stop_reason in ("PILOT_FOUND", "PILOT_REACHED")
                         self._stop_rth(rth_out.stop_reason, emergency=not is_ok)
+                        if is_ok and rth_out.matched_det is not None:
+                            self.canvas.set_rth_candidate(rth_out.matched_det, rth_out.selection_reason, True, duration=3.0)
                     else:
                         jcx, jcy = self._joystick_center
                         ljcx, ljcy = self._left_joystick_center
@@ -887,6 +890,8 @@ class MainWindow(QMainWindow):
                                 return
             elif self._autonomy_active:
                 # Immediately lift touch if inference stalled or no locked/coasting target
+                if self._rth_active:
+                    self.canvas.set_rth_candidate(None)
                 self._release_touch_or_alarm()
 
             if self.blackbox.is_active:
@@ -1475,6 +1480,7 @@ class MainWindow(QMainWindow):
         self.tracker.set_pilot_capture_mode(False)
         self.wizard.set_pilot_capture_mode(False)
         self.wizard.set_pilot_profile_locked(True)
+        self.wizard.set_pilot_colors(prof.color_distribution)
         self.canvas.set_pilot_capture_state(False, None, True, flash_saved=True)
         self.wizard.set_alert(
             Alert(
@@ -1487,6 +1493,7 @@ class MainWindow(QMainWindow):
     def _on_pilot_reset_requested(self) -> None:
         self.tracker.clear_pilot_profile()
         self.wizard.set_pilot_profile_locked(False)
+        self.wizard.set_pilot_colors((), locked=False)
         self.canvas.set_pilot_capture_state(self._pilot_capture_mode, None, False)
 
     def _trigger_manual_bookmark(self, source: str = "DualSense Ucgen tusu") -> None:
@@ -1605,6 +1612,8 @@ class MainWindow(QMainWindow):
                 )
             return False
 
+        self.canvas.set_rth_candidate(None)
+
         self._wait_blackbox_stop()
         # Quietly release tracking without calling _set_tracking(False) so BlackBox/watchdog stay intact
         self._is_tracking = False
@@ -1646,6 +1655,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _stop_rth(self, stop_reason: str, emergency: bool) -> bool:
+        self.canvas.set_rth_candidate(None)
         self._rth_last_stop_reason = stop_reason
         if self.rth.is_active:
             self.rth.cancel(stop_reason, is_emergency=emergency)

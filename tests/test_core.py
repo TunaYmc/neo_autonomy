@@ -2325,6 +2325,37 @@ class TestRTHStage1PilotAndDualModel(unittest.TestCase):
 
 
 class TestRTHStage2StateMachine(unittest.TestCase):
+    def test_pilot_color_distribution(self) -> None:
+        import numpy as np
+        from core.pilot_profile import pilot_color_distribution
+
+        frame = np.zeros((40, 40, 3), dtype=np.uint8)
+        frame[:, :20] = (255, 0, 0)
+        frame[:, 20:] = (0, 0, 255)
+        colors = dict(pilot_color_distribution(frame, 0, 0, 40, 40))
+        self.assertAlmostEqual(colors["Mavi"], 50.0)
+        self.assertAlmostEqual(colors["Kırmızı"], 50.0)
+        frame[:] = (128, 128, 128)
+        self.assertEqual(pilot_color_distribution(frame, 0, 0, 40, 40), (("Gri", 100.0),))
+        self.assertEqual(pilot_color_distribution(None, 0, 0, 40, 40), ())
+        self.assertEqual(pilot_color_distribution(frame, 10, 10, 10, 20), ())
+
+    def test_rth_candidate_explains_selection_and_confirmation(self) -> None:
+        from core.rth_controller import RTHController
+
+        frame, det, profile = self._make_pilot_frame_and_det(True)
+        for saved_profile, expected in ((None, "El hareketi"), (profile, "Pilot profili + el hareketi")):
+            rth = RTHController(AppConfig(rth_step_scan_turn_sec=0.5, rth_scan_skip_first_sec=0.1, rth_wrist_hold_sec=0.5))
+            rth.start(saved_profile, safe_mode_active=True, now=0.0)
+            rth.step(frame, [], now=0.5)
+            candidate = rth.step(frame, [det], now=0.7)
+            self.assertIs(candidate.matched_det, det)
+            self.assertEqual(candidate.selection_reason, expected)
+            self.assertFalse(candidate.pilot_confirmed)
+            confirmed = rth.step(frame, [det], now=1.25)
+            self.assertTrue(confirmed.pilot_confirmed)
+            self.assertEqual(confirmed.selection_reason, expected)
+
     @staticmethod
     def _make_pilot_frame_and_det(with_raised_wrists: bool = True):
         import numpy as np
