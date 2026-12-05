@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from config import AppConfig
+from core.adb_bridge import ADBBridge
 from core.autonomy_engine import AutonomyEngine
 from core.blackbox import BlackBoxSample
 from core.health_guard import Alert
