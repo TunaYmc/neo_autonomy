@@ -377,9 +377,9 @@ class ScrcpyManager:
             "-threads",
             "1",
             "-probesize",
-            "500000",
+            "32768",
             "-analyzeduration",
-            "500000",
+            "100000",
             "-f",
             input_format,
             "-i",
@@ -526,7 +526,7 @@ class ScrcpyManager:
                 "tunnel_forward=true",
                 "send_device_meta=false",
                 "send_frame_meta=false",
-                "send_dummy_byte=true",
+                "send_dummy_byte=false",
                 "cleanup=false",
             ]
             self._scrcpy_proc = subprocess.Popen(
@@ -548,8 +548,8 @@ class ScrcpyManager:
                     break
                 try:
                     cand = socket.create_connection(("127.0.0.1", port), timeout=0.5)
-                    dummy = cand.recv(1)
-                    if len(dummy) == 1:
+                    peek = cand.recv(4, socket.MSG_PEEK)
+                    if peek:
                         cand.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         cand.settimeout(1.0)
                         sock = cand
@@ -674,12 +674,20 @@ class ScrcpyManager:
                     print(f"[SCRCPY-HEADLESS] H264 akisi aktif (chunks={chunk_count}, bytes={total_bytes})")
                 if not synced:
                     sync_buf.extend(data)
-                    if len(sync_buf) < 4:
+                    if len(sync_buf) < 12:
                         continue
-                    if bytes(sync_buf[:4]) in (b"h264", b"h265", b"av01"):
-                        if len(sync_buf) < 12:
-                            continue
-                        del sync_buf[:12]
+                    for tag in (b"h264", b"h265", b"av01"):
+                        h_idx = sync_buf.find(tag)
+                        if 0 <= h_idx <= 4:
+                            if len(sync_buf) < h_idx + 12:
+                                h_idx = -2
+                            else:
+                                del sync_buf[: h_idx + 12]
+                            break
+                    else:
+                        h_idx = -1
+                    if h_idx == -2:
+                        continue
                     idx4 = sync_buf.find(b"\x00\x00\x00\x01")
                     idx3 = sync_buf.find(b"\x00\x00\x01")
                     cands = [i for i in (idx4, idx3) if i >= 0]
