@@ -356,15 +356,17 @@ class ScrcpyManager:
         cmd = [
             ffmpeg_exe,
             "-loglevel",
-            "quiet",
+            "warning",
             "-fflags",
             "nobuffer+discardcorrupt",
             "-flags",
             "low_delay",
             "-probesize",
-            "32768",
+            "131072",
             "-analyzeduration",
-            "0",
+            "500000",
+            "-f",
+            "matroska",
             "-i",
             "pipe:0",
         ]
@@ -448,7 +450,7 @@ class ScrcpyManager:
                 ff_cmd,
                 stdin=self._scrcpy_proc.stdout,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
             if self._scrcpy_proc.stdout is not None:
                 self._scrcpy_proc.stdout.close()
@@ -457,6 +459,11 @@ class ScrcpyManager:
             threading.Thread(
                 target=self._drain_pipe,
                 args=(self._scrcpy_proc.stderr, "[SCRCPY-ERR]"),
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._drain_pipe,
+                args=(self._ffmpeg_proc.stderr, "[FFMPEG-ERR]"),
                 daemon=True,
             ).start()
             self._headless_thread = threading.Thread(
@@ -578,9 +585,8 @@ class ScrcpyManager:
                 "--no-window",
                 "--no-audio",
                 "--video-codec=h264",
-                "--video-codec-options=i-frame-interval=1",
                 f"--max-size={eff_max}",
-                f"--max-fps={self.max_fps}",
+                f"--max-fps={min(int(self.max_fps), 30)}",
                 f"--video-bit-rate={self.bitrate}",
                 "--record=-",
                 "--record-format=mkv",
@@ -1125,13 +1131,12 @@ class ScrcpyManager:
 
     def _read_scrcpy_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
         if self._is_headless_linux():
-            if (
-                self._scrcpy_proc is not None
-                and self._scrcpy_proc.poll() is not None
-                and not self._tried_minimal_fallback
-            ):
+            scrcpy_dead = self._scrcpy_proc is not None and self._scrcpy_proc.poll() is not None
+            ffmpeg_dead = self._ffmpeg_proc is not None and self._ffmpeg_proc.poll() is not None
+            if (scrcpy_dead or ffmpeg_dead) and not self._tried_minimal_fallback:
                 self._tried_minimal_fallback = True
                 print("[SCRCPY-HEADLESS-FALLBACK] Minimal argumanlarla yeniden deneniyor...")
+                self.stop_live_scrcpy()
                 self.start_live_scrcpy(minimal=True)
                 return (False, None)
             with self._headless_lock:

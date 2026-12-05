@@ -3418,7 +3418,8 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         cmd0 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 0)
         self.assertIn("nobuffer+discardcorrupt", cmd0)
         self.assertIn("low_delay", cmd0)
-        self.assertIn("32768", cmd0)
+        self.assertIn("131072", cmd0)
+        self.assertIn("matroska", cmd0)
         self.assertNotIn("-vf", cmd0)
 
         cmd90 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 90)
