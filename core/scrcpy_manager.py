@@ -251,6 +251,10 @@ class ScrcpyManager:
         self._headless_lock = threading.Lock()
         self._headless_latest_frame: Optional[np.ndarray] = None
         self._headless_latest_jpeg: Optional[bytes] = None
+        self._headless_frame_seq: int = 0
+        self._headless_stream_fps: float = 0.0
+        self._headless_frame_ms: float = 0.0
+        self._headless_prev_ts: float = 0.0
         self._sct: Optional[mss.mss] = None
         self._logged_step2: bool = False
         self._logged_step3: bool = False
@@ -471,9 +475,13 @@ class ScrcpyManager:
         proc = self._ffmpeg_proc
         if proc is None or proc.stdout is None:
             return
+        fd = proc.stdout.fileno()
         buf = bytearray()
         while not self._headless_stop.is_set():
-            chunk = proc.stdout.read(32768)
+            try:
+                chunk = os.read(fd, 16384)
+            except OSError:
+                break
             if not chunk:
                 break
             buf.extend(chunk)
@@ -493,10 +501,22 @@ class ScrcpyManager:
                 arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
                 frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 if frame is not None and frame.size > 0:
+                    now_ts = time.monotonic()
                     with self._headless_lock:
                         self._headless_latest_frame = frame
                         self._headless_latest_jpeg = jpg_bytes
-                    self.last_fresh_frame_ts = time.monotonic()
+                        self._headless_frame_seq += 1
+                        if self._headless_prev_ts > 0.0:
+                            dt_ms = (now_ts - self._headless_prev_ts) * 1000.0
+                            inst_fps = 1000.0 / max(1.0, dt_ms)
+                            self._headless_frame_ms = (
+                                dt_ms if self._headless_frame_ms == 0.0 else (0.8 * self._headless_frame_ms + 0.2 * dt_ms)
+                            )
+                            self._headless_stream_fps = (
+                                inst_fps if self._headless_stream_fps == 0.0 else (0.8 * self._headless_stream_fps + 0.2 * inst_fps)
+                            )
+                        self._headless_prev_ts = now_ts
+                    self.last_fresh_frame_ts = now_ts
                     self.last_frame_is_stale = False
 
     def start_live_scrcpy(self, minimal: bool = False) -> bool:
@@ -517,6 +537,20 @@ class ScrcpyManager:
         self._last_diag_ts = time.monotonic()
 
         exe = shutil.which("scrcpy") or "scrcpy"
+        if minimal and self._is_headless_linux():
+            eff_max = min(int(self.max_size), 768)
+            cmd = [
+                exe,
+                "--no-window",
+                "--no-audio",
+                f"--max-size={eff_max}",
+                f"--max-fps={self.max_fps}",
+                "--record=-",
+                "--record-format=mkv",
+            ]
+            if self.device_serial:
+                cmd.extend(["--serial", self.device_serial])
+            return self._spawn_scrcpy(cmd)
         if minimal:
             cmd = [
                 exe,
@@ -1091,6 +1125,15 @@ class ScrcpyManager:
 
     def _read_scrcpy_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
         if self._is_headless_linux():
+            if (
+                self._scrcpy_proc is not None
+                and self._scrcpy_proc.poll() is not None
+                and not self._tried_minimal_fallback
+            ):
+                self._tried_minimal_fallback = True
+                print("[SCRCPY-HEADLESS-FALLBACK] Minimal argumanlarla yeniden deneniyor...")
+                self.start_live_scrcpy(minimal=True)
+                return (False, None)
             with self._headless_lock:
                 bgr = self._headless_latest_frame
             if bgr is None:

@@ -255,6 +255,17 @@ class HealthPollWorker:
                 self._last_logged_dev_state = dev_state
                 print(f"[ADB-DURUM] Cihaz durumu: {dev_state}")
             if phone_ok and not self._adb_probed:
+                with self._lock:
+                    self._latest_status = (
+                        True,
+                        self._dualsense.is_connected(),
+                        demo,
+                        self._health.is_landscape(
+                            fw, fh, device_serial=self._config.adb_device_serial
+                        ),
+                        self._tracker.device,
+                        self._adb.supports_dual_touch,
+                    )
                 touch_dev = self._adb.query_touch_device()
                 if touch_dev is None:
                     self._adb.start_scrcpy_control_bridge()
@@ -991,7 +1002,7 @@ class AutonomyEngine:
         )
         if self._model_load_error:
             self._latest_alert = Alert("critical", "Model Yükleme Hatası", self._model_load_error)
-        elif not self.tracker.models_ready:
+        elif not self.tracker.models_ready and phone_ok and is_streaming and alert.severity != "critical":
             self._latest_alert = Alert(
                 "warning", "Modeller Hazırlanıyor", "Yapay zeka modelleri yükleniyor..."
             )
@@ -1311,6 +1322,15 @@ class AutonomyEngine:
             "stream_rotation_deg": int(self.config.stream_rotation_deg),
             "frame_w": int(self._last_frame_w),
             "frame_h": int(self._last_frame_h),
+            "stream_rate": round(
+                float(
+                    self.scrcpy._headless_stream_fps
+                    if self.scrcpy._headless_stream_fps > 0.0
+                    else self._fps_smooth
+                ),
+                1,
+            ),
+            "stream_ms": round(float(self.scrcpy._headless_frame_ms), 1),
             "is_landscape": bool(_landscape_ok),
             "alert_severity": alert.severity,
             "alert_title": alert.title,

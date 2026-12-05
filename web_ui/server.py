@@ -233,14 +233,20 @@ def create_app(
     @app.get("/video_feed")
     async def get_video_feed() -> StreamingResponse:
         async def _frame_gen():
+            import time as _time
+            last_id = 0
+            last_sent_ts = 0.0
             while True:
                 jpg = engine.get_latest_jpeg()
-                if jpg is not None:
+                now_ts = _time.monotonic()
+                if jpg is not None and (id(jpg) != last_id or (now_ts - last_sent_ts) >= 0.5):
+                    last_id = id(jpg)
+                    last_sent_ts = now_ts
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
                     )
-                await asyncio.sleep(0.04)
+                await asyncio.sleep(0.03)
 
         return StreamingResponse(
             _frame_gen(),

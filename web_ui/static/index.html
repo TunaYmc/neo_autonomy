@@ -228,6 +228,14 @@
           <div class="stat-label">Uçuş Aşaması</div>
           <div class="stat-val" id="stPhase">Hazırlanıyor...</div>
         </div>
+        <div class="stat">
+          <div class="stat-label">Görüntü Akışı</div>
+          <div class="stat-val" id="stStreamRate">--</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Gecikme</div>
+          <div class="stat-val" id="stStreamMs">--</div>
+        </div>
       </div>
 
       <div id="alertBox" class="alert-box">
@@ -340,6 +348,8 @@
         document.getElementById("stBattery").textContent = s.phone_battery_pct !== null && s.phone_battery_pct !== undefined ? "%" + s.phone_battery_pct : "--";
         document.getElementById("stGamepad").textContent = s.gamepad_connected ? "Bağlı" : "Bağlı Değil";
         document.getElementById("stPhase").textContent = s.flight_phase || "Hazır";
+        document.getElementById("stStreamRate").textContent = (s.frame_w > 0 && s.stream_rate > 0) ? (s.stream_rate + " kare/sn") : "--";
+        document.getElementById("stStreamMs").textContent = (s.frame_w > 0 && s.stream_ms > 0) ? (s.stream_ms + " ms") : "--";
 
         const box = document.getElementById("alertBox");
         box.className = "alert-box " + (s.alert_severity || "");
