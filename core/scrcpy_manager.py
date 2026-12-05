@@ -850,6 +850,11 @@ class ScrcpyManager:
                     if not self._logged_step3:
                         self._logged_step3 = True
                         print(f"[SCRCPY-STEP 3] Ilk headless kare alindi: {frame.shape[1]}x{frame.shape[0]}")
+                    elif self._headless_frame_seq in (2, 30):
+                        print(
+                            f"[SCRCPY-HEADLESS] Kare akisi aktif (seq={self._headless_frame_seq}, "
+                            f"fps={self._headless_stream_fps:.1f}, ms={self._headless_frame_ms:.1f})"
+                        )
 
     def start_live_scrcpy(self, minimal: bool = False) -> bool:
         """Launch `scrcpy` subprocess with fixed window title and borderless bounds."""
