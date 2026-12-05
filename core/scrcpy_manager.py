@@ -373,9 +373,9 @@ class ScrcpyManager:
             "-threads",
             "1",
             "-probesize",
-            "131072",
+            "32768",
             "-analyzeduration",
-            "500000",
+            "100000",
             "-f",
             input_format,
             "-i",
@@ -521,7 +521,6 @@ class ScrcpyManager:
                 f"video_bit_rate={bps}",
                 "tunnel_forward=true",
                 "send_device_meta=false",
-                "send_codec_meta=false",
                 "send_frame_meta=false",
                 "send_dummy_byte=true",
                 "cleanup=false",
@@ -600,13 +599,36 @@ class ScrcpyManager:
     ) -> None:
         if ff_proc.stdin is None:
             return
+        synced = False
+        sync_buf = bytearray()
         while not self._headless_stop.is_set():
             try:
                 data = sock.recv(16384)
                 if not data:
                     break
-                ff_proc.stdin.write(data)
-                ff_proc.stdin.flush()
+                if not synced:
+                    sync_buf.extend(data)
+                    if len(sync_buf) < 4:
+                        continue
+                    if bytes(sync_buf[:4]) in (b"h264", b"h265", b"av01"):
+                        if len(sync_buf) < 12:
+                            continue
+                        del sync_buf[:12]
+                    idx = sync_buf.find(b"\x00\x00\x00\x01")
+                    if idx < 0:
+                        idx = sync_buf.find(b"\x00\x00\x01")
+                    if idx < 0:
+                        if len(sync_buf) > 65536:
+                            del sync_buf[:-4]
+                        continue
+                    synced = True
+                    payload = bytes(sync_buf[idx:])
+                    sync_buf.clear()
+                    ff_proc.stdin.write(payload)
+                    ff_proc.stdin.flush()
+                else:
+                    ff_proc.stdin.write(data)
+                    ff_proc.stdin.flush()
             except (TimeoutError, socket.timeout):
                 continue
             except OSError:
@@ -743,6 +765,9 @@ class ScrcpyManager:
                         self._headless_prev_ts = now_ts
                     self.last_fresh_frame_ts = now_ts
                     self.last_frame_is_stale = False
+                    if not self._logged_step3:
+                        self._logged_step3 = True
+                        print(f"[SCRCPY-STEP 3] Ilk headless kare alindi: {frame.shape[1]}x{frame.shape[0]}")
 
     def start_live_scrcpy(self, minimal: bool = False) -> bool:
         """Launch `scrcpy` subprocess with fixed window title and borderless bounds."""

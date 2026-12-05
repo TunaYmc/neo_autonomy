@@ -3418,7 +3418,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         cmd0 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 0)
         self.assertIn("nobuffer+discardcorrupt", cmd0)
         self.assertIn("low_delay", cmd0)
-        self.assertIn("131072", cmd0)
+        self.assertIn("32768", cmd0)
         self.assertIn("matroska", cmd0)
         self.assertNotIn("-vf", cmd0)
 
@@ -3468,16 +3468,27 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
 
         import io
 
-        chunks = [b"\x00\x00\x00\x01\x67", b""]
+        class _FakeBytesIO(io.BytesIO):
+            def __init__(self) -> None:
+                super().__init__()
+                self.written = bytearray()
+
+            def write(self, b):  # type: ignore[override]
+                self.written.extend(b)
+                return len(b)
+
+        # Simulate 12-byte scrcpy codec meta header before first Annex-B NAL start code
+        chunks = [b"h264\x00\x00\x03\x00\x00\x00\x01\x58\x00\x00\x00\x01\x67", b"\x00\x00\x00\x01\x65", b""]
 
         class _FakeVideoSock:
             def recv(self, _n: int) -> bytes:
                 return chunks.pop(0) if chunks else b""
 
-        fake_stdin = io.BytesIO()
+        fake_stdin = _FakeBytesIO()
         fake_ff = types.SimpleNamespace(stdin=fake_stdin)
         mgr = scrcpy_mod.ScrcpyManager(headless_mode=True)
         mgr._pump_h264_sock_to_ffmpeg(_FakeVideoSock(), fake_ff)  # type: ignore[arg-type]
+        self.assertEqual(bytes(fake_stdin.written), b"\x00\x00\x00\x01\x67\x00\x00\x00\x01\x65")
         self.assertTrue(fake_stdin.closed)
 
 
