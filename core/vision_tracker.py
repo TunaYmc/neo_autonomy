@@ -745,10 +745,11 @@ class VisionTracker:
                 self._visual_fallback_start_ts = None
                 self._in_kalman_coast = False
                 self._kalman.init_state(best_det.cx, best_det.cy)
+                src_frame = frame if frame is not None else self._last_frame
                 self._target_hist = self._extract_hsv_hist(
-                    self._last_frame, best_det.x1, best_det.y1, best_det.x2, best_det.y2
+                    src_frame, best_det.x1, best_det.y1, best_det.x2, best_det.y2
                 )
-                self._init_hybrid_tracker(self._last_frame, best_det, now=self._last_seen_ts)
+                self._init_hybrid_tracker(src_frame, best_det, now=self._last_seen_ts)
                 return best_det
 
             src_frame = frame if frame is not None else self._last_frame

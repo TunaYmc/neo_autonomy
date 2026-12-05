@@ -188,6 +188,9 @@ class WebHandlers:
             ok, msg = self.engine.cancel_rth("USER_CANCEL", emergency=True)
         elif act == "emergency_stop":
             ok, msg = self.engine.emergency_stop()
+        elif act == "rotate_stream":
+            deg = self.engine.rotate_stream()
+            ok, msg = True, f"Ekran yönü {deg}° olarak ayarlandı."
         else:
             return {"ok": False, "message": f"Bilinmeyen komut: {action_name}", "status": 400}
         return {"ok": bool(ok), "message": msg, "status": 200 if ok else 400}
@@ -198,6 +201,12 @@ class WebHandlers:
     def post_settings(self, payload: Dict[str, Any]) -> dict:
         self.engine.apply_settings_dict(payload, save=True)
         return {"ok": True, "values": self.engine.collect_settings_dict()}
+
+    def get_calibration(self) -> dict:
+        return self.engine.get_calibration()
+
+    def post_calibration(self, payload: Dict[str, Any]) -> dict:
+        return {"ok": True, "calibration": self.engine.update_calibration(payload)}
 
     def system_shutdown(self) -> dict:
         return self.engine.shutdown_system(shutdown_executor=self.shutdown_executor)
@@ -256,6 +265,14 @@ def create_app(
     @app.post("/api/settings")
     async def post_settings(payload: Dict[str, Any] = Body(...)) -> JSONResponse:
         return JSONResponse(content=handlers.post_settings(payload))
+
+    @app.get("/api/calibration")
+    async def get_calibration() -> JSONResponse:
+        return JSONResponse(content=handlers.get_calibration())
+
+    @app.post("/api/calibration")
+    async def post_calibration(payload: Dict[str, Any] = Body(...)) -> JSONResponse:
+        return JSONResponse(content=handlers.post_calibration(payload))
 
     @app.post("/api/system/shutdown")
     async def post_system_shutdown() -> JSONResponse:

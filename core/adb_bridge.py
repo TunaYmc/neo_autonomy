@@ -72,6 +72,8 @@ class ADBBridge:
         self._scrcpy_ctrl_starting: bool = False
         self._scrcpy_last_left: Tuple[int, int] = (0, 0)
         self._scrcpy_last_right: Tuple[int, int] = (0, 0)
+        self._scrcpy_single_active: bool = False
+        self._scrcpy_last_single: Tuple[int, int] = (0, 0)
         self._scrcpy_last_dims: Tuple[int, int] = (2800, 1260)
 
         # Physical device dimensions normalized into long/short edges.
@@ -478,6 +480,32 @@ class ADBBridge:
         with self._lock:
             if autonomous and self._estop_latched:
                 return (False, self._last_x, self._last_y)
+
+            if self._touch_device is None and self._scrcpy_ctrl_sock is not None:
+                dw = self._phys_long or self._scrcpy_last_dims[0]
+                dh = self._phys_short or self._scrcpy_last_dims[1]
+                scrcpy_action = 2 if self._scrcpy_single_active else 0
+                if scrcpy_action == 2 and (dev_x, dev_y) == self._scrcpy_last_single:
+                    return (True, dev_x, dev_y)
+                pkt = self.build_scrcpy_touch_packet(
+                    scrcpy_action, 0, dev_x, dev_y, dw, dh, 0xFFFF
+                )
+                try:
+                    self._scrcpy_ctrl_sock.sendall(pkt)
+                    self._scrcpy_single_active = True
+                    self._scrcpy_last_single = (dev_x, dev_y)
+                    self._scrcpy_last_dims = (dw, dh)
+                    self._touch_active = True
+                    self._last_x = dev_x
+                    self._last_y = dev_y
+                    if not self._logged_first_touch:
+                        self._logged_first_touch = True
+                        print(f"[ADB-TOUCH] Ilk scrcpy tek-parmak dokunma: ({dev_x}, {dev_y})")
+                    return (True, dev_x, dev_y)
+                except OSError as exc:
+                    self._on_scrcpy_ctrl_disconnected_locked(str(exc))
+                    return (False, self._last_x, self._last_y)
+
             action = "MOVE" if self._touch_active else "DOWN"
             now = time.monotonic()
             if action == "MOVE":
@@ -930,16 +958,36 @@ class ADBBridge:
 
             if self._touch_active:
                 single_ok = False
-                for attempt in range(max_attempts):
-                    if self._write_cmd_locked(
-                        f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n",
-                        reset_touch_flags=False,
-                    ):
-                        single_ok = True
-                        break
-                    if attempt < max_attempts - 1:
-                        time.sleep(0.015)
+                if self._scrcpy_single_active and self._scrcpy_ctrl_sock is not None:
+                    sx, sy = self._scrcpy_last_single
+                    dw, dh = self._scrcpy_last_dims
+                    up_pkt = self.build_scrcpy_touch_packet(1, 0, sx, sy, dw, dh, 0)
+                    for attempt in range(max_attempts):
+                        sock = self._scrcpy_ctrl_sock
+                        if sock is None:
+                            break
+                        try:
+                            sock.sendall(up_pkt)
+                            single_ok = True
+                            break
+                        except OSError as exc:
+                            if attempt == max_attempts - 1:
+                                self._on_scrcpy_ctrl_disconnected_locked(str(exc))
+                            else:
+                                time.sleep(0.015)
+                    self._scrcpy_single_active = False
+                else:
+                    for attempt in range(max_attempts):
+                        if self._write_cmd_locked(
+                            f"input touchscreen motionevent UP {self._last_x} {self._last_y}\n",
+                            reset_touch_flags=False,
+                        ):
+                            single_ok = True
+                            break
+                        if attempt < max_attempts - 1:
+                            time.sleep(0.015)
                 self._touch_active = False
+                self._scrcpy_single_active = False
                 if not single_ok:
                     self._dual_touch_active = False
                     ok = False

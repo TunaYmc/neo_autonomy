@@ -233,6 +233,7 @@ class ScrcpyManager:
         bounds_cache_sec: float = 0.5,
         device_serial: Optional[str] = None,
         headless_mode: bool = False,
+        stream_rotation_deg: int = 0,
     ) -> None:
         self.window_title = window_title
         self.max_size = max_size
@@ -241,6 +242,7 @@ class ScrcpyManager:
         self.bounds_cache_sec = max(0.0, float(bounds_cache_sec))
         self.device_serial: Optional[str] = device_serial.strip() if device_serial else None
         self.headless_mode: bool = bool(headless_mode)
+        self.stream_rotation_deg: int = int(stream_rotation_deg) % 360
 
         self._scrcpy_proc: Optional[subprocess.Popen[bytes]] = None
         self._ffmpeg_proc: Optional[subprocess.Popen[bytes]] = None
@@ -248,6 +250,7 @@ class ScrcpyManager:
         self._headless_stop = threading.Event()
         self._headless_lock = threading.Lock()
         self._headless_latest_frame: Optional[np.ndarray] = None
+        self._headless_latest_jpeg: Optional[bytes] = None
         self._sct: Optional[mss.mss] = None
         self._logged_step2: bool = False
         self._logged_step3: bool = False
@@ -343,34 +346,102 @@ class ScrcpyManager:
             or (not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
         )
 
+    @staticmethod
+    def build_ffmpeg_headless_cmd(ffmpeg_exe: str, rotation_deg: int = 0) -> list[str]:
+        """Build low-latency ffmpeg MJPEG pipe command with optional transpose rotation."""
+        cmd = [
+            ffmpeg_exe,
+            "-loglevel",
+            "quiet",
+            "-fflags",
+            "nobuffer+discardcorrupt",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32768",
+            "-analyzeduration",
+            "0",
+            "-i",
+            "pipe:0",
+        ]
+        rot = int(rotation_deg) % 360
+        if rot == 90:
+            cmd.extend(["-vf", "transpose=1"])
+        elif rot == 180:
+            cmd.extend(["-vf", "transpose=1,transpose=1"])
+        elif rot == 270:
+            cmd.extend(["-vf", "transpose=2"])
+        cmd.extend(
+            [
+                "-flush_packets",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "5",
+                "-",
+            ]
+        )
+        return cmd
+
+    def set_stream_rotation(self, rotation_deg: int, restart_if_running: bool = True) -> int:
+        """Set stream rotation (0/90/180/270) and restart headless ffmpeg/scrcpy if active."""
+        deg = (int(rotation_deg) // 90 * 90) % 360
+        if deg == self.stream_rotation_deg:
+            return deg
+        self.stream_rotation_deg = deg
+        if restart_if_running and self._is_headless_linux() and self.is_running and not self._demo_mode:
+            self.stop_live_scrcpy()
+            self.start_live_scrcpy()
+        return deg
+
+    def rotate_stream_90(self) -> int:
+        return self.set_stream_rotation((self.stream_rotation_deg + 90) % 360)
+
+    def get_latest_raw_jpeg(self) -> Optional[bytes]:
+        """Return latest MJPEG bytes directly without re-encoding."""
+        with self._headless_lock:
+            return self._headless_latest_jpeg
+
+    def _wake_device_screen(self) -> None:
+        """Nudge Android display awake so MediaCodec emits an immediate keyframe."""
+        adb_exe = shutil.which("adb")
+        if adb_exe is None:
+            return
+        cmd = [adb_exe]
+        if self.device_serial:
+            cmd.extend(["-s", self.device_serial])
+        cmd.extend(["shell", "input", "keyevent", "224"])
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
     def _spawn_headless_scrcpy_stream(self, cmd: list[str]) -> bool:
-        """Run scrcpy --no-window -> ffmpeg mjpeg pipe for headless Linux (Raspberry Pi OS Lite)."""
+        """Run scrcpy --no-window -> low-latency ffmpeg mjpeg pipe for headless Linux."""
         ffmpeg_exe = shutil.which("ffmpeg") or "ffmpeg"
         try:
             self._headless_stop.clear()
             with self._headless_lock:
                 self._headless_latest_frame = None
+                self._headless_latest_jpeg = None
+            self._wake_device_screen()
             self._scrcpy_proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
+            ff_cmd = self.build_ffmpeg_headless_cmd(ffmpeg_exe, self.stream_rotation_deg)
             self._ffmpeg_proc = subprocess.Popen(
-                [
-                    ffmpeg_exe,
-                    "-loglevel",
-                    "quiet",
-                    "-i",
-                    "pipe:0",
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "mjpeg",
-                    "-q:v",
-                    "5",
-                    "-",
-                ],
+                ff_cmd,
                 stdin=self._scrcpy_proc.stdout,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -424,6 +495,9 @@ class ScrcpyManager:
                 if frame is not None and frame.size > 0:
                     with self._headless_lock:
                         self._headless_latest_frame = frame
+                        self._headless_latest_jpeg = jpg_bytes
+                    self.last_fresh_frame_ts = time.monotonic()
+                    self.last_frame_is_stale = False
 
     def start_live_scrcpy(self, minimal: bool = False) -> bool:
         """Launch `scrcpy` subprocess with fixed window title and borderless bounds."""
@@ -464,11 +538,14 @@ class ScrcpyManager:
                 "--window-height=576",
             ]
         elif self._is_headless_linux():
+            eff_max = min(int(self.max_size), 768)
             cmd = [
                 exe,
                 "--no-window",
                 "--no-audio",
-                f"--max-size={self.max_size}",
+                "--video-codec=h264",
+                "--video-codec-options=i-frame-interval=1",
+                f"--max-size={eff_max}",
                 f"--max-fps={self.max_fps}",
                 f"--video-bit-rate={self.bitrate}",
                 "--record=-",
@@ -512,6 +589,7 @@ class ScrcpyManager:
             self._headless_thread = None
         with self._headless_lock:
             self._headless_latest_frame = None
+            self._headless_latest_jpeg = None
         if self._scrcpy_proc is not None:
             try:
                 self._scrcpy_proc.terminate()

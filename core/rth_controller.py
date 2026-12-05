@@ -45,10 +45,13 @@ class RTHController:
 
         self._total_start_ts: float = 0.0
         self._phase_start_ts: float = 0.0
+        self._sim_ts: float = 0.0
         self._wrist_hold_start_ts: Optional[float] = None
+        self._wrist_last_seen_ts: Optional[float] = None
         self._wrist_track_id: Optional[int] = None
         self._last_corr: float = 0.0
         self._approach_lost_frames: int = 0
+        self._last_approach_cx: Optional[float] = None
 
     @property
     def is_active(self) -> bool:
@@ -65,10 +68,13 @@ class RTHController:
         self._safe_mode_active = bool(safe_mode_active)
         self._total_start_ts = ts
         self._phase_start_ts = ts
+        self._sim_ts = ts
         self._wrist_hold_start_ts = None
+        self._wrist_last_seen_ts = None
         self._wrist_track_id = None
         self._last_corr = 0.0
         self._approach_lost_frames = 0
+        self._last_approach_cx = None
         self.stop_reason = ""
 
         if self.config.rth_climb_enabled and not self._safe_mode_active:
@@ -140,11 +146,16 @@ class RTHController:
                 continue
             crop = self._crop_candidate(frame, det)
             cand_aspect = det.width / max(1.0, det.height)
+            eff_aspect_tol = (
+                max(float(self.config.pilot_aspect_tolerance), 0.65)
+                if wrists_raised(getattr(det, "keypoints", None))
+                else float(self.config.pilot_aspect_tolerance)
+            )
             ok, corr = pilot_match_score(
                 crop,
                 self._profile,
                 min_corr=self.config.pilot_home_hsv_min_corr,
-                aspect_tol=self.config.pilot_aspect_tolerance,
+                aspect_tol=eff_aspect_tol,
                 cand_aspect=cand_aspect,
             )
             if ok:
@@ -156,13 +167,30 @@ class RTHController:
             return (matches[0][0], matches[0][1], "")
         return (None, 0.0, "")
 
+    def _scan_candidates(
+        self, frame: Optional[np.ndarray], detections: Sequence[Any]
+    ) -> tuple[Optional[Any], float, str]:
+        """Evaluate candidate detections during CLIMB_SAFE or STEP_SCAN."""
+        return self._evaluate_dwell_candidates(
+            frame, detections, require_wrists_if_no_profile=True
+        )
+
     def step(
         self,
         frame: Optional[np.ndarray],
         detections: Sequence[Any],
         now: Optional[float] = None,
+        dt: Optional[float] = None,
     ) -> RTHStepOutput:
-        ts = time.monotonic() if now is None else float(now)
+        if now is not None:
+            ts = float(now)
+            self._sim_ts = ts
+        elif dt is not None:
+            self._sim_ts += max(0.0, float(dt))
+            ts = self._sim_ts
+        else:
+            ts = time.monotonic()
+            self._sim_ts = ts
         total_steps = max(1, int(self.config.rth_step_scan_steps))
         if not self.is_active:
             return RTHStepOutput(
@@ -177,6 +205,38 @@ class RTHController:
             return self.cancel("TIMEOUT", is_emergency=True)
 
         if self.state == "CLIMB_SAFE":
+            if detections:
+                climb_det, climb_corr, climb_reject = self._scan_candidates(frame, detections)
+                if (
+                    climb_det is not None
+                    and not climb_reject
+                    and wrists_raised(getattr(climb_det, "keypoints", None))
+                ):
+                    self._last_corr = climb_corr
+                    if self.config.rth_approach_enabled and not self._safe_mode_active:
+                        self.state = "VISUAL_APPROACH"
+                        self._approach_lost_frames = 0
+                        self._last_approach_cx = float(climb_det.cx)
+                        return RTHStepOutput(
+                            state="VISUAL_APPROACH",
+                            pitch_pct=float(self.config.rth_approach_speed_pct),
+                            scan_step=0,
+                            total_steps=total_steps,
+                            matched_det=climb_det,
+                            matched_corr=climb_corr,
+                        )
+                    self.state = "PILOT_FOUND_HOVER"
+                    self.stop_reason = "PILOT_FOUND"
+                    return RTHStepOutput(
+                        state="PILOT_FOUND_HOVER",
+                        scan_step=0,
+                        total_steps=total_steps,
+                        finished=True,
+                        stop_reason="PILOT_FOUND",
+                        is_emergency=False,
+                        matched_det=climb_det,
+                        matched_corr=climb_corr,
+                    )
             if (ts - self._phase_start_ts) < self.config.rth_climb_duration_sec:
                 return RTHStepOutput(
                     state="CLIMB_SAFE",
@@ -193,17 +253,31 @@ class RTHController:
             # SAHA TESTİNDE KALİBRE EDİLECEK (slew limiter darbeyi kısaltır)
             if self._scan_phase == "TURN":
                 if (ts - self._phase_start_ts) < self.config.rth_step_scan_turn_sec:
-                    yaw_dir = 1 if self.config.rth_scan_direction >= 0 else -1
-                    return RTHStepOutput(
-                        state="STEP_SCAN",
-                        yaw_pct=float(yaw_dir * self.config.rth_step_scan_yaw_pct),
-                        scan_step=self.scan_step,
-                        total_steps=total_steps,
-                    )
-                self._scan_phase = "DWELL"
-                self._phase_start_ts = ts
-                self._wrist_hold_start_ts = None
-                self._wrist_track_id = None
+                    if detections:
+                        hit_det, _, hit_reject = self._evaluate_dwell_candidates(
+                            frame, detections, require_wrists_if_no_profile=True
+                        )
+                        if hit_det is not None and not hit_reject:
+                            # Idea C: Instant brake on candidate detection mid-turn
+                            self._scan_phase = "DWELL"
+                            self._phase_start_ts = ts - float(self.config.rth_scan_skip_first_sec)
+                            self._wrist_hold_start_ts = None
+                            self._wrist_last_seen_ts = None
+                            self._wrist_track_id = None
+                    if self._scan_phase == "TURN":
+                        yaw_dir = 1 if self.config.rth_scan_direction >= 0 else -1
+                        return RTHStepOutput(
+                            state="STEP_SCAN",
+                            yaw_pct=float(yaw_dir * self.config.rth_step_scan_yaw_pct),
+                            scan_step=self.scan_step,
+                            total_steps=total_steps,
+                        )
+                else:
+                    self._scan_phase = "DWELL"
+                    self._phase_start_ts = ts
+                    self._wrist_hold_start_ts = None
+                    self._wrist_last_seen_ts = None
+                    self._wrist_track_id = None
 
             # DWELL phase: zero stick outputs (stationary hover)
             dwell_elapsed = ts - self._phase_start_ts
@@ -214,6 +288,7 @@ class RTHController:
                 )
                 if matched_det is not None and wrists_raised(getattr(matched_det, "keypoints", None)):
                     self._last_corr = corr
+                    self._wrist_last_seen_ts = ts
                     tid = int(getattr(matched_det, "track_id", -1))
                     if self._wrist_hold_start_ts is None or (
                         tid >= 0 and self._wrist_track_id is not None and tid != self._wrist_track_id
@@ -245,15 +320,24 @@ class RTHController:
                             matched_corr=corr,
                         )
                 else:
-                    self._wrist_hold_start_ts = None
-                    self._wrist_track_id = None
+                    # 0.25s grace window so single-frame keypoint flicker doesn't reset hold timer
+                    if (
+                        reject_reason == "AMBIGUOUS_CANDIDATE"
+                        or self._wrist_last_seen_ts is None
+                        or (ts - self._wrist_last_seen_ts) > 0.25
+                    ):
+                        self._wrist_hold_start_ts = None
+                        self._wrist_last_seen_ts = None
+                        self._wrist_track_id = None
 
             # Dwell window lock: do NOT advance to next TURN while wrist-raise confirmation is counting
             wrist_counting = self._wrist_hold_start_ts is not None
+            if self.state == "STEP_SCAN" and self.scan_step > total_steps:
+                return self.cancel("SCAN_NOT_FOUND", is_emergency=True)
             if not wrist_counting and dwell_elapsed >= self.config.rth_step_scan_dwell_sec:
                 self.scan_step += 1
                 if self.scan_step > total_steps:
-                    return self.cancel("SCAN_EXHAUSTED", is_emergency=True)
+                    return self.cancel("SCAN_NOT_FOUND", is_emergency=True)
                 self._scan_phase = "TURN"
                 self._phase_start_ts = ts
                 self._wrist_hold_start_ts = None
@@ -273,9 +357,16 @@ class RTHController:
             if matched_det is None:
                 self._approach_lost_frames += 1
                 if self._approach_lost_frames >= max(1, int(self.config.rth_approach_lost_max_frames)):
-                    return self.cancel("APPROACH_LOST", is_emergency=True)
+                    return self.cancel("TARGET_LOST_DURING_APPROACH", is_emergency=True)
+                frame_w = frame.shape[1] if (frame is not None and getattr(frame, "ndim", 0) >= 2) else 640
+                bridge_yaw = 0.0
+                if self._last_approach_cx is not None and frame_w > 0:
+                    err_norm = max(-1.0, min(1.0, (self._last_approach_cx - frame_w * 0.5) / (frame_w * 0.5)))
+                    bridge_yaw = 0.5 * float(self.config.rth_step_scan_yaw_pct) * err_norm
                 return RTHStepOutput(
                     state="VISUAL_APPROACH",
+                    pitch_pct=0.5 * float(self.config.rth_approach_speed_pct),
+                    yaw_pct=bridge_yaw,
                     scan_step=self.scan_step,
                     total_steps=total_steps,
                     matched_corr=self._last_corr,
@@ -284,6 +375,7 @@ class RTHController:
 
             self._approach_lost_frames = 0
             self._last_corr = corr
+            self._last_approach_cx = float(matched_det.cx)
             frame_h = frame.shape[0] if (frame is not None and getattr(frame, "ndim", 0) >= 2) else 720
             stop_h = float(frame_h) * float(self.config.rth_max_person_height_frame_ratio)
             if self._profile is not None and self._profile.ref_height_px > 0.0:

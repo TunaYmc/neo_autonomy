@@ -131,6 +131,17 @@ class InferenceWorker:
         with self._lock:
             return (self._latest_result, self._latest_latency_ms, self._latest_result_ts)
 
+    def clear_latest_result(self) -> None:
+        """Drop any pending frame and stale cached detections (e.g. on det <-> pose switch)."""
+        with self._lock:
+            self._pending_frame = None
+            self._pending_frame_ts = 0.0
+            self._latest_result = TrackResult(
+                detections=[], locked_target=None, target_lost=False, missing_duration_sec=0.0
+            )
+            self._latest_latency_ms = 0.0
+            self._latest_result_ts = 0.0
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             self._wake_event.wait(timeout=0.1)
@@ -244,20 +255,24 @@ class HealthPollWorker:
                 self._last_logged_dev_state = dev_state
                 print(f"[ADB-DURUM] Cihaz durumu: {dev_state}")
             if phone_ok and not self._adb_probed:
-                self._adb.probe_touch_device()
-                self._adb.probe_screen_resolution()
-                self._adb.probe_screen_rotation()
+                touch_dev = self._adb.query_touch_device()
+                if touch_dev is None:
+                    self._adb.start_scrcpy_control_bridge()
+                self._adb.query_screen_size()
+                self._adb.query_screen_rotation()
                 self._adb_probed = True
             elif phone_ok:
                 self._rot_poll_counter += 1
                 if self._rot_poll_counter >= 2:
                     self._rot_poll_counter = 0
-                    self._adb.probe_screen_rotation()
+                    self._adb.query_screen_rotation()
             elif not phone_ok:
                 self._adb_probed = False
                 self._rot_poll_counter = 0
             ds_ok = self._dualsense.is_connected()
-            landscape_ok = fw >= fh if (fw > 0 and fh > 0) else False
+            landscape_ok = self._health.is_landscape(
+                fw, fh, device_serial=self._config.adb_device_serial
+            )
             status = (
                 phone_ok,
                 ds_ok,
@@ -313,6 +328,7 @@ class AutonomyEngine:
             bounds_cache_sec=self.config.scrcpy_bounds_cache_sec,
             device_serial=self.config.adb_device_serial,
             headless_mode=self.config.headless_mode,
+            stream_rotation_deg=self.config.stream_rotation_deg,
         )
         self.tracker = VisionTracker(self.config, load_model=load_models_sync)
         self.pd = PDController(self.config)
@@ -468,6 +484,15 @@ class AutonomyEngine:
 
         def _load_and_warmup() -> None:
             try:
+                if self.config.headless_mode:
+                    # Wait briefly for scrcpy first frame so Pi 4B CPU isn't saturated during initial decode
+                    deadline = time.monotonic() + 5.0
+                    while (
+                        not self._loop_stop_event.is_set()
+                        and self.scrcpy.last_fresh_frame_ts <= 0.0
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.05)
                 self.tracker.load_model()
                 self._model_load_error = None
                 self.tracker.warmup_models_async()
@@ -511,7 +536,7 @@ class AutonomyEngine:
 
     def _headless_tick_loop(self) -> None:
         interval = 1.0 / max(10, int(self.config.target_fps))
-        status_acc = 0.0
+        status_acc = 1.0  # trigger immediate initial status poll to launch scrcpy right away
         while not self._loop_stop_event.is_set():
             t0 = time.perf_counter()
             self.step_tick()
@@ -547,6 +572,7 @@ class AutonomyEngine:
                 "blackbox_enabled": self.config.blackbox_enabled,
                 "use_ncnn_models": self.config.use_ncnn_models,
                 "inference_imgsz": self.config.inference_imgsz,
+                "stream_rotation_deg": self.config.stream_rotation_deg,
                 "rth_enabled": self._rth_enabled,
                 "rth_climb_enabled": self.config.rth_climb_enabled,
                 "rth_climb_duration_sec": self.config.rth_climb_duration_sec,
@@ -633,6 +659,7 @@ class AutonomyEngine:
             self.dualsense.pilot_save_button_index = int(self.config.dualsense_pilot_save_button)
             self.dualsense.triangle_button_index = int(self.config.dualsense_triangle_button)
             self.dualsense.rth_button_index = int(self.config.dualsense_rth_button)
+            self.scrcpy.set_stream_rotation(int(self.config.stream_rotation_deg))
 
             if save:
                 self.save_calibration_profile()
@@ -725,6 +752,56 @@ class AutonomyEngine:
             self._pilot_capture_mode = bool(active)
             self.tracker.set_pilot_capture_mode(self._pilot_capture_mode)
 
+    def rotate_stream(self) -> int:
+        """Rotate stream by +90 degrees, restart headless pipeline, and persist in profile."""
+        with self._state_lock:
+            deg = self.scrcpy.rotate_stream_90()
+            self.config.stream_rotation_deg = deg
+            self.save_calibration_profile()
+            return deg
+
+    def get_calibration(self) -> dict:
+        with self._state_lock:
+            return {
+                "left_center_ratio": list(
+                    self._left_center_ratio or self.config.ghost_left_joystick_center_ratio
+                ),
+                "right_center_ratio": list(
+                    self._right_center_ratio or self.config.ghost_joystick_center_ratio
+                ),
+                "left_radius_px": int(self._left_radius_px),
+                "right_radius_px": int(self._right_radius_px),
+                "left_active": self._left_center_ratio is not None,
+                "right_active": self._right_center_ratio is not None,
+                "stream_rotation_deg": int(self.config.stream_rotation_deg),
+                "frame_w": int(self._last_frame_w),
+                "frame_h": int(self._last_frame_h),
+            }
+
+    def update_calibration(self, payload: Dict[str, Any]) -> dict:
+        with self._state_lock:
+            if "left_center_ratio" in payload and len(payload["left_center_ratio"]) == 2:
+                self._left_center_ratio = (
+                    max(0.05, min(0.95, float(payload["left_center_ratio"][0]))),
+                    max(0.05, min(0.95, float(payload["left_center_ratio"][1]))),
+                )
+            if "right_center_ratio" in payload and len(payload["right_center_ratio"]) == 2:
+                self._right_center_ratio = (
+                    max(0.05, min(0.95, float(payload["right_center_ratio"][0]))),
+                    max(0.05, min(0.95, float(payload["right_center_ratio"][1]))),
+                )
+            if "left_radius_px" in payload:
+                self._left_radius_px = max(10, min(400, int(payload["left_radius_px"])))
+                self._has_custom_radii = True
+            if "right_radius_px" in payload:
+                self._right_radius_px = max(10, min(400, int(payload["right_radius_px"])))
+                self._has_custom_radii = True
+            if "stream_rotation_deg" in payload:
+                deg = self.scrcpy.set_stream_rotation(int(payload["stream_rotation_deg"]))
+                self.config.stream_rotation_deg = deg
+            self.save_calibration_profile()
+            return self.get_calibration()
+
     def lock_pilot(self) -> Tuple[bool, str]:
         with self._state_lock:
             prof, err_msg = self.tracker.capture_pilot_profile()
@@ -792,6 +869,7 @@ class AutonomyEngine:
             self.tracker.clear_target()
             self.adb.clear_estop_latch()
             self.tracker.set_active_model_mode("pose")
+            self.inference_worker.clear_latest_result()
             self._ui_heartbeat_ts = time.monotonic()
             self._rth_active = True
             self._rth_last_inf_ts = 0.0
@@ -827,6 +905,7 @@ class AutonomyEngine:
             self._rth_active = False
             self.dualsense.set_autonomous_active(False)
             self.tracker.set_active_model_mode("det")
+            self.inference_worker.clear_latest_result()
             if not self._autonomy_active:
                 self._stop_blackbox_async()
             if stop_reason in ("PILOT_FOUND", "PILOT_REACHED"):
@@ -975,8 +1054,16 @@ class AutonomyEngine:
         self._last_frame_h, self._last_frame_w = fh, fw
         self._sync_default_joystick_geometry(fw, fh)
 
-        self.inference_worker.submit_frame(frame, frame_ts=frame_ts)
-        track_res, inf_ms, result_ts = self.inference_worker.get_latest_result()
+        need_ai = self._is_tracking or self._rth_active or self._pilot_capture_mode
+        if need_ai:
+            self.inference_worker.submit_frame(frame, frame_ts=frame_ts)
+            track_res, inf_ms, result_ts = self.inference_worker.get_latest_result()
+        else:
+            track_res = TrackResult(
+                detections=[], locked_target=None, target_lost=False, missing_duration_sec=0.0
+            )
+            inf_ms = 0.0
+            result_ts = 0.0
 
         pilot_cand = None
         rejected_cands: List[Tuple[Detection, str]] = []
@@ -999,7 +1086,43 @@ class AutonomyEngine:
             ref_ts > 0.0
             and (time.monotonic() - ref_ts) > self.config.inference_stale_timeout_sec
         )
-        if self._rth_active and not inference_stale and self._joystick_center is not None:
+        if (
+            self._is_tracking
+            and not inference_stale
+            and track_res.locked_target is not None
+            and self.tracker.target_area
+            and self._joystick_center is not None
+        ):
+            jcx, jcy = self._joystick_center
+            ljcx, ljcy = (
+                self._left_joystick_center
+                if self._left_joystick_center is not None
+                else (None, None)
+            )
+            tgt = track_res.locked_target
+            pd_out = self.pd.compute(
+                target_cx=tgt.cx,
+                current_area=tgt.area,
+                target_area=self.tracker.target_area,
+                frame_width=fw,
+                joy_cx=jcx,
+                joy_cy=jcy,
+                dt=dt,
+                left_joy_cx=ljcx,
+                left_joy_cy=ljcy,
+                current_height=tgt.height,
+                target_height=self.tracker.target_height,
+            )
+            if not demo_mode:
+                rx = max(0.0, min(float(fw - 1), pd_out.touch_x))
+                ry = max(0.0, min(float(fh - 1), pd_out.touch_y))
+                if pd_out.left_touch_x is not None and pd_out.left_touch_y is not None:
+                    lx_pt = max(0.0, min(float(fw - 1), pd_out.left_touch_x))
+                    ly_pt = max(0.0, min(float(fh - 1), pd_out.left_touch_y))
+                    self.adb.send_dual_touch((lx_pt, ly_pt), (rx, ry), fw, fh, autonomous=True)
+                else:
+                    self.adb.send_touch_move(rx, ry, fw, fh)
+        elif self._rth_active and not inference_stale and self._joystick_center is not None:
             rth_out = self.rth.step(frame, track_res.detections)
             self._rth_last_corr = rth_out.matched_corr
             if rth_out.finished:
@@ -1043,7 +1166,7 @@ class AutonomyEngine:
                         ly_pt = max(0.0, min(float(fh - 1), pd_out.left_touch_y))
                         self.adb.send_dual_touch((lx_pt, ly_pt), (rx, ry), fw, fh, autonomous=True)
                     else:
-                        self.adb.send_touch(rx, ry, fw, fh, autonomous=True)
+                        self.adb.send_touch_move(rx, ry, fw, fh, autonomous=True)
 
         if self.blackbox.is_active:
             bb_sample = BlackBoxSample(
@@ -1068,7 +1191,18 @@ class AutonomyEngine:
             self._latest_rejected_cands = rejected_cands
 
     def get_latest_jpeg(self, quality: int = 75) -> Optional[bytes]:
-        """Return JPEG bytes of latest frame with detection boxes, rejection reasons, and pilot lock badge."""
+        """Return JPEG bytes; passthrough raw MJPEG without re-encoding when idle."""
+        need_overlay = (
+            self._is_tracking
+            or self._rth_active
+            or self._pilot_capture_mode
+            or self.tracker.pilot_profile is not None
+        )
+        if not need_overlay:
+            raw_jpg = self.scrcpy.get_latest_raw_jpeg()
+            if raw_jpg is not None:
+                return raw_jpg
+
         with self._frame_lock:
             frame = self._latest_raw_frame
             track_res = self._latest_track_res
@@ -1174,6 +1308,10 @@ class AutonomyEngine:
             "pilot_capture_mode": bool(self._pilot_capture_mode),
             "safe_mode_enabled": bool(self._safe_mode_enabled),
             "models_ready": bool(self.tracker.models_ready),
+            "stream_rotation_deg": int(self.config.stream_rotation_deg),
+            "frame_w": int(self._last_frame_w),
+            "frame_h": int(self._last_frame_h),
+            "is_landscape": bool(_landscape_ok),
             "alert_severity": alert.severity,
             "alert_title": alert.title,
             "alert_message": alert.instruction,

@@ -393,7 +393,7 @@ class PDController:
                 ref_h = max(40.0, float(frame_width) * 0.18)
                 omega_scale = max(0.65, min(1.50, float(target_height) / ref_h))
             yaw_ff = -self.config.circle_feedforward_yaw_gain * omega_scale * (
-                roll_offset / max(1.0, float(self.right_max_radius))
+                roll_clamped / max(1.0, float(self.right_max_radius))
             ) * float(self.left_max_radius)
             p_yaw = self.kp_yaw * err_x * left_max_offset
             d_yaw = self.kd_yaw * d_err_x * left_max_offset

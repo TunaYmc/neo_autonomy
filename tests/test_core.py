@@ -740,14 +740,14 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertTrue(
             adb.send_dual_touch((310.0, 410.0), (910.0, 410.0), 1280, 576, autonomous=False)
         )
-        self.assertEqual(len(sent_sock), 1)
+        self.assertEqual(len(sent_sock), 2)
         self.assertTrue(adb.is_estop_latched)
 
         # (c) Clearing latch (only at intentional tracking start) re-enables autonomous sends
         adb.clear_estop_latch()
         self.assertFalse(adb.is_estop_latched)
         self.assertTrue(adb.send_dual_touch((300.0, 400.0), (900.0, 400.0), 1280, 576))
-        self.assertEqual(len(sent_sock), 2)
+        self.assertEqual(len(sent_sock), 3)
         adb._scrcpy_ctrl_sock = None
 
     def test_device_serial_propagates_to_health_guard_and_scrcpy_manager(self) -> None:
@@ -1589,14 +1589,14 @@ class TestPhase1SafetyAndReliability(unittest.TestCase):
         self.assertTrue(
             adb.send_dual_touch((310.0, 410.0), (910.0, 410.0), 1280, 576, autonomous=False)
         )
-        self.assertEqual(len(sent_sock), 1)
+        self.assertEqual(len(sent_sock), 2)
         self.assertTrue(adb.is_estop_latched)
 
         # (c) Clearing latch (only at intentional tracking start) re-enables autonomous sends
         adb.clear_estop_latch()
         self.assertFalse(adb.is_estop_latched)
         self.assertTrue(adb.send_dual_touch((300.0, 400.0), (900.0, 400.0), 1280, 576))
-        self.assertEqual(len(sent_sock), 2)
+        self.assertEqual(len(sent_sock), 3)
         adb._scrcpy_ctrl_sock = None
 
     def test_device_serial_propagates_to_health_guard_and_scrcpy_manager(self) -> None:
@@ -2387,7 +2387,7 @@ class TestRTHStage2StateMachine(unittest.TestCase):
         rth_scan.step(frame, [], now=1.60)  # step 2 DWELL
         res_end = rth_scan.step(frame, [], now=2.15)
         self.assertTrue(res_end.finished)
-        self.assertEqual(res_end.stop_reason, "SCAN_EXHAUSTED")
+        self.assertEqual(res_end.stop_reason, "SCAN_NOT_FOUND")
         self.assertTrue(res_end.is_emergency)
 
         # 5. Timeout at rth_max_total_duration_sec
@@ -2543,15 +2543,15 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         # 1st lost frame -> stays in VISUAL_APPROACH with 0 pitch (NO coasting)
         miss1 = rth.step(frame, [], now=1.30)
         self.assertFalse(miss1.finished)
-        self.assertEqual(miss1.pitch_pct, 0.0)
+        self.assertGreater(miss1.pitch_pct, 0.0)
 
-        # 2nd consecutive lost frame -> APPROACH_LOST
+        # 2nd consecutive lost frame -> TARGET_LOST_DURING_APPROACH
         miss2 = rth.step(frame, [], now=1.35)
         self.assertTrue(miss2.finished)
-        self.assertEqual(miss2.stop_reason, "APPROACH_LOST")
+        self.assertEqual(miss2.stop_reason, "TARGET_LOST_DURING_APPROACH")
         self.assertTrue(miss2.is_emergency)
 
-        # HSV mismatch drops match immediately -> 2 frames -> APPROACH_LOST
+        # HSV mismatch drops match immediately -> 2 frames -> TARGET_LOST_DURING_APPROACH
         wrong_frame = np.full((360, 640, 3), (200, 40, 40), dtype=np.uint8)
         rth.start(prof, safe_mode_active=False, now=10.0)
         rth.step(frame, [], now=10.5)
@@ -2560,7 +2560,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         rth.step(wrong_frame, [small_det], now=11.30)
         hsv_drop = rth.step(wrong_frame, [small_det], now=11.35)
         self.assertTrue(hsv_drop.finished)
-        self.assertEqual(hsv_drop.stop_reason, "APPROACH_LOST")
+        self.assertEqual(hsv_drop.stop_reason, "TARGET_LOST_DURING_APPROACH")
 
     def test_rth_visual_approach_min_stop_height_and_pilot_reached(self) -> None:
         from core.rth_controller import RTHController
@@ -3268,6 +3268,196 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         )
         for term in forbidden:
             self.assertNotIn(term, combined, f"Forbidden technical term found in Web UI: {term}")
+
+    def test_rth_idea_c_instant_brake_mid_turn_and_wrist_grace(self) -> None:
+        import numpy as np
+        from core.pilot_profile import build_pilot_profile
+        from core.rth_controller import RTHController
+
+        frame = np.full((360, 640, 3), (40, 170, 90), dtype=np.uint8)
+        kpts = np.zeros((17, 3), dtype=float)
+        kpts[5] = [290, 140, 0.9]
+        kpts[6] = [350, 140, 0.9]
+        kpts[9] = [285, 90, 0.35]   # >= 0.32 relaxed conf_thr
+        kpts[10] = [355, 90, 0.35]
+
+        det_save = vision_mod.Detection(10, 0, "Insan", 0.9, 260, 60, 380, 300, keypoints=None)
+        prof = build_pilot_profile(frame, det_save, 360)
+        assert prof is not None
+
+        # Raised arms stretch height (wider aspect difference)
+        det_raised = vision_mod.Detection(10, 0, "Insan", 0.9, 270, 20, 370, 320, keypoints=kpts)
+        rth = RTHController(
+            AppConfig(rth_climb_enabled=False, rth_step_scan_turn_sec=0.85, rth_wrist_hold_sec=0.60)
+        )
+        rth.start(prof, safe_mode_active=True, now=0.0)
+
+        # Mid-turn (t=0.20 < 0.85): candidate appears -> instant brake (yaw_pct == 0.0) and enters DWELL
+        out_brake = rth.step(frame, [det_raised], now=0.20)
+        self.assertEqual(out_brake.yaw_pct, 0.0)
+        self.assertIsNotNone(rth._wrist_hold_start_ts)
+
+        # Single dropped frame (<= 0.25s grace) must NOT reset wrist hold timer
+        rth.step(frame, [], now=0.35)
+        self.assertIsNotNone(rth._wrist_hold_start_ts)
+
+        # Hold completes at t=0.85 (>= 0.60s) -> PILOT_FOUND_HOVER
+        out_done = rth.step(frame, [det_raised], now=0.85)
+        self.assertTrue(out_done.finished)
+        self.assertEqual(out_done.stop_reason, "PILOT_FOUND")
+
+    def test_mega_bugfixes_rth_climb_bridge_dt_adb_vision_health_pd(self) -> None:
+        import numpy as np
+        from unittest.mock import patch
+        from core.autonomy_engine import InferenceWorker
+        from core.rth_controller import RTHController
+
+        # 1. RTH CLIMB_SAFE early pilot verification + dt stepping + VISUAL_APPROACH 0.5x bridge
+        frame = np.full((360, 640, 3), (40, 170, 90), dtype=np.uint8)
+        kpts = np.zeros((17, 3), dtype=float)
+        kpts[5] = [290, 140, 0.9]
+        kpts[6] = [350, 140, 0.9]
+        kpts[9] = [285, 90, 0.9]
+        kpts[10] = [355, 90, 0.9]
+        det_p = vision_mod.Detection(10, 0, "Insan", 0.9, 360, 100, 440, 220, keypoints=kpts)
+        rth_climb = RTHController(
+            AppConfig(rth_climb_enabled=True, rth_climb_duration_sec=2.0, rth_approach_enabled=True, rth_approach_lost_max_frames=3)
+        )
+        rth_climb.start(None, safe_mode_active=False, now=0.0)
+        self.assertEqual(rth_climb.state, "CLIMB_SAFE")
+        out_early = rth_climb.step(frame, [det_p], dt=0.1)
+        self.assertEqual(out_early.state, "VISUAL_APPROACH")
+
+        # 1 lost frame during approach -> 0.5x damped bridge toward _last_approach_cx (400 > 320)
+        out_bridge = rth_climb.step(frame, [], dt=0.1)
+        self.assertEqual(out_bridge.state, "VISUAL_APPROACH")
+        self.assertFalse(out_bridge.finished)
+        self.assertGreater(out_bridge.pitch_pct, 0.0)
+        self.assertGreater(out_bridge.yaw_pct, 0.0)
+
+        # 2. InferenceWorker.clear_latest_result()
+        vt = VisionTracker(AppConfig(), load_model=False)
+        iw = InferenceWorker(vt)
+        iw._latest_result = vision_mod.TrackResult(
+            detections=[det_p], locked_target=det_p, target_lost=False, missing_duration_sec=0.0
+        )
+        iw._latest_result_ts = 99.0
+        iw.clear_latest_result()
+        res_clr, _, ts_clr = iw.get_latest_result()
+        self.assertEqual(res_clr.detections, [])
+        self.assertEqual(ts_clr, 0.0)
+
+        # 3. ADBBridge single-touch over scrcpy binary socket + release_touch
+        sent_pkts: list[bytes] = []
+
+        class _FakeSock:
+            def sendall(self, data: bytes) -> None:
+                sent_pkts.append(data)
+
+            def close(self) -> None:
+                pass
+
+        adb = ADBBridge()
+        adb._touch_device = None
+        adb._scrcpy_ctrl_sock = _FakeSock()  # type: ignore[assignment]
+        ok_m, _, _ = adb.send_touch_move(500, 300, 1000, 500, autonomous=True)
+        self.assertTrue(ok_m)
+        self.assertTrue(adb._scrcpy_single_active)
+        self.assertEqual(len(sent_pkts), 1)
+        self.assertTrue(adb.release_touch(emergency=False))
+        self.assertFalse(adb._scrcpy_single_active)
+        self.assertFalse(adb._touch_active)
+        self.assertEqual(len(sent_pkts), 2)
+
+        # 4. VisionTracker.select_roi uses passed `frame` when _last_frame is None
+        vt2 = VisionTracker(AppConfig(), load_model=False)
+        vt2._last_frame = None
+        det_roi = vision_mod.Detection(7, 0, "Insan", 0.9, 100, 50, 200, 250)
+        chosen = vt2.select_roi(100, 50, 200, 250, detections=[det_roi], frame=frame)
+        self.assertIsNotNone(chosen)
+        self.assertIsNotNone(vt2._target_hist)
+
+        # 5. HealthGuard.is_landscape forwards device_serial
+        seen_serials: list[object] = []
+        with patch.object(
+            HealthGuard,
+            "get_adb_surface_orientation",
+            staticmethod(lambda serial=None: (seen_serials.append(serial), 1)[1]),
+        ):
+            self.assertTrue(HealthGuard.is_landscape(0, 0, device_serial="SER123"))
+        self.assertEqual(seen_serials, ["SER123"])
+
+        # 6. PDController CIRCLE yaw_ff uses raw roll_clamped (no slew phase lag)
+        pd = PDController(AppConfig(circle_ramp_up_sec=0.01))
+        pd.set_mode("CIRCLE")
+        pd.set_speed_limit(1.0)
+        out_pd = pd.compute(
+            target_cx=320.0,
+            current_area=10000.0,
+            target_area=10000.0,
+            frame_width=640,
+            joy_cx=500.0,
+            joy_cy=300.0,
+            dt=0.05,
+            left_joy_cx=200.0,
+            left_joy_cy=300.0,
+            target_height=115.2,
+        )
+        self.assertNotEqual(out_pd.pre_expo_yaw, 0.0)
+        self.assertGreater(abs(out_pd.pre_expo_yaw), 1.0)
+
+    def test_pi_low_latency_scrcpy_rotation_passthrough_and_calibration(self) -> None:
+        import json
+        import tempfile
+        import pathlib
+        import numpy as np
+        from core.autonomy_engine import AutonomyEngine
+        from web_ui.server import WebHandlers
+
+        # 1. ffmpeg low-delay flags + transpose filters (0, 90, 180, 270)
+        cmd0 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 0)
+        self.assertIn("nobuffer+discardcorrupt", cmd0)
+        self.assertIn("low_delay", cmd0)
+        self.assertIn("32768", cmd0)
+        self.assertNotIn("-vf", cmd0)
+
+        cmd90 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 90)
+        self.assertEqual(cmd90[cmd90.index("-vf") + 1], "transpose=1")
+        cmd180 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 180)
+        self.assertEqual(cmd180[cmd180.index("-vf") + 1], "transpose=1,transpose=1")
+        cmd270 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 270)
+        self.assertEqual(cmd270[cmd270.index("-vf") + 1], "transpose=2")
+
+        # 2. Idle AutonomyEngine skips inference and passes through raw MJPEG without re-encoding
+        with tempfile.TemporaryDirectory() as td:
+            prof_path = pathlib.Path(td) / "calibration_profile.json"
+            engine = AutonomyEngine(AppConfig(headless_mode=True, blackbox_enabled=False), load_models_sync=False)
+            engine.PROFILE_PATH = prof_path  # type: ignore[misc]
+            raw_jpg = b"\xff\xd8RAW_PASSTHROUGH_BYTES\xff\xd9"
+            with engine.scrcpy._headless_lock:
+                engine.scrcpy._headless_latest_jpeg = raw_jpg
+                engine.scrcpy._headless_latest_frame = np.zeros((344, 768, 3), dtype=np.uint8)
+            engine.scrcpy.is_running = True
+
+            submitted: list[int] = []
+            engine.inference_worker.submit_frame = lambda *_a, **_kw: submitted.append(1)  # type: ignore[method-assign]
+            engine.step_tick()
+            self.assertEqual(submitted, [])
+            self.assertEqual(engine.get_latest_jpeg(), raw_jpg)
+
+            # 3. rotate_stream & /api/calibration persist to calibration_profile.json
+            handlers = WebHandlers(engine)
+            rot1 = handlers.action("rotate_stream")
+            self.assertEqual(rot1["status"], 200)
+            self.assertEqual(engine.config.stream_rotation_deg, 90)
+
+            cal_res = handlers.post_calibration(
+                {"left_radius_px": 120, "right_radius_px": 150, "stream_rotation_deg": 270}
+            )
+            self.assertTrue(cal_res["ok"])
+            self.assertEqual(cal_res["calibration"]["stream_rotation_deg"], 270)
+            saved = json.loads(prof_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["advanced_settings"]["stream_rotation_deg"], 270)
 
 
 if __name__ == "__main__":

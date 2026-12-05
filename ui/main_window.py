@@ -30,292 +30,14 @@ from PySide6.QtWidgets import (
 )
 
 from config import AppConfig
-from core.adb_bridge import ADBBridge
-from core.autonomy_engine import (
-    AutonomyEngine,
-    CaptureWorker,
-    HealthPollWorker,
-    InferenceWorker,
-)
-from core.blackbox import BlackBoxRecorder, BlackBoxSample
-from core.dualsense_guard import DualSenseGuard
-from core.health_guard import Alert, HealthGuard
-from core.pd_controller import PDController, PDOutput
-from core.rth_controller import RTHController
-from core.scrcpy_manager import ScrcpyManager
-from core.vision_tracker import TrackResult, VisionTracker
+from core.autonomy_engine import AutonomyEngine
+from core.blackbox import BlackBoxSample
+from core.health_guard import Alert
+from core.pd_controller import PDOutput
+from core.vision_tracker import TrackResult
 from ui.settings_dialog import SettingsDialog
 from ui.video_canvas import VideoCanvas
 from ui.wizard_panel import WizardPanel
-
-
-class CaptureWorker:
-    """Dedicated background thread for non-blocking live scrcpy capture (latest-frame-wins)."""
-
-    def __init__(self, scrcpy: ScrcpyManager, target_fps: int = 60) -> None:
-        self._scrcpy = scrcpy
-        self._interval = 1.0 / max(15, int(target_fps))
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._latest_ok: bool = False
-        self._latest_frame: Optional[np.ndarray] = None
-        self._latest_frame_ts: float = 0.0
-        self._thread: Optional[threading.Thread] = None
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run_loop, name="CaptureWorkerThread", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-
-    def get_latest_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        with self._lock:
-            return (self._latest_ok, self._latest_frame)
-
-    def get_latest_frame_with_ts(self) -> Tuple[bool, Optional[np.ndarray], float]:
-        with self._lock:
-            return (self._latest_ok, self._latest_frame, self._latest_frame_ts)
-
-    def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
-            if not self._scrcpy.is_running or self._scrcpy.is_demo_mode:
-                with self._lock:
-                    self._latest_ok = False
-                    self._latest_frame = None
-                    self._latest_frame_ts = 0.0
-                self._stop_event.wait(0.03)
-                continue
-
-            t0 = time.perf_counter()
-            ok, frame = self._scrcpy.read_frame()
-            now_mono = time.monotonic()
-            with self._lock:
-                self._latest_ok = ok
-                if ok and frame is not None:
-                    self._latest_frame = frame
-                    self._latest_frame_ts = now_mono
-                elif not ok:
-                    self._latest_frame = None
-                    self._latest_frame_ts = 0.0
-            elapsed = time.perf_counter() - t0
-            wait_sec = self._interval - elapsed
-            if wait_sec > 0.001:
-                self._stop_event.wait(wait_sec)
-
-
-class InferenceWorker:
-    """Dedicated background thread for YOLO+ByteTrack using a single latest-frame slot."""
-
-    def __init__(self, tracker: VisionTracker) -> None:
-        self._tracker = tracker
-        self._lock = threading.Lock()
-        self._wake_event = threading.Event()
-        self._stop_event = threading.Event()
-        self._pending_frame: Optional[np.ndarray] = None
-        self._pending_frame_ts: float = 0.0
-        self._latest_result: TrackResult = TrackResult(
-            detections=[], locked_target=None, target_lost=False, missing_duration_sec=0.0
-        )
-        self._latest_latency_ms: float = 0.0
-        self._latest_result_ts: float = 0.0
-        self._thread: Optional[threading.Thread] = None
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run_loop, name="InferenceWorkerThread", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        self._wake_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-
-    def submit_frame(self, frame: np.ndarray, frame_ts: float = 0.0) -> None:
-        """Drop any previous unprocessed frame and store only the latest frame."""
-        with self._lock:
-            self._pending_frame = frame
-            self._pending_frame_ts = frame_ts if frame_ts > 0.0 else time.monotonic()
-        self._wake_event.set()
-
-    def get_latest_result(self) -> Tuple[TrackResult, float, float]:
-        """Return (latest_result, inference_latency_ms, result_monotonic_ts)."""
-        with self._lock:
-            return (self._latest_result, self._latest_latency_ms, self._latest_result_ts)
-
-    def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
-            self._wake_event.wait(timeout=0.1)
-            self._wake_event.clear()
-            if self._stop_event.is_set():
-                break
-
-            with self._lock:
-                frame = self._pending_frame
-                frame_ts = self._pending_frame_ts
-                self._pending_frame = None
-
-            if frame is None or not self._tracker.models_ready:
-                continue
-
-            t0 = time.perf_counter()
-            res = self._tracker.update(frame, frame_ts=frame_ts)
-            latency_ms = (time.perf_counter() - t0) * 1000.0
-            done_ts = time.monotonic()
-            with self._lock:
-                self._latest_result = res
-                self._latest_latency_ms = latency_ms
-                self._latest_result_ts = done_ts
-
-
-class HealthPollWorker:
-    """Background 1 Hz hardware/ADB health poller so the 33ms UI timer never blocks."""
-
-    def __init__(
-        self,
-        config: AppConfig,
-        adb: ADBBridge,
-        dualsense: DualSenseGuard,
-        health: HealthGuard,
-        tracker: VisionTracker,
-    ) -> None:
-        self._config = config
-        self._adb = adb
-        self._dualsense = dualsense
-        self._health = health
-        self._tracker = tracker
-
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._is_demo_mode = False
-        self._is_flying = False
-        self._is_streaming = False
-        self._frame_w = 0
-        self._frame_h = 0
-        self._adb_probed = False
-        self._rot_poll_counter = 0
-        self._last_logged_dev_state: Optional[str] = None
-
-        self._latest_status: Tuple[bool, bool, bool, bool, str, bool] = (
-            False,
-            False,
-            False,
-            False,
-            tracker.device,
-            False,
-        )
-        self._latest_alert: Alert = Alert("warning", "Görüntü Bekleniyor", "scrcpy akışı henüz başlamadı.")
-
-    def set_context(
-        self,
-        is_demo: bool,
-        is_flying: bool,
-        frame_w: int,
-        frame_h: int,
-        is_streaming: bool = False,
-    ) -> None:
-        with self._lock:
-            self._is_demo_mode = is_demo
-            self._is_flying = is_flying
-            self._is_streaming = is_streaming
-            self._frame_w = frame_w
-            self._frame_h = frame_h
-
-    def get_latest(self) -> Tuple[Tuple[bool, bool, bool, bool, str, bool], Alert]:
-        with self._lock:
-            return (self._latest_status, self._latest_alert)
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run_loop, name="HealthPollThread", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=1.5)
-            self._thread = None
-
-    def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
-            with self._lock:
-                demo = self._is_demo_mode
-                flying = self._is_flying
-                streaming = self._is_streaming
-                fw = self._frame_w
-                fh = self._frame_h
-
-            if demo:
-                dev_state = "none"
-                phone_ok = False
-            else:
-                dev_state = self._adb.get_device_state(self._adb.device_serial)
-                if dev_state != self._last_logged_dev_state:
-                    self._last_logged_dev_state = dev_state
-                    print(f"[ADB] Cihaz durumu: {dev_state}")
-                phone_ok = dev_state == "device"
-                if not phone_ok:
-                    self._adb_probed = False
-                elif phone_ok:
-                    # Publish phone_ok immediately so scrcpy starts without waiting for ADB control bridge
-                    with self._lock:
-                        self._latest_status = (
-                            True,
-                            self._dualsense.is_connected(),
-                            False,
-                            self._health.is_landscape(fw, fh),
-                            self._tracker.device,
-                            self._adb.supports_dual_touch,
-                        )
-                    if not self._adb_probed:
-                        self._adb.query_screen_size()
-                        self._adb.query_screen_rotation()
-                        if self._adb.touch_device is None:
-                            self._adb.query_touch_device()
-                        self._adb_probed = True
-                    else:
-                        self._rot_poll_counter += 1
-                        if self._rot_poll_counter % 3 == 0:
-                            self._adb.query_screen_rotation()
-                    if not self._adb.supports_dual_touch:
-                        self._adb.start_scrcpy_control_bridge()
-            ds_ok = self._dualsense.is_connected()
-            landscape_ok = self._health.is_landscape(fw, fh)
-            dual_touch = self._adb.supports_dual_touch
-            status = (phone_ok or demo, ds_ok, demo, landscape_ok, self._tracker.device, dual_touch)
-
-            alert = self._health.evaluate_device_health(
-                device_state=dev_state,
-                is_demo_mode=demo,
-                is_flying=flying,
-                frame_w=fw,
-                frame_h=fh,
-                is_streaming=streaming,
-            )
-            with self._lock:
-                self._latest_status = status
-                self._latest_alert = alert
-
-            self._stop_event.wait(self._config.health_poll_interval_sec)
 
 
 class MainWindow(QMainWindow):
@@ -803,7 +525,7 @@ class MainWindow(QMainWindow):
             if self._rth_active:
                 self._stop_rth("USER_CANCEL", emergency=True)
             else:
-                self._try_start_rth()
+                self._try_start_rth(notify_if_blocked=True)
             return
         if self.dualsense.consume_disconnect_event() and self._autonomy_active:
             if self._rth_active:
@@ -1087,6 +809,7 @@ class MainWindow(QMainWindow):
                 if fh > fw:
                     self._stop_rth("ORIENTATION_PORTRAIT", emergency=True)
                 else:
+                    prev_rth_inf_ts = self._rth_last_inf_ts
                     if track_res.seq != self._rth_last_seq:
                         if self._rth_last_inf_ts > 0.0 and track_res.frame_ts > self._rth_last_inf_ts:
                             inst_rth_fps = 1.0 / max(1e-3, track_res.frame_ts - self._rth_last_inf_ts)
@@ -1094,7 +817,12 @@ class MainWindow(QMainWindow):
                         self._rth_last_seq = track_res.seq
                         self._rth_last_inf_ts = track_res.frame_ts
 
-                    rth_out = self.rth.step(frame, track_res.detections)
+                    inf_dt = (
+                        max(0.01, min(0.25, track_res.frame_ts - prev_rth_inf_ts))
+                        if (prev_rth_inf_ts > 0.0 and track_res.frame_ts > prev_rth_inf_ts)
+                        else dt
+                    )
+                    rth_out = self.rth.step(frame, track_res.detections, dt=inf_dt)
                     self._rth_last_corr = rth_out.matched_corr
                     if rth_out.finished:
                         is_ok = rth_out.stop_reason in ("PILOT_FOUND", "PILOT_REACHED")
@@ -1107,7 +835,7 @@ class MainWindow(QMainWindow):
                                 target_cx=rth_out.matched_det.cx,
                                 frame_width=fw,
                                 pitch_pct=rth_out.pitch_pct,
-                                dt=dt,
+                                dt=inf_dt,
                                 joy_cx=jcx,
                                 joy_cy=jcy,
                                 left_joy_cx=ljcx,
@@ -1119,7 +847,7 @@ class MainWindow(QMainWindow):
                                 rth_out.pitch_pct,
                                 rth_out.yaw_pct,
                                 rth_out.throttle_pct,
-                                dt,
+                                inf_dt,
                                 jcx,
                                 jcy,
                                 ljcx,
@@ -1136,7 +864,7 @@ class MainWindow(QMainWindow):
                                     left_xy, right_xy, fw, fh, autonomous=True
                                 )
                             else:
-                                adb_packet_sent = self.adb.send_touch(
+                                adb_packet_sent, _, _ = self.adb.send_touch_move(
                                     right_xy[0], right_xy[1], fw, fh, autonomous=True
                                 )
                             adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
@@ -1477,7 +1205,9 @@ class MainWindow(QMainWindow):
 
         if self._pilot_capture_mode:
             # Pilot candidate selection has priority over tracking target selection
-            self.tracker.select_pilot_candidate_at(fx, fy, fw, fh)
+            self.tracker.select_pilot_candidate_at(
+                (x1 + x2) * 0.5, (y1 + y2) * 0.5, fw, fh
+            )
             return
 
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
@@ -1494,7 +1224,9 @@ class MainWindow(QMainWindow):
             return
         if self._pilot_capture_mode:
             # Pilot candidate selection has priority over tracking target selection
-            self.tracker.select_pilot_candidate_at(fx, fy, fw, fh)
+            self.tracker.select_pilot_candidate_at(
+                (x1 + x2) * 0.5, (y1 + y2) * 0.5, fw, fh
+            )
             return
 
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
@@ -1755,6 +1487,8 @@ class MainWindow(QMainWindow):
     def _toggle_tracking(self) -> None:
         if self._step != 4 or self._flight_mode == "MANUAL":
             return
+        if not self._is_tracking and self.tracker.locked_track_id is None:
+            return
         self._set_tracking(not self._is_tracking)
 
     def _release_touch_or_alarm(self, emergency: bool = False) -> bool:
@@ -1862,6 +1596,7 @@ class MainWindow(QMainWindow):
         self.tracker.clear_target()
         self.adb.clear_estop_latch()
         self.tracker.set_active_model_mode("pose")
+        self.inference_worker.clear_latest_result()
         self._ui_heartbeat_ts = time.monotonic()
         self._rth_active = True
         self._rth_last_inf_ts = 0.0
@@ -1900,6 +1635,10 @@ class MainWindow(QMainWindow):
         self.wizard.set_rth_active(False)
         self.dualsense.set_autonomous_active(False)
         self.tracker.set_active_model_mode("det")
+        self.inference_worker.clear_latest_result()
+        self.tracker.clear_target()
+        self._set_step(3)
+        self.wizard.toggle_btn.setEnabled(False)
         self._stop_blackbox_async()
         if stop_reason in ("PILOT_FOUND", "PILOT_REACHED"):
             if rel_ok:

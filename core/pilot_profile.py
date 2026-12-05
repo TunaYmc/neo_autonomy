@@ -54,7 +54,7 @@ def extract_core_hsv_hist(
         return None
 
 
-def wrists_raised(keypoints: Any, conf_thr: float = 0.5) -> bool:
+def wrists_raised(keypoints: Any, conf_thr: float = 0.32) -> bool:
     """Return True if both COCO wrists (9, 10) are confident and above shoulders (5, 6)."""
     if keypoints is None:
         return False

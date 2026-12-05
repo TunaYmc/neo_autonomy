@@ -111,11 +111,13 @@ class HealthGuard:
         return int(m.group(1)) if m else None
 
     @classmethod
-    def is_landscape(cls, frame_w: int, frame_h: int) -> bool:
+    def is_landscape(
+        cls, frame_w: int, frame_h: int, device_serial: Optional[str] = None
+    ) -> bool:
         """Return True only if live frame is landscape (w > h) or ADB SurfaceOrientation is 1/3."""
         if frame_w > 0 and frame_h > 0:
             return frame_w > frame_h
-        orient = cls.get_adb_surface_orientation()
+        orient = cls.get_adb_surface_orientation(device_serial)
         if orient in (1, 3):
             return True
         return False

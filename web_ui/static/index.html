@@ -54,20 +54,42 @@
       padding: 14px;
     }
     .video-wrap {
+      position: relative;
       display: flex;
       align-items: center;
       justify-content: center;
       background: #08090B;
       border-radius: 10px;
-      min-height: 260px;
+      min-height: 240px;
+      max-height: 520px;
       overflow: hidden;
     }
     .video-wrap img {
       width: 100%;
+      max-height: 520px;
       height: auto;
       display: block;
       object-fit: contain;
     }
+    #calCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: auto;
+      cursor: crosshair;
+    }
+    .cal-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .cal-bar label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
     .status-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -165,6 +187,7 @@
   <header>
     <div class="brand">DJI Neo Yer İstasyonu</div>
     <div class="top-actions">
+      <button id="btnRotate" onclick="sendAction('rotate_stream')">Ekranı Döndür</button>
       <button id="btnSettings" onclick="openSettings()">Ayarlar</button>
       <button class="btn-danger" onclick="sendAction('emergency_stop')">Acil Durdur / Sabit Bekle</button>
       <button class="btn-danger" onclick="shutdownStation()">Yer İstasyonunu Güvenli Kapat</button>
@@ -175,6 +198,15 @@
     <section class="panel">
       <div class="video-wrap">
         <img id="liveFeed" src="/video_feed" alt="Canlı Kamera Görüntüsü" />
+        <canvas id="calCanvas"></canvas>
+      </div>
+      <div class="cal-bar">
+        <label><input type="checkbox" id="chkLeftTurn" checked onchange="saveCalibration()" /> Sola Dönüş</label>
+        <label><input type="checkbox" id="chkRightTurn" checked onchange="saveCalibration()" /> Sağa Dönüş</label>
+        <label>Sol Halka <input type="range" id="rngLeft" min="10" max="400" value="85" oninput="drawRings()" onchange="saveCalibration()" /></label>
+        <label>Sağ Halka <input type="range" id="rngRight" min="10" max="400" value="85" oninput="drawRings()" onchange="saveCalibration()" /></label>
+        <button style="padding:5px 10px;font-size:12px;" onclick="setPickSide('LEFT')">Sol Merkezi Seç</button>
+        <button style="padding:5px 10px;font-size:12px;" onclick="setPickSide('RIGHT')">Sağ Merkezi Seç</button>
       </div>
     </section>
 
@@ -209,7 +241,7 @@
         <button class="btn-green" onclick="sendAction('lock_pilot')">Pilotu Kaydet</button>
         <button onclick="sendAction('reset_pilot')">Pilot Kaydını Sıfırla</button>
         <button class="btn-warn" onclick="sendAction('trigger_rth')">Eve Dönüşü Başlat</button>
-        <button onclick="sendAction('cancel_rth')">Eve Dönüşü İptal Et</button>
+        <button class="btn-danger" onclick="sendAction('cancel_rth')">Eve Dönüşü İptal Et</button>
       </div>
     </aside>
   </main>
@@ -229,6 +261,75 @@
     let currentSchema = [];
     let currentValues = {};
     let activeTab = "Uçuş & Kontrol";
+    let calState = { left_center_ratio: [0.264, 0.75], right_center_ratio: [0.786, 0.75], left_radius_px: 85, right_radius_px: 85 };
+    let pickSide = null;
+
+    function setPickSide(side) { pickSide = side; }
+
+    function drawRings() {
+      const cvs = document.getElementById("calCanvas");
+      const img = document.getElementById("liveFeed");
+      const rect = img.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      cvs.width = rect.width;
+      cvs.height = rect.height;
+      const ctx = cvs.getContext("2d");
+      ctx.clearRect(0, 0, cvs.width, cvs.height);
+
+      const lr = parseInt(document.getElementById("rngLeft").value, 10) || 85;
+      const rr = parseInt(document.getElementById("rngRight").value, 10) || 85;
+      const drawOne = (ratioPt, radius, label, color, active) => {
+        if (!active) return;
+        const cx = ratioPt[0] * cvs.width;
+        const cy = ratioPt[1] * cvs.height;
+        const r = Math.max(8, radius * (cvs.height / 576));
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.fillStyle = color;
+        ctx.font = "bold 12px sans-serif";
+        ctx.fillText(label, cx - 14, cy - r - 6);
+      };
+      drawOne(calState.left_center_ratio, lr, "SOL", "#0A84FF", document.getElementById("chkLeftTurn").checked);
+      drawOne(calState.right_center_ratio, rr, "SAĞ", "#30D158", document.getElementById("chkRightTurn").checked);
+    }
+
+    document.getElementById("calCanvas").addEventListener("click", (ev) => {
+      if (!pickSide) return;
+      const rect = ev.target.getBoundingClientRect();
+      const rx = Math.max(0.05, Math.min(0.95, (ev.clientX - rect.left) / rect.width));
+      const ry = Math.max(0.05, Math.min(0.95, (ev.clientY - rect.top) / rect.height));
+      if (pickSide === "LEFT") calState.left_center_ratio = [rx, ry];
+      else calState.right_center_ratio = [rx, ry];
+      pickSide = null;
+      drawRings();
+      saveCalibration();
+    });
+
+    async function loadCalibration() {
+      try {
+        const res = await fetch("/api/calibration");
+        if (!res.ok) return;
+        calState = await res.json();
+        document.getElementById("rngLeft").value = String(calState.left_radius_px || 85);
+        document.getElementById("rngRight").value = String(calState.right_radius_px || 85);
+        drawRings();
+      } catch (_e) {}
+    }
+
+    async function saveCalibration() {
+      calState.left_radius_px = parseInt(document.getElementById("rngLeft").value, 10) || 85;
+      calState.right_radius_px = parseInt(document.getElementById("rngRight").value, 10) || 85;
+      try {
+        await fetch("/api/calibration", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(calState),
+        });
+      } catch (_e) {}
+    }
 
     async function refreshStatus() {
       try {
@@ -244,6 +345,7 @@
         box.className = "alert-box " + (s.alert_severity || "");
         document.getElementById("alertTitle").textContent = s.alert_title || "";
         document.getElementById("alertMsg").textContent = s.alert_message || "";
+        drawRings();
       } catch (_e) {}
     }
 
@@ -350,6 +452,8 @@
       }
     }
 
+    window.addEventListener("resize", drawRings);
+    loadCalibration();
     setInterval(refreshStatus, 1000);
     refreshStatus();
   </script>
