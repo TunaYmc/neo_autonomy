@@ -3463,6 +3463,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         # 4. Raw H264 ffmpeg command & socket pump
         cmd_h264 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 90, input_format="h264")
         self.assertEqual(cmd_h264[cmd_h264.index("-f") + 1], "h264")
+        self.assertEqual(cmd_h264[cmd_h264.index("-threads") + 1], "1")
         self.assertEqual(cmd_h264[cmd_h264.index("-vf") + 1], "transpose=1")
 
         import io
