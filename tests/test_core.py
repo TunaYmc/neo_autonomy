@@ -3460,6 +3460,25 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
             saved = json.loads(prof_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["advanced_settings"]["stream_rotation_deg"], 270)
 
+        # 4. Raw H264 ffmpeg command & socket pump
+        cmd_h264 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 90, input_format="h264")
+        self.assertEqual(cmd_h264[cmd_h264.index("-f") + 1], "h264")
+        self.assertEqual(cmd_h264[cmd_h264.index("-vf") + 1], "transpose=1")
+
+        import io
+
+        chunks = [b"\x00\x00\x00\x01\x67", b""]
+
+        class _FakeVideoSock:
+            def recv(self, _n: int) -> bytes:
+                return chunks.pop(0) if chunks else b""
+
+        fake_stdin = io.BytesIO()
+        fake_ff = types.SimpleNamespace(stdin=fake_stdin)
+        mgr = scrcpy_mod.ScrcpyManager(headless_mode=True)
+        mgr._pump_h264_sock_to_ffmpeg(_FakeVideoSock(), fake_ff)  # type: ignore[arg-type]
+        self.assertTrue(fake_stdin.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

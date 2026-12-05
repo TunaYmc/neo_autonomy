@@ -6,9 +6,12 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import os
+import random
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -246,6 +249,10 @@ class ScrcpyManager:
 
         self._scrcpy_proc: Optional[subprocess.Popen[bytes]] = None
         self._ffmpeg_proc: Optional[subprocess.Popen[bytes]] = None
+        self._headless_sock: Optional[socket.socket] = None
+        self._headless_fwd_port: Optional[int] = None
+        self._headless_fifo_path: Optional[str] = None
+        self._headless_pump_thread: Optional[threading.Thread] = None
         self._headless_thread: Optional[threading.Thread] = None
         self._headless_stop = threading.Event()
         self._headless_lock = threading.Lock()
@@ -351,7 +358,9 @@ class ScrcpyManager:
         )
 
     @staticmethod
-    def build_ffmpeg_headless_cmd(ffmpeg_exe: str, rotation_deg: int = 0) -> list[str]:
+    def build_ffmpeg_headless_cmd(
+        ffmpeg_exe: str, rotation_deg: int = 0, input_format: str = "matroska"
+    ) -> list[str]:
         """Build low-latency ffmpeg MJPEG pipe command with optional transpose rotation."""
         cmd = [
             ffmpeg_exe,
@@ -366,7 +375,7 @@ class ScrcpyManager:
             "-analyzeduration",
             "500000",
             "-f",
-            "matroska",
+            input_format,
             "-i",
             "pipe:0",
         ]
@@ -430,30 +439,236 @@ class ScrcpyManager:
         except Exception:
             pass
 
-    def _spawn_headless_scrcpy_stream(self, cmd: list[str]) -> bool:
-        """Run scrcpy --no-window -> low-latency ffmpeg mjpeg pipe for headless Linux."""
-        ffmpeg_exe = shutil.which("ffmpeg") or "ffmpeg"
+    @staticmethod
+    def _parse_bitrate_bps(bitrate: str) -> int:
+        s = str(bitrate).strip().upper()
+        try:
+            if s.endswith("M"):
+                return int(float(s[:-1]) * 1_000_000)
+            if s.endswith("K"):
+                return int(float(s[:-1]) * 1_000)
+            return int(float(s))
+        except ValueError:
+            return 4_000_000
+
+    def _spawn_headless_raw_h264_stream(self) -> bool:
+        """Stream raw Annex-B H.264 directly from scrcpy-server TCP socket into ffmpeg (no MKV buffering)."""
+        from core.adb_bridge import ADBBridge
+
+        adb_exe = shutil.which("adb")
+        ffmpeg_exe = shutil.which("ffmpeg")
+        found = ADBBridge._find_scrcpy_server_and_version()
+        if adb_exe is None or ffmpeg_exe is None or found is None:
+            return False
+
+        server_path, version = found
+        adb_prefix = [adb_exe, "-s", self.device_serial] if self.device_serial else [adb_exe]
         try:
             self._headless_stop.clear()
             with self._headless_lock:
                 self._headless_latest_frame = None
                 self._headless_latest_jpeg = None
             self._wake_device_screen()
+
+            push_res = subprocess.run(
+                [*adb_prefix, "push", server_path, "/data/local/tmp/scrcpy-video-server.jar"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if push_res.returncode != 0:
+                return False
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_s:
+                tmp_s.bind(("127.0.0.1", 0))
+                port = int(tmp_s.getsockname()[1])
+
+            scid = f"{random.randint(1, 0x7FFFFFFF):08x}"
+            fwd_res = subprocess.run(
+                [*adb_prefix, "forward", f"tcp:{port}", f"localabstract:scrcpy_{scid}"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if fwd_res.returncode != 0:
+                return False
+            self._headless_fwd_port = port
+
+            eff_max = min(int(self.max_size), 768)
+            eff_fps = min(int(self.max_fps), 30)
+            bps = self._parse_bitrate_bps(self.bitrate)
+            srv_cmd = [
+                *adb_prefix,
+                "shell",
+                "CLASSPATH=/data/local/tmp/scrcpy-video-server.jar",
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server",
+                version,
+                f"scid={scid}",
+                "log_level=error",
+                "video=true",
+                "audio=false",
+                "control=false",
+                "video_codec=h264",
+                f"max_size={eff_max}",
+                f"max_fps={eff_fps}",
+                f"video_bit_rate={bps}",
+                "tunnel_forward=true",
+                "send_device_meta=false",
+                "send_codec_meta=false",
+                "send_frame_meta=false",
+                "send_dummy_byte=true",
+                "cleanup=false",
+            ]
             self._scrcpy_proc = subprocess.Popen(
-                cmd,
+                srv_cmd,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
-            ff_cmd = self.build_ffmpeg_headless_cmd(ffmpeg_exe, self.stream_rotation_deg)
+            threading.Thread(
+                target=self._drain_pipe,
+                args=(self._scrcpy_proc.stderr, "[SCRCPY-VID-ERR]"),
+                daemon=True,
+            ).start()
+
+            sock: Optional[socket.socket] = None
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if self._scrcpy_proc.poll() is not None:
+                    break
+                try:
+                    cand = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+                    dummy = cand.recv(1)
+                    if len(dummy) == 1:
+                        cand.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        cand.settimeout(1.0)
+                        sock = cand
+                        break
+                    cand.close()
+                except OSError:
+                    time.sleep(0.05)
+
+            if sock is None:
+                self.stop_live_scrcpy()
+                return False
+
+            self._headless_sock = sock
+            ff_cmd = self.build_ffmpeg_headless_cmd(
+                ffmpeg_exe, self.stream_rotation_deg, input_format="h264"
+            )
             self._ffmpeg_proc = subprocess.Popen(
                 ff_cmd,
-                stdin=self._scrcpy_proc.stdout,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            if self._scrcpy_proc.stdout is not None:
-                self._scrcpy_proc.stdout.close()
+            self.is_running = True
+            print(f"[SCRCPY-HEADLESS] Raw H264 akisi baslatildi (port={port}, max_size={eff_max})")
+            threading.Thread(
+                target=self._drain_pipe,
+                args=(self._ffmpeg_proc.stderr, "[FFMPEG-ERR]"),
+                daemon=True,
+            ).start()
+            self._headless_pump_thread = threading.Thread(
+                target=self._pump_h264_sock_to_ffmpeg,
+                args=(sock, self._ffmpeg_proc),
+                name="ScrcpyH264Pump",
+                daemon=True,
+            )
+            self._headless_pump_thread.start()
+            self._headless_thread = threading.Thread(
+                target=self._read_headless_mjpeg_loop,
+                name="ScrcpyHeadlessReader",
+                daemon=True,
+            )
+            self._headless_thread.start()
+            return True
+        except Exception as exc:
+            print(f"[SCRCPY-HEADLESS-ERR] Raw H264 baslatma hatasi: {exc}")
+            self.stop_live_scrcpy()
+            return False
+
+    def _pump_h264_sock_to_ffmpeg(
+        self, sock: socket.socket, ff_proc: subprocess.Popen[bytes]
+    ) -> None:
+        if ff_proc.stdin is None:
+            return
+        while not self._headless_stop.is_set():
+            try:
+                data = sock.recv(16384)
+                if not data:
+                    break
+                ff_proc.stdin.write(data)
+                ff_proc.stdin.flush()
+            except (TimeoutError, socket.timeout):
+                continue
+            except OSError:
+                break
+        try:
+            ff_proc.stdin.close()
+        except Exception:
+            pass
+
+    def _spawn_headless_scrcpy_stream(self, cmd: list[str]) -> bool:
+        """Fallback: run scrcpy --no-window -> named FIFO -> ffmpeg (no stdout log corruption)."""
+        ffmpeg_exe = shutil.which("ffmpeg") or "ffmpeg"
+        fifo_path = os.path.join(
+            tempfile.gettempdir(), f"neo_scrcpy_{os.getpid()}_{random.randint(100, 999)}.mkv"
+        )
+        try:
+            if os.path.exists(fifo_path):
+                os.unlink(fifo_path)
+            os.mkfifo(fifo_path)
+            self._headless_fifo_path = fifo_path
+            fifo_cmd = [
+                f"--record={fifo_path}" if a == "--record=-" else a for a in cmd
+            ]
+        except Exception:
+            fifo_path = ""
+            fifo_cmd = cmd
+
+        try:
+            self._headless_stop.clear()
+            with self._headless_lock:
+                self._headless_latest_frame = None
+                self._headless_latest_jpeg = None
+            self._wake_device_screen()
+            if fifo_path:
+                self._scrcpy_proc = subprocess.Popen(
+                    fifo_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                fifo_fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+                ff_cmd = self.build_ffmpeg_headless_cmd(ffmpeg_exe, self.stream_rotation_deg)
+                self._ffmpeg_proc = subprocess.Popen(
+                    ff_cmd,
+                    stdin=fifo_fd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                os.close(fifo_fd)
+            else:
+                self._scrcpy_proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                ff_cmd = self.build_ffmpeg_headless_cmd(ffmpeg_exe, self.stream_rotation_deg)
+                self._ffmpeg_proc = subprocess.Popen(
+                    ff_cmd,
+                    stdin=self._scrcpy_proc.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                if self._scrcpy_proc.stdout is not None:
+                    self._scrcpy_proc.stdout.close()
             self.is_running = True
             print(f"[SCRCPY-HEADLESS] Arka plan akisi baslatildi (PID: {self._scrcpy_proc.pid})")
             threading.Thread(
@@ -579,6 +794,8 @@ class ScrcpyManager:
                 "--window-height=576",
             ]
         elif self._is_headless_linux():
+            if not minimal and self._spawn_headless_raw_h264_stream():
+                return True
             eff_max = min(int(self.max_size), 768)
             cmd = [
                 exe,
@@ -616,6 +833,36 @@ class ScrcpyManager:
         self._cached_bounds_ts = 0.0
         self.is_running = False
         self._headless_stop.set()
+        if self._headless_sock is not None:
+            try:
+                self._headless_sock.close()
+            except OSError:
+                pass
+            self._headless_sock = None
+        if self._headless_fwd_port is not None:
+            adb_exe = shutil.which("adb")
+            if adb_exe is not None:
+                adb_prefix = [adb_exe, "-s", self.device_serial] if self.device_serial else [adb_exe]
+                try:
+                    subprocess.run(
+                        [*adb_prefix, "forward", "--remove", f"tcp:{self._headless_fwd_port}"],
+                        capture_output=True,
+                        timeout=1.5,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            self._headless_fwd_port = None
+        if self._headless_pump_thread is not None:
+            self._headless_pump_thread.join(timeout=1.0)
+            self._headless_pump_thread = None
+        if self._headless_fifo_path is not None:
+            try:
+                if os.path.exists(self._headless_fifo_path):
+                    os.unlink(self._headless_fifo_path)
+            except OSError:
+                pass
+            self._headless_fifo_path = None
         if self._ffmpeg_proc is not None:
             try:
                 self._ffmpeg_proc.terminate()
