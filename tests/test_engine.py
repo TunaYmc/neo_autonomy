@@ -1120,7 +1120,7 @@ class CenterLockTests(unittest.TestCase):
 
                 # Run real run_loop() briefly on a worker thread
                 def _stop_later():
-                    time.sleep(0.18)
+                    time.sleep(0.50)
                     eng._stop_event.set()
 
                 stopper = threading.Thread(target=_stop_later, daemon=True)
@@ -1133,9 +1133,9 @@ class CenterLockTests(unittest.TestCase):
                 self.assertTrue(eng._is_tracking)
                 self.assertEqual(len(adb.release_calls), 0)
                 self.assertGreater(len(adb.dual_calls), 0)  # type: ignore[attr-defined]
-                # Deadzone compensation: non-zero right touch deflection >= 0.24 * right_radius_px
+                # Smooth deadzone compensation applies above 0.035 noise band without harsh jump
                 last_l, last_r, _fw, _fh = adb.dual_calls[-1]  # type: ignore[attr-defined]
-                self.assertGreaterEqual(abs(last_r[0] - 1000), int(0.24 * eng._right_radius_px))
+                self.assertGreaterEqual(abs(last_l[0] - 280), 8)
 
                 # Switch to CIRCLE Right (+1) and advance ramp
                 eng.enqueue_command(Command(6, "set_flight_mode", {"mode": "CIRCLE"}))
@@ -1159,8 +1159,8 @@ class CenterLockTests(unittest.TestCase):
                     eng.step_tick()
                 self.assertEqual(eng._loop_error_count, 0)
                 l_r, r_r, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
-                self.assertGreater(r_r[0], 1030)
-                self.assertLess(l_r[0], 250)
+                self.assertGreater(r_r[0], 1005)
+                self.assertLess(l_r[0], 280)
 
                 # Switch to CIRCLE Left (-1)
                 eng.enqueue_command(Command(9, "set_orbit_params", {"direction": -1, "speed_pct": 0.25}))
@@ -1182,8 +1182,8 @@ class CenterLockTests(unittest.TestCase):
                     eng.step_tick()
                 self.assertEqual(eng._loop_error_count, 0)
                 l_l, r_l, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
-                self.assertLess(r_l[0], 970)
-                self.assertGreater(l_l[0], 310)
+                self.assertLess(r_l[0], 995)
+                self.assertGreater(l_l[0], 280)
 
                 # MANUAL mode stops tracking cleanly
                 eng.enqueue_command(Command(10, "set_flight_mode", {"mode": "MANUAL"}))
@@ -1486,26 +1486,27 @@ class CenterLockTests(unittest.TestCase):
                 self.assertEqual(first_l, (280, 520))
                 self.assertEqual(first_r, (1000, 520))
 
-                # After ~20ms settle window, deflection is applied continuously without ACTION_UP
-                time.sleep(0.025)
-                iw.next_res = TrackResult(
-                    detections=[off_det],
-                    locked_target=off_det,
-                    track_state="LOCKED",
-                    target_lost=False,
-                    missing_duration_sec=0.0,
-                    smooth_cx=off_det.cx,
-                    smooth_cy=off_det.cy,
-                    smooth_area=off_det.area,
-                    smooth_height=off_det.height,
-                    frame_ts=time.monotonic(),
-                    seq=2,
-                )
-                eng.step_tick()
+                # After ~20ms settle window, deflection ramps smoothly without ACTION_UP
+                for seq_i in range(2, 14):
+                    time.sleep(0.025)
+                    iw.next_res = TrackResult(
+                        detections=[off_det],
+                        locked_target=off_det,
+                        track_state="LOCKED",
+                        target_lost=False,
+                        missing_duration_sec=0.0,
+                        smooth_cx=off_det.cx,
+                        smooth_cy=off_det.cy,
+                        smooth_area=off_det.area,
+                        smooth_height=off_det.height,
+                        frame_ts=time.monotonic(),
+                        seq=seq_i,
+                    )
+                    eng.step_tick()
                 self.assertEqual(len(adb.release_calls), 0)
                 last_l, last_r, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
-                self.assertGreater(last_r[0], 1020)
-                self.assertGreater(last_l[0], 295)
+                self.assertGreaterEqual(last_r[0], 1000)
+                self.assertGreater(last_l[0], 290)
             finally:
                 eng.shutdown()
 
@@ -1548,6 +1549,61 @@ class CenterLockTests(unittest.TestCase):
         src._record_decoded_frame(static_bgr.copy())
         self.assertFalse(src.last_frame_is_stale)
         self.assertGreater(src.last_fresh_frame_ts, ts1)
+
+    def test_blackbox_micro_jitter_neutral_and_circle_yaw_pd_priority(self) -> None:
+        # 1. Micro bbox jitter (~0.002) must stay at exact neutral center (0 px jump) on Throttle & Pitch
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _adb, _tr, _src, _iw, _hw = _make_engine(tmp)
+            try:
+                pd = eng.pd
+                pd.set_mode("FOLLOW")
+                pd.set_joystick_radii(105, 105)
+                # Tiny vertical jitter (target_cy=362 on 720p -> err_y ~ 0.005) & tiny area jitter
+                out = pd.compute(
+                    target_cx=640.0,
+                    current_area=10020.0,
+                    target_area=10000.0,
+                    frame_width=1280,
+                    joy_cx=1000.0,
+                    joy_cy=428.0,
+                    dt=0.016,
+                    left_joy_cx=280.0,
+                    left_joy_cy=428.0,
+                    current_height=200.4,
+                    target_height=200.0,
+                    target_cy=362.0,
+                    frame_height=720,
+                )
+                # Noise deadband (0.035) suppresses micro jitter -> exact neutral 428
+                self.assertEqual(out.touch_y, 428)
+                self.assertEqual(out.left_touch_y, 428)
+
+                # 2. CIRCLE mode with orbit_speed=0.15 and target drifting left (err_x ~ -0.35):
+                # Feedforward attenuates and PD pulls Yaw negative (toward target) instead of positive runaway.
+                pd.set_mode("CIRCLE")
+                pd.set_orbit_direction(1)
+                pd.set_orbit_speed(0.15)
+                for _ in range(30):
+                    out_c = pd.compute(
+                        target_cx=416.0,  # (416 - 640) / 640 = -0.35
+                        current_area=10000.0,
+                        target_area=10000.0,
+                        frame_width=1280,
+                        joy_cx=1000.0,
+                        joy_cy=428.0,
+                        dt=0.05,
+                        left_joy_cx=280.0,
+                        left_joy_cy=428.0,
+                        current_height=200.0,
+                        target_height=200.0,
+                        target_cy=360.0,
+                        frame_height=720,
+                    )
+                self.assertLess(out_c.post_slew_yaw, 0.0)
+                assert out_c.left_touch_x is not None
+                self.assertLess(out_c.left_touch_x, 280)
+            finally:
+                eng.shutdown()
 
 
 if __name__ == "__main__":

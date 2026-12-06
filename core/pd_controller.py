@@ -188,7 +188,7 @@ class PDController:
     def _compensate_deadzone(
         self, offset: float, max_radius: float, max_offset: float
     ) -> float:
-        """Remap non-zero stick offsets from (0, max_offset] to [min_eff*max_radius, max_offset]."""
+        """Apply input noise deadband (0.035) then smooth deadzone compensation."""
         if (
             self.min_effective_stick <= 1e-6
             or abs(offset) <= 1e-3
@@ -196,10 +196,18 @@ class PDController:
             or max_offset <= 0.0
         ):
             return offset
-        min_px = min(max_offset, max_radius * min(0.45, self.min_effective_stick))
-        frac = min(1.0, abs(offset) / max_offset)
-        comp = min_px + (max_offset - min_px) * frac
-        return math.copysign(comp, offset)
+        norm_cmd = abs(offset) / max_radius
+        noise_band = 0.035
+        if norm_cmd < noise_band:
+            return 0.0
+        max_norm = min(1.0, max_offset / max_radius)
+        if max_norm <= noise_band:
+            return offset
+        t = min(1.0, (norm_cmd - noise_band) / (max_norm - noise_band))
+        min_eff = min(0.45, self.min_effective_stick)
+        eff_norm = (min_eff * min(1.0, t / 0.12)) + (max(0.0, max_norm - min_eff) * t)
+        eff_norm = min(max_norm, eff_norm)
+        return math.copysign(eff_norm * max_radius, offset)
 
     def set_slew_rate(self, pct_per_sec: float) -> None:
         self.max_stick_speed_pct_per_sec = max(0.10, min(3.0, float(pct_per_sec)))
@@ -444,14 +452,20 @@ class PDController:
             )
             self._prev_roll_offset = roll_offset
 
-            # Feedforward Yaw proportional to omega = v / r (scaled by target height) + PD fine correction
+            # Feedforward Yaw proportional to omega = v / r, attenuated when |err_x| > 0.08
+            # so PD centering feedback retains priority and pulls target back to (0.50, 0.50).
             omega_scale = 1.0
             if target_height is not None and target_height > 0.0 and frame_width > 0:
                 ref_h = max(40.0, float(frame_width) * 0.18)
                 omega_scale = max(0.65, min(1.50, float(target_height) / ref_h))
-            yaw_ff = -self.config.circle_feedforward_yaw_gain * omega_scale * (
-                roll_clamped / max(1.0, float(self.right_max_radius))
-            ) * float(self.left_max_radius)
+            ff_atten = max(0.0, 1.0 - max(0.0, abs(err_x) - 0.08) / 0.22)
+            yaw_ff = (
+                -self.config.circle_feedforward_yaw_gain
+                * omega_scale
+                * ff_atten
+                * (roll_clamped / max(1.0, float(self.right_max_radius)))
+                * float(self.left_max_radius)
+            )
             p_yaw = self.kp_yaw * err_x * left_max_offset
             d_yaw = self.kd_yaw * d_err_x * left_max_offset
             pre_expo_yaw = yaw_ff + p_yaw + d_yaw

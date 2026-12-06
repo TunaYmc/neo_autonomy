@@ -230,9 +230,9 @@ class FlightEngine:
 
         # Web / Engine flight authority defaults (overridable by calibration_profile.json)
         if float(self.config.min_effective_stick) <= 0.0:
-            self.config.min_effective_stick = 0.24
-        if float(self.config.circle_feedforward_yaw_gain) < 1.15:
-            self.config.circle_feedforward_yaw_gain = 1.15
+            self.config.min_effective_stick = 0.15
+        if abs(float(self.config.circle_feedforward_yaw_gain) - 0.65) < 1e-6:
+            self.config.circle_feedforward_yaw_gain = 0.32
         self.pd.set_min_effective_stick(float(self.config.min_effective_stick))
 
         # Manual sticks callback (PORT: MainWindow.__init__)
