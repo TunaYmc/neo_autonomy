@@ -1442,6 +1442,73 @@ class CenterLockTests(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_neutral_center_anchor_on_first_touch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, tr, _src, iw, _hw = _make_engine(tmp)
+            adb.dual_calls = []  # type: ignore[attr-defined]
+            adb.send_dual_touch = lambda lxy, rxy, fw, fh, autonomous=True: (  # type: ignore[method-assign]
+                adb.dual_calls.append((lxy, rxy, fw, fh)) or True
+            )
+            off_det = Detection(
+                track_id=5, cls_id=0, label="person", conf=0.95,
+                x1=820.0, y1=260.0, x2=920.0, y2=460.0,
+            )
+            tr.target_area = off_det.area
+            tr.target_height = off_det.height
+            tr.locked_track_id = 5
+            iw.next_res = TrackResult(
+                detections=[off_det],
+                locked_target=off_det,
+                track_state="LOCKED",
+                target_lost=False,
+                missing_duration_sec=0.0,
+                smooth_cx=off_det.cx,
+                smooth_cy=off_det.cy,
+                smooth_area=off_det.area,
+                smooth_height=off_det.height,
+                frame_ts=time.monotonic(),
+                seq=1,
+            )
+            try:
+                eng.step_tick()
+                eng.status_tick()
+                eng.enqueue_command(Command(1, "calibrate_side", {"side": "LEFT"}))
+                eng.enqueue_command(Command(2, "canvas_click", {"fx": 280.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(3, "calibrate_side", {"side": "RIGHT"}))
+                eng.enqueue_command(Command(4, "canvas_click", {"fx": 1000.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(5, "canvas_click", {"fx": off_det.cx, "fy": off_det.cy, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(6, "toggle_tracking", {}))
+                eng.step_tick()
+
+                # Very first touch MUST be exact neutral center (no deflection on ACTION_DOWN)
+                self.assertEqual(len(adb.dual_calls), 1)  # type: ignore[attr-defined]
+                first_l, first_r, _, _ = adb.dual_calls[0]  # type: ignore[attr-defined]
+                self.assertEqual(first_l, (280, 520))
+                self.assertEqual(first_r, (1000, 520))
+
+                # After ~20ms settle window, deflection is applied continuously without ACTION_UP
+                time.sleep(0.025)
+                iw.next_res = TrackResult(
+                    detections=[off_det],
+                    locked_target=off_det,
+                    track_state="LOCKED",
+                    target_lost=False,
+                    missing_duration_sec=0.0,
+                    smooth_cx=off_det.cx,
+                    smooth_cy=off_det.cy,
+                    smooth_area=off_det.area,
+                    smooth_height=off_det.height,
+                    frame_ts=time.monotonic(),
+                    seq=2,
+                )
+                eng.step_tick()
+                self.assertEqual(len(adb.release_calls), 0)
+                last_l, last_r, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
+                self.assertGreater(last_r[0], 1020)
+                self.assertGreater(last_l[0], 295)
+            finally:
+                eng.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

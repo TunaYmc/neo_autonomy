@@ -191,6 +191,8 @@ class FlightEngine:
         self._last_adb_left_xy: Optional[Tuple[int, int]] = None
         self._last_adb_packet_sent: bool = False
         self._last_adb_write_ms: float = 0.0
+        self._touch_anchored: bool = False
+        self._touch_anchor_until: float = 0.0
         self._last_ds_sticks: Tuple[float, float, float, float, bool] = (
             0.0,
             0.0,
@@ -1012,15 +1014,22 @@ class FlightEngine:
                         right_xy = self._clamp_frame_touch(
                             pd_out.touch_x, pd_out.touch_y, fw, fh
                         )
-                        adb_right_xy = right_xy
-                        adb_t0 = time.perf_counter()
-                        if (
-                            pd_out.left_touch_x is not None
-                            and pd_out.left_touch_y is not None
-                        ):
-                            left_xy = self._clamp_frame_touch(
+                        left_xy_raw = (
+                            self._clamp_frame_touch(
                                 pd_out.left_touch_x, pd_out.left_touch_y, fw, fh
                             )
+                            if (
+                                pd_out.left_touch_x is not None
+                                and pd_out.left_touch_y is not None
+                            )
+                            else None
+                        )
+                        right_xy, left_xy = self._apply_neutral_anchor_if_needed(
+                            right_xy, left_xy_raw, fw, fh
+                        )
+                        adb_right_xy = right_xy
+                        adb_t0 = time.perf_counter()
+                        if left_xy is not None:
                             adb_left_xy = left_xy
                             dual_ok = (
                                 self.adb.send_dual_touch(left_xy, right_xy, fw, fh)
@@ -1172,15 +1181,22 @@ class FlightEngine:
                             right_xy = self._clamp_frame_touch(
                                 pd_out.touch_x, pd_out.touch_y, fw, fh
                             )
-                            adb_right_xy = right_xy
-                            adb_t0 = time.perf_counter()
-                            if (
-                                pd_out.left_touch_x is not None
-                                and pd_out.left_touch_y is not None
-                            ):
-                                left_xy = self._clamp_frame_touch(
+                            left_xy_raw = (
+                                self._clamp_frame_touch(
                                     pd_out.left_touch_x, pd_out.left_touch_y, fw, fh
                                 )
+                                if (
+                                    pd_out.left_touch_x is not None
+                                    and pd_out.left_touch_y is not None
+                                )
+                                else None
+                            )
+                            right_xy, left_xy = self._apply_neutral_anchor_if_needed(
+                                right_xy, left_xy_raw, fw, fh
+                            )
+                            adb_right_xy = right_xy
+                            adb_t0 = time.perf_counter()
+                            if left_xy is not None:
                                 adb_left_xy = left_xy
                                 adb_packet_sent = bool(
                                     self.adb.send_dual_touch(
@@ -1994,8 +2010,43 @@ class FlightEngine:
         self._latest_alert = alert
         self._emit_event("toast", {"title": alert.title, "instruction": alert.instruction})
 
+    def _apply_neutral_anchor_if_needed(
+        self,
+        right_xy: Tuple[int, int],
+        left_xy: Optional[Tuple[int, int]],
+        fw: int,
+        fh: int,
+    ) -> Tuple[Tuple[int, int], Optional[Tuple[int, int]]]:
+        """Anchor ACTION_DOWN at exact neutral centers for ~20 ms before any stick deflection."""
+        now = time.monotonic()
+        if not self._touch_anchored or now < self._touch_anchor_until:
+            r_anchor = (
+                self._clamp_frame_touch(
+                    self._joystick_center[0], self._joystick_center[1], fw, fh
+                )
+                if self._joystick_center is not None
+                else right_xy
+            )
+            l_anchor = (
+                self._clamp_frame_touch(
+                    self._left_joystick_center[0],
+                    self._left_joystick_center[1],
+                    fw,
+                    fh,
+                )
+                if (left_xy is not None and self._left_joystick_center is not None)
+                else left_xy
+            )
+            if not self._touch_anchored:
+                self._touch_anchored = True
+                self._touch_anchor_until = now + 0.020
+            return (r_anchor, l_anchor)
+        return (right_xy, left_xy)
+
     def _release_touch_or_alarm(self, emergency: bool = False) -> bool:
         """PORT: MainWindow._release_touch_or_alarm"""
+        self._touch_anchored = False
+        self._touch_anchor_until = 0.0
         ok = self.adb.release_touch(emergency=emergency)
         if not ok:
             alarm = Alert(
@@ -2073,6 +2124,8 @@ class FlightEngine:
             self.tracker.set_yaw_search_active(False)
             self.tracker.set_ego_motion_px(0.0)
             self._is_tracking = True
+            self._touch_anchored = False
+            self._touch_anchor_until = 0.0
             self.dualsense.set_autonomous_active(True)
             self.health.mark_frame_received()
             self.pd.reset()
@@ -2311,6 +2364,8 @@ class FlightEngine:
         self.inference_worker.clear_latest_result()
         self._heartbeat_ts = time.monotonic()
         self._rth_active = True
+        self._touch_anchored = False
+        self._touch_anchor_until = 0.0
         self._rth_last_inf_ts = 0.0
         self._rth_last_seq = 0
         self._rth_fps = 0.0
