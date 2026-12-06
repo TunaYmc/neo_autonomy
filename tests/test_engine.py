@@ -832,5 +832,214 @@ class TestFlightEngine(unittest.TestCase):
                 eng.shutdown()
 
 
+class CenterLockTests(unittest.TestCase):
+    def test_engine_enforces_exact_center_setpoint_and_tight_deadzone(self) -> None:
+        cfg = AppConfig(
+            framing_offset_x_ratio=0.15,
+            framing_offset_y_ratio=-0.10,
+            orbit_auto_lead_framing=True,
+        )
+        eng = FlightEngine(cfg, load_models_async=False, start_workers=False)
+        try:
+            self.assertEqual(eng.config.framing_offset_x_ratio, 0.0)
+            self.assertEqual(eng.config.framing_offset_y_ratio, 0.0)
+            self.assertFalse(eng.config.orbit_auto_lead_framing)
+            self.assertLessEqual(eng.pd.deadzone_x_px, 6.0)
+        finally:
+            eng.shutdown()
+
+    def test_follow_center_lock_for_person_and_vehicle(self) -> None:
+        from core.vision_tracker import Detection
+
+        for cls_id, label in ((0, "person"), (2, "car")):
+            eng = FlightEngine(AppConfig(), load_models_async=False, start_workers=False)
+            try:
+                eng.pd.set_mode("FOLLOW")
+                det_rb = Detection(
+                    track_id=1,
+                    cls_id=cls_id,
+                    label=label,
+                    conf=0.9,
+                    x1=760.0,
+                    y1=420.0,
+                    x2=840.0,
+                    y2=540.0,
+                )
+                self.assertAlmostEqual(det_rb.cx, 800.0)
+                self.assertAlmostEqual(det_rb.cy, 480.0)
+                out_rb = eng.pd.compute(
+                    target_cx=det_rb.cx,
+                    current_area=det_rb.area,
+                    target_area=det_rb.area,
+                    frame_width=1280,
+                    joy_cx=1000.0,
+                    joy_cy=500.0,
+                    dt=0.03,
+                    left_joy_cx=280.0,
+                    left_joy_cy=500.0,
+                    target_cy=det_rb.cy,
+                    frame_height=720,
+                )
+                self.assertGreater(out_rb.err_x, 0.0)
+                self.assertGreater(out_rb.err_y, 0.0)
+                self.assertGreater(out_rb.roll_offset, 0.0)
+                self.assertGreater(out_rb.yaw_offset, 0.0)
+                self.assertIsNotNone(out_rb.left_touch_y)
+                self.assertGreater(out_rb.left_touch_y, 500)
+
+                eng.pd.reset()
+                det_lt = Detection(
+                    track_id=1,
+                    cls_id=cls_id,
+                    label=label,
+                    conf=0.9,
+                    x1=440.0,
+                    y1=180.0,
+                    x2=520.0,
+                    y2=300.0,
+                )
+                out_lt = eng.pd.compute(
+                    target_cx=det_lt.cx,
+                    current_area=det_lt.area,
+                    target_area=det_lt.area,
+                    frame_width=1280,
+                    joy_cx=1000.0,
+                    joy_cy=500.0,
+                    dt=0.03,
+                    left_joy_cx=280.0,
+                    left_joy_cy=500.0,
+                    target_cy=det_lt.cy,
+                    frame_height=720,
+                )
+                self.assertLess(out_lt.err_x, 0.0)
+                self.assertLess(out_lt.err_y, 0.0)
+                self.assertLess(out_lt.roll_offset, 0.0)
+                self.assertLess(out_lt.yaw_offset, 0.0)
+                self.assertIsNotNone(out_lt.left_touch_y)
+                self.assertLess(out_lt.left_touch_y, 500)
+            finally:
+                eng.shutdown()
+
+    def test_circle_center_lock_and_yaw_feedforward(self) -> None:
+        from core.vision_tracker import Detection
+
+        for cls_id, label in ((0, "person"), (2, "car")):
+            eng = FlightEngine(AppConfig(), load_models_async=False, start_workers=False)
+            try:
+                eng.pd.set_mode("CIRCLE")
+                eng.pd.orbit_direction = 1
+                eng.pd.orbit_speed_pct = 0.35
+                # Target centered: feedforward yaw must counter right orbit (< 0)
+                out_center = None
+                for _ in range(15):
+                    out_center = eng.pd.compute(
+                        target_cx=640.0,
+                        current_area=9600.0,
+                        target_area=9600.0,
+                        frame_width=1280,
+                        joy_cx=1000.0,
+                        joy_cy=500.0,
+                        dt=0.03,
+                        left_joy_cx=280.0,
+                        left_joy_cy=500.0,
+                        target_cy=360.0,
+                        frame_height=720,
+                    )
+                assert out_center is not None
+                self.assertEqual(out_center.err_x, 0.0)
+                self.assertEqual(out_center.err_y, 0.0)
+                self.assertGreater(out_center.roll_offset, 0.0)
+                self.assertLess(out_center.yaw_offset, 0.0)
+
+                # Target drifts right & down: PD adds positive yaw correction and downward throttle
+                det = Detection(
+                    track_id=2,
+                    cls_id=cls_id,
+                    label=label,
+                    conf=0.92,
+                    x1=820.0,
+                    y1=450.0,
+                    x2=900.0,
+                    y2=550.0,
+                )
+                out_drift = eng.pd.compute(
+                    target_cx=det.cx,
+                    current_area=det.area,
+                    target_area=det.area,
+                    frame_width=1280,
+                    joy_cx=1000.0,
+                    joy_cy=500.0,
+                    dt=0.03,
+                    left_joy_cx=280.0,
+                    left_joy_cy=500.0,
+                    target_cy=det.cy,
+                    frame_height=720,
+                )
+                self.assertGreater(out_drift.err_x, 0.0)
+                self.assertGreater(out_drift.err_y, 0.0)
+                self.assertGreater(out_drift.p_yaw, 0.0)
+                self.assertIsNotNone(out_drift.left_touch_y)
+                self.assertGreater(out_drift.left_touch_y, 500)
+            finally:
+                eng.shutdown()
+
+    def test_rth_and_pilot_profile_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _adb, tr, _src, _iw, _hw = _make_engine(tmp)
+            tr.pilot_profile = None  # type: ignore[attr-defined]
+            tr.set_pilot_capture_mode = lambda active: None  # type: ignore[attr-defined]
+            tr.capture_pilot_profile = lambda: (None, "Aday yok")  # type: ignore[attr-defined]
+            tr.clear_pilot_profile = lambda: None  # type: ignore[attr-defined]
+            tr.get_active_pilot_candidate = lambda fw, fh, dets: None  # type: ignore[attr-defined]
+            tr.set_active_model_mode = lambda mode: None  # type: ignore[attr-defined]
+            acks: List[CommandAck] = []
+            eng.add_ack_listener(acks.append)
+            try:
+                eng.step_tick()
+                # 1. RTH blocked when rth_enabled is False
+                eng.enqueue_command(Command(1, "set_rth_enabled", {"enabled": False}))
+                eng.enqueue_command(Command(2, "toggle_rth", {}))
+                eng.step_tick()
+                self.assertEqual(acks[-1].cmd_id, 2)
+                self.assertFalse(acks[-1].ok)
+                self.assertEqual(acks[-1].reason, "rth_blocked")
+
+                # 2. Enable RTH + calibrate joysticks + start RTH
+                eng.enqueue_command(Command(3, "set_rth_enabled", {"enabled": True}))
+                eng.enqueue_command(Command(4, "calibrate_side", {"side": "LEFT"}))
+                eng.enqueue_command(Command(5, "canvas_click", {"fx": 280.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(6, "calibrate_side", {"side": "RIGHT"}))
+                eng.enqueue_command(Command(7, "canvas_click", {"fx": 1000.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(8, "toggle_rth", {}))
+                eng.step_tick()
+                self.assertEqual(acks[-1].cmd_id, 8)
+                self.assertTrue(acks[-1].ok)
+                snap = eng.get_state_snapshot()
+                self.assertTrue(snap["rth"]["enabled"])
+                self.assertTrue(snap["rth"]["active"])
+                self.assertIn(snap["rth"]["state"], ("CLIMB_SAFE", "STEP_SCAN"))
+                self.assertEqual(eng._loop_error_count, 0)
+
+                # 3. Cancel RTH cleanly
+                eng.enqueue_command(Command(9, "toggle_rth", {}))
+                eng.step_tick()
+                snap2 = eng.get_state_snapshot()
+                self.assertFalse(snap2["rth"]["active"])
+                self.assertEqual(snap2["rth"]["stop_reason"], "USER_CANCEL")
+
+                # 4. Pilot capture mode & save/reset commands
+                eng.enqueue_command(Command(10, "set_pilot_capture_mode", {"active": True}))
+                eng.step_tick()
+                self.assertTrue(eng.get_state_snapshot()["rth"]["pilot_capture_mode"])
+                eng.enqueue_command(Command(11, "pilot_save", {}))
+                eng.step_tick()
+                self.assertFalse(acks[-1].ok)
+                eng.enqueue_command(Command(12, "pilot_reset", {}))
+                eng.step_tick()
+                self.assertTrue(acks[-1].ok)
+            finally:
+                eng.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

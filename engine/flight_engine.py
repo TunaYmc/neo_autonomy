@@ -27,6 +27,7 @@ from core.desktop_workers import CaptureWorker, HealthPollWorker, InferenceWorke
 from core.dualsense_guard import DualSenseGuard
 from core.health_guard import Alert, HealthGuard
 from core.pd_controller import PDController, PDOutput
+from core.rth_controller import RTHController, RTHStepOutput
 from core.scrcpy_manager import ScrcpyManager
 from core.vision_tracker import TrackResult, VisionTracker
 from engine.commands import Command, CommandAck, CommandQueue
@@ -76,6 +77,7 @@ class FlightEngine:
         dualsense: Optional[DualSenseGuard] = None,
         health: Optional[HealthGuard] = None,
         blackbox: Optional[BlackBoxRecorder] = None,
+        rth: Optional[RTHController] = None,
         frame_source: Optional[FrameSource] = None,
         demo_source: Optional[DemoVideoSource] = None,
         capture_worker: Optional[CaptureWorker] = None,
@@ -109,6 +111,7 @@ class FlightEngine:
         )
         self.health = health or HealthGuard(self.config)
         self.blackbox = blackbox or BlackBoxRecorder(self.config)
+        self.rth = rth or RTHController(self.config)
 
         self.capture_worker = capture_worker or CaptureWorker(
             self.scrcpy, target_fps=self.config.target_fps
@@ -158,11 +161,21 @@ class FlightEngine:
         self._prev_cmd_tuple: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._was_coasting: bool = False
         self._yaw_search_active: bool = False
+        self._apply_center_lock_tuning()
         self._yaw_search_start_ts: float = 0.0
         self._yaw_search_dir: int = 1
         self._last_err_x_sign: int = 1
         self._model_load_error: Optional[str] = None
         self._rth_enabled: bool = bool(self.config.rth_enabled)
+        self._rth_active: bool = False
+        self._rth_last_inf_ts: float = 0.0
+        self._rth_last_seq: int = 0
+        self._rth_fps: float = 0.0
+        self._rth_last_corr: float = 0.0
+        self._rth_last_stop_reason: str = ""
+        self._rth_last_output: Optional[RTHStepOutput] = None
+        self._pilot_capture_mode: bool = False
+        self._pilot_candidate_bbox: Optional[Tuple[float, float, float, float]] = None
         self._blackbox_bookmark_count: int = 0
 
         self._critical_overlay: str = ""
@@ -228,7 +241,7 @@ class FlightEngine:
 
     @property
     def _autonomy_active(self) -> bool:
-        return self._is_tracking
+        return self._is_tracking or self._rth_active
 
     def start_watchdog(self) -> None:
         if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
@@ -633,18 +646,35 @@ class FlightEngine:
         lx, ly, rx, ry, ds_active = self.dualsense.poll()
         self._last_ds_sticks = (lx, ly, rx, ry, ds_active)
         if self.dualsense.consume_estop_event():
-            self.emergency_stop()
+            if self._rth_active:
+                self._stop_rth("USER_CANCEL", emergency=False)
+            else:
+                self.emergency_stop()
+            self._publish_snapshot()
+            return
+        if hasattr(self.dualsense, "consume_rth_hold_event") and self.dualsense.consume_rth_hold_event():
+            if self._rth_active:
+                self._stop_rth("USER_CANCEL", emergency=True)
+            else:
+                self._try_start_rth(notify_if_blocked=True)
             self._publish_snapshot()
             return
         if self.dualsense.consume_disconnect_event() and self._autonomy_active:
-            self._on_dualsense_disconnected()
+            if self._rth_active:
+                self._stop_rth("GAMEPAD_DISCONNECT", emergency=True)
+            else:
+                self._on_dualsense_disconnected()
             self._publish_snapshot()
             return
         if self.dualsense.consume_override_event():
-            self._on_dualsense_override()
+            if self._rth_active:
+                self._on_rth_stick_override()
+            else:
+                self._on_dualsense_override()
         if self.dualsense.consume_bookmark_event():
             self._trigger_manual_bookmark("DualSense Ucgen tusu")
-        # RTH / pilot events are out of scope in Web UI
+        if hasattr(self.dualsense, "consume_pilot_save_event") and self.dualsense.consume_pilot_save_event():
+            self._on_pilot_save_requested()
 
         # (2) Frame acquisition & freeze check (PORT: MainWindow._on_frame_tick)
         demo_mode = self.demo_source.is_demo_mode
@@ -795,6 +825,8 @@ class FlightEngine:
                                 user_lx=lx,
                                 user_ly=ly,
                                 speed_scale=taper_scale,
+                                target_cy=track_res.smooth_cy,
+                                frame_height=fh,
                             )
                         else:
                             pd_out = PDOutput(
@@ -817,6 +849,15 @@ class FlightEngine:
                             track_res.smooth_cx
                             if track_res.smooth_cx is not None
                             else track_res.locked_target.cx  # type: ignore[union-attr]
+                        )
+                        target_cy = (
+                            track_res.smooth_cy
+                            if track_res.smooth_cy is not None
+                            else (
+                                track_res.locked_target.cy
+                                if track_res.locked_target is not None
+                                else None
+                            )
                         )
                         target_area_now = (
                             track_res.smooth_area
@@ -861,6 +902,8 @@ class FlightEngine:
                                 current_height=target_height_now,
                                 target_height=self.tracker.target_height,
                                 speed_scale=speed_scale,
+                                target_cy=target_cy,
+                                frame_height=fh,
                             )
                             if abs(pd_out.err_x) > 1e-4:
                                 self._last_err_x_sign = 1 if pd_out.err_x >= 0.0 else -1
@@ -950,6 +993,140 @@ class FlightEngine:
                                     else res_single
                                 )
                         adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
+            elif (
+                self._rth_active
+                and not inference_stale
+                and self._joystick_center is not None
+                and self._left_joystick_center is not None
+            ):
+                if fh > fw:
+                    self._stop_rth("ORIENTATION_PORTRAIT", emergency=True)
+                else:
+                    prev_rth_inf_ts = self._rth_last_inf_ts
+                    if track_res.seq != self._rth_last_seq:
+                        if (
+                            self._rth_last_inf_ts > 0.0
+                            and track_res.frame_ts > self._rth_last_inf_ts
+                        ):
+                            inst_rth_fps = 1.0 / max(
+                                1e-3, track_res.frame_ts - self._rth_last_inf_ts
+                            )
+                            self._rth_fps = (
+                                inst_rth_fps
+                                if self._rth_fps == 0.0
+                                else (0.7 * self._rth_fps + 0.3 * inst_rth_fps)
+                            )
+                        self._rth_last_seq = track_res.seq
+                        self._rth_last_inf_ts = track_res.frame_ts
+
+                    inf_dt = (
+                        max(0.01, min(0.25, track_res.frame_ts - prev_rth_inf_ts))
+                        if (
+                            prev_rth_inf_ts > 0.0
+                            and track_res.frame_ts > prev_rth_inf_ts
+                        )
+                        else dt
+                    )
+                    rth_out = self.rth.step(frame, track_res.detections, dt=inf_dt)
+                    self._rth_last_output = rth_out
+                    self._rth_last_corr = rth_out.matched_corr
+                    if rth_out.reject_reason == "AMBIGUOUS_CANDIDATE":
+                        alert = Alert(
+                            "warning",
+                            "Birden fazla aday",
+                            "Pilot doğrulanamıyor; kontrolü devralmaya hazır olun.",
+                        )
+                        self._latest_alert = alert
+                    elif (
+                        rth_out.state == "VISUAL_APPROACH"
+                        and rth_out.matched_det is None
+                    ):
+                        alert = Alert(
+                            "warning",
+                            "Pilot kayboldu",
+                            "Yaklaşma durduruldu; pilot yeniden aranıyor.",
+                        )
+                        self._latest_alert = alert
+
+                    if rth_out.finished:
+                        is_ok = rth_out.stop_reason in ("PILOT_FOUND", "PILOT_REACHED")
+                        self._stop_rth(rth_out.stop_reason, emergency=not is_ok)
+                    else:
+                        jcx, jcy = self._joystick_center
+                        ljcx, ljcy = self._left_joystick_center
+                        if (
+                            rth_out.state == "VISUAL_APPROACH"
+                            and rth_out.matched_det is None
+                        ):
+                            self.pd.reset()
+                            if not demo_mode and not self._release_touch_or_alarm(
+                                emergency=True
+                            ):
+                                self._stop_rth("COMMAND_FAILED", emergency=True)
+                            continue_rth = False
+                        else:
+                            continue_rth = True
+
+                        if not continue_rth:
+                            pass
+                        elif (
+                            rth_out.state == "VISUAL_APPROACH"
+                            and rth_out.matched_det is not None
+                        ):
+                            pd_out = self.pd.compute_approach_step(
+                                target_cx=rth_out.matched_det.cx,
+                                frame_width=fw,
+                                pitch_pct=rth_out.pitch_pct,
+                                dt=inf_dt,
+                                joy_cx=jcx,
+                                joy_cy=jcy,
+                                left_joy_cx=ljcx,
+                                left_joy_cy=ljcy,
+                            )
+                        else:
+                            pd_out = self.pd.apply_open_loop_slew(
+                                rth_out.roll_pct,
+                                rth_out.pitch_pct,
+                                rth_out.yaw_pct,
+                                rth_out.throttle_pct,
+                                inf_dt,
+                                jcx,
+                                jcy,
+                                ljcx,
+                                ljcy,
+                            )
+
+                        if continue_rth and not demo_mode and self._rth_active and pd_out is not None:
+                            right_xy = self._clamp_frame_touch(
+                                pd_out.touch_x, pd_out.touch_y, fw, fh
+                            )
+                            adb_right_xy = right_xy
+                            adb_t0 = time.perf_counter()
+                            if (
+                                pd_out.left_touch_x is not None
+                                and pd_out.left_touch_y is not None
+                            ):
+                                left_xy = self._clamp_frame_touch(
+                                    pd_out.left_touch_x, pd_out.left_touch_y, fw, fh
+                                )
+                                adb_left_xy = left_xy
+                                adb_packet_sent = bool(
+                                    self.adb.send_dual_touch(
+                                        left_xy, right_xy, fw, fh, autonomous=True
+                                    )
+                                )
+                            else:
+                                res_single = self.adb.send_touch_move(
+                                    right_xy[0], right_xy[1], fw, fh, autonomous=True
+                                )
+                                adb_packet_sent = bool(
+                                    res_single[0]
+                                    if isinstance(res_single, tuple)
+                                    else res_single
+                                )
+                            adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
+                            if not adb_packet_sent:
+                                self._stop_rth("COMMAND_FAILED", emergency=True)
             elif self._autonomy_active:
                 self._release_touch_or_alarm()
 
@@ -1053,8 +1230,30 @@ class FlightEngine:
                     dynamic_conf_thresh=track_res.dynamic_conf_thresh,
                     coast_taper=track_res.coast_taper,
                     search_yaw_active=self._yaw_search_active,
+                    rth_state=self.rth.state if self._rth_active else "",
+                    rth_scan_step=int(self.rth.scan_step) if self._rth_active else 0,
+                    rth_fps=self._rth_fps if self._rth_active else 0.0,
+                    pilot_hist_corr=self._rth_last_corr,
+                    rth_stop_reason=self._rth_last_stop_reason,
                 )
                 self.blackbox.submit_sample(bb_sample, small_frame)
+
+            if self._pilot_capture_mode:
+                pilot_cand = self.tracker.get_active_pilot_candidate(
+                    fw, fh, track_res.detections
+                )
+                self._pilot_candidate_bbox = (
+                    (
+                        float(pilot_cand.x1),
+                        float(pilot_cand.y1),
+                        float(pilot_cand.x2),
+                        float(pilot_cand.y2),
+                    )
+                    if pilot_cand is not None
+                    else None
+                )
+            else:
+                self._pilot_candidate_bbox = None
 
             inst_fps = 1.0 / dt
             self._fps_smooth = (
@@ -1066,7 +1265,10 @@ class FlightEngine:
             if self._autonomy_active:
                 freeze_alert = self.health.check_frame_freeze(is_flying=True)
                 if freeze_alert is not None:
-                    self._on_freeze_alert(freeze_alert)
+                    if self._rth_active:
+                        self._stop_rth("FRAME_FREEZE", emergency=True)
+                    else:
+                        self._on_freeze_alert(freeze_alert)
             else:
                 self.health.mark_frame_received()
 
@@ -1098,10 +1300,18 @@ class FlightEngine:
         _lx, _ly, _rx, _ry, ds_active = self._last_ds_sticks
 
         if self._autonomy_active and alert.severity == "critical":
-            rel_ok = self._set_tracking(False)
-            if rel_ok:
-                self._critical_overlay = alert.instruction
-                self._latest_alert = alert
+            if self._rth_active:
+                reason = (
+                    "PHONE_BATTERY_LOW"
+                    if "Telefon Bataryası" in alert.title
+                    else "HEALTH_CRITICAL"
+                )
+                self._stop_rth(reason, emergency=True)
+            else:
+                rel_ok = self._set_tracking(False)
+                if rel_ok:
+                    self._critical_overlay = alert.instruction
+                    self._latest_alert = alert
                 self._emit_event(
                     "critical", {"title": alert.title, "instruction": alert.instruction}
                 )
@@ -1208,6 +1418,38 @@ class FlightEngine:
             if not self.blackbox.is_active:
                 return CommandAck(cmd.cmd_id, False, "blackbox_inactive")
             self._trigger_manual_bookmark("Web Arayuz (G)")
+            return CommandAck(cmd.cmd_id, True, "ok")
+        if name == "set_rth_enabled":
+            enabled = bool(args.get("enabled", False))
+            self._rth_enabled = enabled
+            self.config.rth_enabled = enabled
+            self._save_calibration_profile()
+            return CommandAck(cmd.cmd_id, True, "ok", {"rth_enabled": enabled})
+        if name == "toggle_rth":
+            if self._rth_active:
+                self._stop_rth("USER_CANCEL", emergency=True)
+                return CommandAck(cmd.cmd_id, True, "ok", {"rth_active": False})
+            ok = self._try_start_rth(notify_if_blocked=True)
+            return CommandAck(
+                cmd.cmd_id,
+                ok,
+                "ok" if ok else "rth_blocked",
+                {"rth_active": self._rth_active},
+            )
+        if name == "set_pilot_capture_mode":
+            active = bool(args.get("active", False))
+            self._on_pilot_capture_mode_changed(active)
+            return CommandAck(cmd.cmd_id, True, "ok", {"pilot_capture_mode": active})
+        if name == "pilot_save":
+            ok, err_msg = self._on_pilot_save_requested()
+            return CommandAck(
+                cmd.cmd_id,
+                ok,
+                "ok" if ok else "pilot_save_failed",
+                {"error": err_msg} if err_msg else {},
+            )
+        if name == "pilot_reset":
+            self._on_pilot_reset_requested()
             return CommandAck(cmd.cmd_id, True, "ok")
         if name == "shutdown":
             self._shutdown_requested = True
@@ -1411,6 +1653,10 @@ class FlightEngine:
                 self._set_step(3)
             return CommandAck(cmd_id, True, "ok", {"calibrated": "RIGHT"})
 
+        if self._pilot_capture_mode:
+            self.tracker.select_pilot_candidate_at(fx, fy, fw, fh)
+            return CommandAck(cmd_id, True, "ok", {"pilot_candidate_selected": True})
+
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_target_at(fx, fy)
             if chosen is not None:
@@ -1439,6 +1685,12 @@ class FlightEngine:
             return CommandAck(cmd_id, False, "portrait_rejected")
         if abs(x2 - x1) < 20.0 or abs(y2 - y1) < 20.0:
             return CommandAck(cmd_id, False, "roi_too_small")
+
+        if self._pilot_capture_mode:
+            self.tracker.select_pilot_candidate_at(
+                (x1 + x2) * 0.5, (y1 + y2) * 0.5, fw, fh
+            )
+            return CommandAck(cmd_id, True, "ok", {"pilot_candidate_selected": True})
 
         if self._step in (3, 4) and self._flight_mode != "MANUAL":
             chosen = self.tracker.select_roi(x1, y1, x2, y2)
@@ -1517,11 +1769,18 @@ class FlightEngine:
         ):
             self._set_step(2)
 
+    def _apply_center_lock_tuning(self) -> None:
+        """Enforce exact (0.50, 0.50) center setpoint and tight deadband for active tracking."""
+        self.config.framing_offset_x_ratio = 0.0
+        self.config.framing_offset_y_ratio = 0.0
+        self.config.orbit_auto_lead_framing = False
+        self.pd.deadzone_x_px = min(float(self.config.deadzone_x_px), 6.0)
+
     def _on_flight_profile_changed(self, profile: str, save: bool = True) -> None:
         """PORT: MainWindow._on_flight_profile_changed"""
         presets = {
             "CINEMATIC": (0.95, 0.90, 0.70, 1.15, 180.0, 0.20, 0.10, 0.65, 0.70),
-            "BALANCED": (1.25, 1.20, 0.55, 1.00, 220.0, 0.25, 0.12, 0.80, 1.00),
+            "BALANCED": (1.40, 1.35, 0.45, 1.08, 220.0, 0.30, 0.14, 0.90, 1.10),
             "DYNAMIC": (1.60, 1.55, 0.25, 0.85, 270.0, 0.45, 0.25, 1.40, 1.60),
         }
         kp_r, kp_y, expo, kd_s, kp_p, a_pos, a_area, slew, jerk_s = presets.get(
@@ -1570,7 +1829,7 @@ class FlightEngine:
                 setattr(self.config, key, val)
 
         self._rth_enabled = bool(self.config.rth_enabled)
-        self.pd.deadzone_x_px = float(self.config.deadzone_x_px)
+        self.pd.deadzone_x_px = min(float(self.config.deadzone_x_px), 6.0)
         self.pd.deadzone_area_ratio = float(self.config.deadzone_area_ratio)
         limit_pct = int(round(self.config.safe_mode_speed_limit * 100))
         if self._safe_mode_enabled:
@@ -1653,9 +1912,22 @@ class FlightEngine:
                 continue
             elapsed = time.monotonic() - self._heartbeat_ts
             if elapsed > self.config.ui_watchdog_timeout_sec:
+                was_rth = self._rth_active
                 self._is_tracking = False
+                self._rth_active = False
                 ok = self.adb.release_touch(emergency=True)
-                if ok:
+                if was_rth:
+                    title = (
+                        "RTH Başarısız/İptal"
+                        if ok
+                        else "Sanal Joystick Bırakılamadı! Kontrolü Devralın"
+                    )
+                    instr = (
+                        "RTH Başarısız/İptal — Dron Havada Sabit, Kontrolü Devralın"
+                        if ok
+                        else "Sanal joystick bırakma komutu başarısız oldu!"
+                    )
+                elif ok:
                     title = "UI Donması Algılandı (Watchdog)"
                     instr = f"Arayüz {elapsed:.2f} sn yanıt vermedi. Güvenlik için joystick bırakıldı."
                 else:
@@ -1828,6 +2100,9 @@ class FlightEngine:
 
     def emergency_stop(self) -> None:
         """PORT: MainWindow.emergency_stop"""
+        if self._rth_active:
+            self._stop_rth("USER_CANCEL", emergency=True)
+            return
         self._yaw_search_active = False
         self.tracker.set_yaw_search_active(False)
         rel_ok = self._set_tracking(False, emergency=True)
@@ -1841,6 +2116,163 @@ class FlightEngine:
             self._emit_event(
                 "alert", {"title": alert.title, "instruction": alert.instruction}
             )
+
+    def _on_pilot_capture_mode_changed(self, active: bool) -> None:
+        self._pilot_capture_mode = bool(active)
+        self.tracker.set_pilot_capture_mode(self._pilot_capture_mode)
+        if not self._pilot_capture_mode:
+            self._pilot_candidate_bbox = None
+
+    def _on_pilot_save_requested(self) -> Tuple[bool, Optional[str]]:
+        prof, err_msg = self.tracker.capture_pilot_profile()
+        if prof is None:
+            msg = err_msg or "Uygun pilot adayı seçilemedi."
+            alert = Alert(
+                severity="warning",
+                title="Pilot Kaydedilemedi",
+                instruction=msg,
+            )
+            self._latest_alert = alert
+            self._emit_event("alert", {"title": alert.title, "instruction": msg})
+            return (False, msg)
+        self._pilot_capture_mode = False
+        self._pilot_candidate_bbox = None
+        self.tracker.set_pilot_capture_mode(False)
+        alert = Alert(
+            severity="ok",
+            title="HOME LOCKED",
+            instruction="Pilot profili belleğe kaydedildi.",
+        )
+        self._latest_alert = alert
+        self._emit_event("toast", {"title": alert.title, "instruction": alert.instruction})
+        return (True, None)
+
+    def _on_pilot_reset_requested(self) -> None:
+        self.tracker.clear_pilot_profile()
+        self._pilot_candidate_bbox = None
+
+    def _try_start_rth(self, notify_if_blocked: bool = False) -> bool:
+        """PORT: MainWindow._try_start_rth"""
+        prof = self.tracker.pilot_profile
+        missing_reason = ""
+        if not self._rth_enabled:
+            missing_reason = "Önce 'Hibrit RTH Aktif' anahtarını açın."
+        elif not self.tracker.models_ready:
+            missing_reason = "AI modelleri henüz yükleniyor, birkaç saniye bekleyin."
+        elif not self.demo_source.is_demo_mode and self._joystick_center is None:
+            missing_reason = "Sağ joystick merkezini kalibre edin."
+        elif not self.demo_source.is_demo_mode and self._left_joystick_center is None:
+            missing_reason = "Sol joystick merkezini kalibre edin."
+
+        if missing_reason:
+            if notify_if_blocked:
+                alert = Alert(
+                    severity="warning",
+                    title="RTH Başlatılamadı",
+                    instruction=missing_reason,
+                )
+                self._latest_alert = alert
+                self._emit_event(
+                    "alert", {"title": alert.title, "instruction": alert.instruction}
+                )
+            return False
+
+        self._wait_blackbox_stop()
+        self._is_tracking = False
+        self._yaw_search_active = False
+        self._was_coasting = False
+        self.tracker.set_yaw_search_active(False)
+        self.tracker.set_ego_motion_px(0.0)
+        self.tracker.clear_target()
+        self.adb.clear_estop_latch()
+        self.tracker.set_active_model_mode("pose")
+        self.inference_worker.clear_latest_result()
+        self._heartbeat_ts = time.monotonic()
+        self._rth_active = True
+        self._rth_last_inf_ts = 0.0
+        self._rth_last_seq = 0
+        self._rth_fps = 0.0
+        self._rth_last_corr = 0.0
+        self._rth_last_stop_reason = ""
+        self._rth_last_output = None
+        self.dualsense.set_autonomous_active(True)
+        self.health.mark_frame_received()
+        self.pd.reset()
+        self._prev_cmd_tuple = (0.0, 0.0, 0.0)
+        if not self.blackbox.is_active:
+            self.blackbox.start_session(
+                {
+                    "profile": self._flight_profile,
+                    "flight_mode": "RTH",
+                    "demo_mode": self.demo_source.is_demo_mode,
+                    "speed_limit_pct": self.pd.speed_limit_pct,
+                }
+            )
+        safe_mode_active = self.pd.speed_limit_pct <= (
+            self.config.safe_mode_speed_limit + 1e-6
+        )
+        self.rth.start(prof, safe_mode_active=safe_mode_active)
+        self._critical_overlay = ""
+        self._emit_event("mode", {"rth_active": True, "tracking_active": False})
+        return True
+
+    def _stop_rth(self, stop_reason: str, emergency: bool) -> bool:
+        """PORT: MainWindow._stop_rth"""
+        self._rth_last_stop_reason = stop_reason
+        if self.rth.is_active:
+            self.rth.cancel(stop_reason, is_emergency=emergency)
+        rel_ok = self._release_touch_or_alarm(emergency=emergency)
+        self._rth_active = False
+        self._rth_last_output = None
+        self.dualsense.set_autonomous_active(False)
+        self.tracker.set_active_model_mode("det")
+        self.inference_worker.clear_latest_result()
+        self.tracker.clear_target()
+        if self._step == 4:
+            self._set_step(3)
+        self._stop_blackbox_async()
+        if stop_reason in ("PILOT_FOUND", "PILOT_REACHED"):
+            if rel_ok:
+                alert = Alert(
+                    severity="ok",
+                    title="Pilot Bulundu",
+                    instruction="Pilot onaylandı; otonom kontrol komutları bırakıldı.",
+                )
+                self._latest_alert = alert
+                self._emit_event(
+                    "toast", {"title": alert.title, "instruction": alert.instruction}
+                )
+        elif rel_ok:
+            reasons = {
+                "COMMAND_FAILED": "Kontrol komutu iletilemedi.",
+                "TARGET_LOST_DURING_APPROACH": "Yaklaşma sırasında pilot kayboldu veya eşleşme belirsizleşti.",
+                "SCAN_NOT_FOUND": "Tarama tamamlandı, pilot bulunamadı.",
+                "TIMEOUT": "RTH süresi doldu.",
+                "FRAME_FREEZE": "Görüntü dondu.",
+                "GAMEPAD_DISCONNECT": "Kumanda bağlantısı kesildi.",
+                "STICK_OVERRIDE": "Kumanda müdahalesi algılandı.",
+                "USER_CANCEL": "RTH iptal edildi.",
+                "ORIENTATION_PORTRAIT": "Telefon ekranı dikey konumda.",
+            }
+            msg = reasons.get(stop_reason, "RTH durduruldu.") + " Kontrolü devralın."
+            self._critical_overlay = msg
+            alert = Alert(severity="critical", title="RTH durduruldu", instruction=msg)
+            self._latest_alert = alert
+            self._emit_event(
+                "critical", {"title": alert.title, "instruction": alert.instruction}
+            )
+        self._emit_event("mode", {"rth_active": False})
+        return rel_ok
+
+    def _on_rth_stick_override(self) -> None:
+        if self._rth_active:
+            if self.blackbox.is_active:
+                self.blackbox.trigger_incident(
+                    "PILOT_OVERRIDE", "RTH sag cubuk mudahalesi"
+                )
+            self._stop_rth("STICK_OVERRIDE", emergency=True)
+            self._flight_mode = "MANUAL"
+            self._emit_event("mode", {"flight_mode": "MANUAL"})
 
     def _publish_snapshot(self) -> None:
         (phone_ok, ds_ok, is_demo, landscape_ok, compute_dev, dual_touch), _ = (
@@ -1943,6 +2375,38 @@ class FlightEngine:
                 key_toggle_tracking=self.config.key_toggle_tracking,
                 key_emergency_stop=self.config.key_emergency_stop,
                 key_blackbox_bookmark=self.config.key_blackbox_bookmark,
+                key_rth_toggle=self.config.key_rth_toggle,
+                rth_enabled=self._rth_enabled,
+                rth_active=self._rth_active,
+                rth_ready=bool(
+                    self._rth_active
+                    or (
+                        self._rth_enabled
+                        and self.tracker.models_ready
+                        and (is_demo or self._joystick_center is not None)
+                    )
+                ),
+                rth_state=self.rth.state if self._rth_active else "",
+                rth_scan_step=int(self.rth.scan_step) if self._rth_active else 0,
+                rth_total_steps=max(1, int(self.config.rth_step_scan_steps)),
+                rth_stop_reason=self._rth_last_stop_reason,
+                rth_matched_corr=self._rth_last_corr,
+                rth_matched_track_id=(
+                    int(self._rth_last_output.matched_det.track_id)
+                    if (
+                        self._rth_last_output is not None
+                        and self._rth_last_output.matched_det is not None
+                    )
+                    else None
+                ),
+                pilot_capture_mode=self._pilot_capture_mode,
+                pilot_locked=getattr(self.tracker, "pilot_profile", None) is not None,
+                pilot_colors=(
+                    getattr(self.tracker, "pilot_profile").color_distribution
+                    if getattr(self.tracker, "pilot_profile", None) is not None
+                    else ()
+                ),
+                pilot_candidate_bbox=self._pilot_candidate_bbox,
             )
 
     def shutdown(self) -> None:

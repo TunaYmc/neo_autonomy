@@ -203,7 +203,8 @@ class TestWebServer(unittest.TestCase):
             self.assertEqual(r.status, 200)
             data = json.loads(r.read().decode())
             keys = {item["key"] for item in data["schema"]}
-            self.assertNotIn("rth_enabled", keys)
+            self.assertIn("rth_enabled", keys)
+            self.assertIn("key_rth_toggle", keys)
 
     def test_ws_security_single_controller_ratelimit_size_and_disconnect_hover(self) -> None:
         import websockets
@@ -298,6 +299,16 @@ class TestWebServer(unittest.TestCase):
             self.assertEqual(int(acquired.read_text()), os.getpid())
             release_process_lock(acquired)
             self.assertFalse(lock_p.exists())
+
+    def test_settings_schema_includes_rth_tab(self) -> None:
+        from engine.settings_schema import SETTINGS_SCHEMA
+
+        visible = [item for item in SETTINGS_SCHEMA if not item.get("hidden", False)]
+        tabs = {item["tab"] for item in visible}
+        keys = {item["key"] for item in visible}
+        self.assertIn("Hibrit RTH", tabs)
+        self.assertIn("rth_enabled", keys)
+        self.assertIn("key_rth_toggle", keys)
 
 
 if __name__ == "__main__":

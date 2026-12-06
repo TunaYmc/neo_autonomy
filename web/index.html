@@ -17,7 +17,7 @@
       <span id="connBadge" class="badge badge-warn">Yeniden bağlanıyor</span>
       <span id="staleBadge" class="badge badge-warn" hidden>Kare Bayat</span>
     </div>
-    <div class="topbar-metrics mono">
+    <div class="topbar-metrics mono tabular-nums">
       <span id="topFps">0.0 FPS</span>
       <span class="sep">•</span>
       <span>Algılama: <strong id="topInfMs">0 ms</strong></span>
@@ -28,10 +28,22 @@
     </div>
     <div class="topbar-actions">
       <input id="demoFileInput" type="file" accept=".mp4,.mov,.avi,.png,.jpg,.jpeg,.webp,.bmp" hidden />
-      <button id="btnDemo" type="button" class="btn">Demo Video / Görsel</button>
-      <button id="btnSettings" type="button" class="btn">Ayarlar</button>
-      <button id="btnDiag" type="button" class="btn">Tanılama</button>
-      <button id="btnShutdown" type="button" class="btn btn-danger-outline">Kapat</button>
+      <button id="btnDemo" type="button" class="btn btn-icon">
+        <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="3" width="9.5" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M11 6.5L14.5 4.5V11.5L11 9.5V6.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        <span>Demo Video / Görsel</span>
+      </button>
+      <button id="btnSettings" type="button" class="btn btn-icon">
+        <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8V3.2M8 12.8V14.2M1.8 8H3.2M12.8 8H14.2M3.6 3.6L4.6 4.6M11.4 11.4L12.4 12.4M12.4 3.6L11.4 4.6M4.6 11.4L3.6 12.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <span>Ayarlar</span>
+      </button>
+      <button id="btnDiag" type="button" class="btn btn-icon">
+        <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 8.5H4.8L6.5 4.2L9.2 11.8L11.1 7.5H14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Tanılama</span>
+      </button>
+      <button id="btnShutdown" type="button" class="btn btn-danger-outline btn-icon">
+        <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2V7.6M4.6 4.2A5.2 5.2 0 1 0 11.4 4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <span>Kapat</span>
+      </button>
     </div>
   </header>
 
@@ -153,6 +165,23 @@
           <div class="btn-row">
             <button id="btnBookmark" type="button" class="btn" disabled>Kara Kutu İşareti (G)</button>
           </div>
+        </section>
+
+        <!-- 5. Hibrit RTH & Pilot Profili Kartı -->
+        <section id="rthCard" class="card">
+          <div class="card-head">
+            <span class="card-label">Hibrit RTH &amp; Pilot Profili</span>
+            <span id="pilotLockBadge" class="badge badge-muted" hidden>HOME LOCKED</span>
+          </div>
+          <button id="btnRthToggle" type="button" class="btn">Hibrit RTH Aktif: KAPALI</button>
+          <div class="btn-row">
+            <button id="btnPilotCapture" type="button" class="btn">Pilot Kayıt Modu</button>
+            <button id="btnPilotSave" type="button" class="btn">Pilotu Kaydet</button>
+            <button id="btnPilotReset" type="button" class="btn btn-sm" title="Pilot Profilini Sıfırla">Sıfırla</button>
+          </div>
+          <div id="pilotColorsRow" class="pilot-colors muted-line">Pilot profili kaydedilmedi</div>
+          <div id="rthLiveStatus" class="rth-status-line mono tabular-nums" hidden></div>
+          <button id="btnRthStart" type="button" class="btn btn-rth" disabled>RTH Başlat (R)</button>
         </section>
       </div>
 

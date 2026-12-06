@@ -27,7 +27,12 @@ export class OverlayRenderer {
       const s = this._store.state;
       const hasAnim = Boolean(
         this._store.roiDraft ||
-        (s && (s.locked_target_id !== null || s.manual_active || now < this._lockFlashUntil))
+        (s && (
+          s.locked_target_id !== null ||
+          s.manual_active ||
+          (s.rth && (s.rth.active || s.rth.pilot_capture_mode)) ||
+          now < this._lockFlashUntil
+        ))
       );
       if (this._dirty || hasAnim || cw !== this._lastCw || ch !== this._lastCh) {
         this._dirty = false;
@@ -76,6 +81,7 @@ export class OverlayRenderer {
     this._prevLockedId = s.locked_target_id;
 
     // 1. Detections with corner brackets
+    const rthMatchedId = s.rth && s.rth.active ? s.rth.matched_track_id : null;
     for (const det of s.detections || []) {
       const [x1, y1, x2, y2] = det.bbox;
       const p1 = frameToCanvas(x1, y1, cw, ch, fw, fh);
@@ -83,11 +89,15 @@ export class OverlayRenderer {
       const bw = p2.x - p1.x;
       const bh = p2.y - p1.y;
       const isLocked = det.track_id === s.locked_target_id;
+      const isRthMatch = rthMatchedId !== null && det.track_id === rthMatchedId;
       const isVisualFb = isLocked && s.track_state === "VISUAL_FALLBACK";
 
       let color = "rgba(161, 161, 170, 0.78)";
       let lw = 1.5;
-      if (isLocked) {
+      if (isRthMatch) {
+        color = "#30D158";
+        lw = 2.6;
+      } else if (isLocked) {
         if (isVisualFb) {
           color = "#FF9F0A";
           lw = 2.5;
@@ -122,6 +132,17 @@ export class OverlayRenderer {
         ctx.moveTo(cx, cy - 8);
         ctx.lineTo(cx, cy + 8);
         ctx.stroke();
+        if (s.tracking_active) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(10, 132, 255, 0.45)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cw * 0.5, ch * 0.5);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
 
       const idStr = String(det.track_id).padStart(2, "0");
@@ -132,6 +153,27 @@ export class OverlayRenderer {
       ctx.fillRect(p1.x, Math.max(0, p1.y - 20), tw, 18);
       ctx.fillStyle = "#F5F5F7";
       ctx.fillText(lblText, p1.x + 5, Math.max(13, p1.y - 7));
+      ctx.restore();
+    }
+
+    // 1b. Subtle center crosshair (50%, 50%) during active tracking
+    if (s.tracking_active) {
+      const fcx = cw * 0.5;
+      const fcy = ch * 0.5;
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.42)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(fcx - 12, fcy);
+      ctx.lineTo(fcx - 3, fcy);
+      ctx.moveTo(fcx + 3, fcy);
+      ctx.lineTo(fcx + 12, fcy);
+      ctx.moveTo(fcx, fcy - 12);
+      ctx.lineTo(fcx, fcy - 3);
+      ctx.moveTo(fcx, fcy + 3);
+      ctx.lineTo(fcx, fcy + 12);
+      ctx.stroke();
       ctx.restore();
     }
 
@@ -186,7 +228,23 @@ export class OverlayRenderer {
       }
     }
 
-    // 6. Live ROI draft rectangle
+    // 6. Live ROI draft rectangle & Pilot Capture candidate highlight
+    if (s.rth && s.rth.pilot_capture_mode && Array.isArray(s.rth.pilot_candidate_bbox)) {
+      const [px1, py1, px2, py2] = s.rth.pilot_candidate_bbox;
+      const pp1 = frameToCanvas(px1, py1, cw, ch, fw, fh);
+      const pp2 = frameToCanvas(px2, py2, cw, ch, fw, fh);
+      ctx.save();
+      ctx.strokeStyle = "#30D158";
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(pp1.x, pp1.y, pp2.x - pp1.x, pp2.y - pp1.y);
+      ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(48, 209, 88, 0.9)";
+      ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillText("PİLOT ADAYI", pp1.x + 4, Math.max(14, pp1.y - 6));
+      ctx.restore();
+    }
+
     if (this._store.roiDraft) {
       const { x1, y1, x2, y2 } = this._store.roiDraft;
       ctx.save();
@@ -267,7 +325,14 @@ export class OverlayRenderer {
   _drawStatusCapsule(ctx, s) {
     let label = `${s.flight_mode} • ${Math.round(s.inference_ms || 0)} ms`;
     let color = "#30D158";
-    if (s.manual_active || s.flight_mode === "MANUAL") {
+    if (s.rth && s.rth.active) {
+      const stepPart =
+        s.rth.state === "STEP_SCAN"
+          ? ` (${s.rth.scan_step}/${s.rth.total_steps})`
+          : "";
+      label = `RTH • ${s.rth.state || "ACTIVE"}${stepPart}`;
+      color = s.rth.state === "VISUAL_APPROACH" ? "#30D158" : "#0A84FF";
+    } else if (s.manual_active || s.flight_mode === "MANUAL") {
       label = "MANUAL";
       color = "#FFD60A";
     } else if (s.yaw_search_active) {
