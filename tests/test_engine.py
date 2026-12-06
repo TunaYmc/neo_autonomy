@@ -1391,6 +1391,57 @@ class CenterLockTests(unittest.TestCase):
             self.assertEqual(rows[1][-3:], ["12.3", "145.6", "48.2"])
             self.assertIn("Sistem ve Kaynak Kullanımı", report.read_text(encoding="utf-8"))
 
+    def test_auto_joystick_detection_and_scaling_1280x576_to_2400x1080(self) -> None:
+        import cv2
+        from engine.joystick_detector import detect_virtual_joysticks
+
+        # Synthetic 1280x576 dark HUD with concentric left & right rings
+        img = np.full((576, 1280, 3), 24, dtype=np.uint8)
+        # Left joystick: (256, 432), outer r=72, inner r=24 (ratio=0.333)
+        cv2.circle(img, (256, 432), 72, (210, 210, 210), 3)
+        cv2.circle(img, (256, 432), 24, (240, 240, 240), 2)
+        # Right joystick: (1024, 432), outer r=72, inner r=24
+        cv2.circle(img, (1024, 432), 72, (210, 210, 210), 3)
+        cv2.circle(img, (1024, 432), 24, (240, 240, 240), 2)
+
+        res = detect_virtual_joysticks(img, target_width=2400, target_height=1080)
+        self.assertTrue(res.ok, res.message)
+        assert res.left is not None and res.right is not None
+        # Expected: 256*(2400/1280)=480, 432*(1080/576)=810, r=72*(1080/576)=135
+        self.assertLessEqual(abs(res.left.cx - 480.0), 4.0)
+        self.assertLessEqual(abs(res.left.cy - 810.0), 4.0)
+        self.assertLessEqual(abs(res.left.radius_px - 135), 4)
+        self.assertLessEqual(abs(res.right.cx - 1920.0), 4.0)
+        self.assertLessEqual(abs(res.right.cy - 810.0), 4.0)
+        self.assertLessEqual(abs(res.right.radius_px - 135), 4)
+
+        # Blank white frame must fail gracefully with Turkish message
+        white = np.full((576, 1280, 3), 255, dtype=np.uint8)
+        res_blank = detect_virtual_joysticks(white, target_width=2400, target_height=1080)
+        self.assertFalse(res_blank.ok)
+        self.assertIn("algılanamadı", res_blank.message)
+
+        # FlightEngine.auto_calibrate_from_frame applies calibration & blocks when tracking
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _adb, _tr, src, _iw, _hw = _make_engine(tmp)
+            src.frame = img  # type: ignore[attr-defined]
+            eng._latest_raw_frame = img
+            try:
+                out = eng.auto_calibrate_from_frame()
+                self.assertTrue(out["ok"], out.get("message"))
+                eng.step_tick()
+                self.assertIsNotNone(eng._left_joystick_center)
+                self.assertIsNotNone(eng._joystick_center)
+                self.assertLessEqual(abs(eng._left_joystick_center[0] - 256.0), 3.0)  # type: ignore[index]
+                self.assertLessEqual(abs(eng._joystick_center[0] - 1024.0), 3.0)  # type: ignore[index]
+
+                eng._is_tracking = True
+                blocked = eng.auto_calibrate_from_frame()
+                self.assertFalse(blocked["ok"])
+                self.assertEqual(blocked["reason"], "tracking_active")
+            finally:
+                eng.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

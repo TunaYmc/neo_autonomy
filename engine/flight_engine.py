@@ -32,6 +32,7 @@ from core.scrcpy_manager import ScrcpyManager
 from core.vision_tracker import TrackResult, VisionTracker
 from engine.commands import Command, CommandAck, CommandQueue
 from engine.frame_source import DemoVideoSource, FrameSource, WindowCaptureSource
+from engine.joystick_detector import detect_virtual_joysticks
 from engine.profile_store import load_profile, save_profile_atomic
 from engine.settings_schema import (
     SETTINGS_KEYS,
@@ -335,6 +336,67 @@ class FlightEngine:
     def get_latest_raw_frame(self) -> Tuple[Optional[np.ndarray], int, float]:
         with self._latest_frame_lock:
             return (self._latest_raw_frame, self._frame_seq, self._latest_raw_frame_ts)
+
+    def auto_calibrate_from_frame(self) -> Dict[str, Any]:
+        """Detect left/right virtual joysticks on latest frame and enqueue calibration update."""
+        if self._is_tracking or self._rth_active:
+            return {
+                "ok": False,
+                "reason": "tracking_active",
+                "message": "Takip veya RTH aktifken otomatik kalibrasyon çalıştırılamaz.",
+            }
+        frame: Optional[np.ndarray] = None
+        with self._latest_frame_lock:
+            if self._latest_raw_frame is not None:
+                frame = self._latest_raw_frame.copy()
+        if frame is None:
+            active_src: FrameSource = (
+                self.demo_source if self.demo_source.is_demo_mode else self.frame_source
+            )
+            ok, src_frame, _ = active_src.get_latest_frame_with_ts()
+            if ok and src_frame is not None:
+                frame = src_frame.copy()
+        if frame is None:
+            return {
+                "ok": False,
+                "reason": "no_frame",
+                "message": "Canlı video karesi henüz alınamadı.",
+            }
+
+        fh, fw = frame.shape[:2]
+        res = detect_virtual_joysticks(frame, target_width=fw, target_height=fh)
+        if not res.ok or res.left is None or res.right is None:
+            return {
+                "ok": False,
+                "reason": "not_detected",
+                "message": res.message,
+            }
+
+        payload = {
+            "left": {
+                "cx": res.left.cx,
+                "cy": res.left.cy,
+                "radius_px": res.left.radius_px,
+            },
+            "right": {
+                "cx": res.right.cx,
+                "cy": res.right.cy,
+                "radius_px": res.right.radius_px,
+            },
+            "fw": fw,
+            "fh": fh,
+            "message": res.message,
+        }
+        cmd_id = int(time.monotonic_ns() // 1000)
+        self.enqueue_command(Command(cmd_id, "apply_auto_calibration", payload))
+        return {
+            "ok": True,
+            "message": res.message,
+            "left": payload["left"],
+            "right": payload["right"],
+            "frame_w": fw,
+            "frame_h": fh,
+        }
 
     def get_diag_snapshot(self) -> Dict[str, Any]:
         dts = sorted(self._dt_samples_ms)
@@ -1387,6 +1449,8 @@ class FlightEngine:
             return self._cmd_set_joystick_radius(cmd.cmd_id, args)
         if name == "calibrate_side":
             return self._cmd_calibrate_side(cmd.cmd_id, args)
+        if name == "apply_auto_calibration":
+            return self._cmd_apply_auto_calibration(cmd.cmd_id, args)
         if name == "canvas_click":
             return self._cmd_canvas_click(cmd.cmd_id, args)
         if name == "roi_select":
@@ -1603,6 +1667,50 @@ class FlightEngine:
             return CommandAck(cmd_id, False, "left_joystick_disabled")
         self._calibrating_side = side or None
         return CommandAck(cmd_id, True, "ok", {"calibrating_side": self._calibrating_side})
+
+    def _cmd_apply_auto_calibration(self, cmd_id: int, args: Dict[str, Any]) -> CommandAck:
+        if self._is_tracking or self._rth_active:
+            return CommandAck(cmd_id, False, "tracking_active")
+        try:
+            left = args["left"]
+            right = args["right"]
+            fw = int(args["fw"])
+            fh = int(args["fh"])
+            lx, ly, lrad = float(left["cx"]), float(left["cy"]), int(left["radius_px"])
+            rx, ry, rrad = float(right["cx"]), float(right["cy"]), int(right["radius_px"])
+        except (KeyError, TypeError, ValueError):
+            return CommandAck(cmd_id, False, "invalid_args")
+        if fw <= 0 or fh <= 0:
+            return CommandAck(cmd_id, False, "invalid_args")
+
+        self._left_joystick_center = (lx, ly)
+        self._joystick_center = (rx, ry)
+        self._left_center_ratio = (lx / float(fw), ly / float(fh))
+        self._right_center_ratio = (rx / float(fw), ry / float(fh))
+        self._has_custom_radii = True
+        lr, rr = self._apply_radii(lrad, rrad, save=False)
+        self._left_radius_ratio = lr / float(fh)
+        self._right_radius_ratio = rr / float(fh)
+        self._calibrating_side = None
+        if self._step < 3:
+            self._set_step(3)
+        self._save_calibration_profile()
+        self._emit_event(
+            "toast",
+            {
+                "title": "Otomatik Kalibrasyon",
+                "instruction": str(
+                    args.get("message")
+                    or "Sol ve sağ sanal joystickler otomatik olarak kalibre edildi."
+                ),
+            },
+        )
+        return CommandAck(
+            cmd_id,
+            True,
+            "ok",
+            {"left": [lx, ly, lr], "right": [rx, ry, rr]},
+        )
 
     def _cmd_canvas_click(self, cmd_id: int, args: Dict[str, Any]) -> CommandAck:
         """PORT: MainWindow._on_canvas_clicked (excluding RTH/pilot)"""

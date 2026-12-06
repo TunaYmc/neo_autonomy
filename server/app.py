@@ -238,6 +238,15 @@ def create_app(
         engine.enqueue_command(Command(int(time.time() * 1000), "shutdown", {}))
         return JSONResponse({"ok": True})
 
+    @app.post("/api/calibrate/auto")
+    async def post_auto_calibrate(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        if not hasattr(engine, "auto_calibrate_from_frame"):
+            raise HTTPException(status_code=501, detail="not_supported")
+        res = engine.auto_calibrate_from_frame()
+        code = 409 if res.get("reason") == "tracking_active" else 200
+        return JSONResponse(res, status_code=code)
+
     @app.get("/video")
     async def get_video(request: Request) -> StreamingResponse:
         _require_cookie(request)

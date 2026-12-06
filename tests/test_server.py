@@ -369,6 +369,29 @@ class TestWebServer(unittest.TestCase):
             self.assertIn("proc_ram_mb", sys_block)
             self.assertIn("sys_ram_pct", sys_block)
 
+    def test_post_calibrate_auto_endpoint(self) -> None:
+        cookie = self._get_cookie()
+        self.engine.auto_calibrate_from_frame = lambda: {  # type: ignore[attr-defined]
+            "ok": True,
+            "message": "Sol ve sağ sanal joystickler otomatik olarak kalibre edildi.",
+            "left": {"cx": 256.0, "cy": 432.0, "radius_px": 72},
+            "right": {"cx": 1024.0, "cy": 432.0, "radius_px": 72},
+            "frame_w": 1280,
+            "frame_h": 576,
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/calibrate/auto",
+            data=b"{}",
+            method="POST",
+            headers={"Cookie": cookie, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(r.status, 200)
+            data = json.loads(r.read().decode())
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["left"]["cx"], 256.0)
+            self.assertEqual(data["right"]["cx"], 1024.0)
+
 
 if __name__ == "__main__":
     unittest.main()

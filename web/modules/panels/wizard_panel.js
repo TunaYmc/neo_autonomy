@@ -49,6 +49,8 @@ export class WizardPanel {
     this._speedClampNote = document.getElementById("speedClampNote");
 
     // Calibration
+    this._btnAutoCal = document.getElementById("btnAutoCal");
+    this._autoCalNote = document.getElementById("autoCalNote");
     this._btnCalLeft = document.getElementById("btnCalLeft");
     this._btnCalRight = document.getElementById("btnCalRight");
     this._leftCalHint = document.getElementById("leftCalHint");
@@ -162,6 +164,33 @@ export class WizardPanel {
     this._rngSpeed.addEventListener("change", () => {
       this._rngSpeed.blur();
       sendSpeed();
+    });
+
+    this._btnAutoCal.addEventListener("click", async () => {
+      this._btnAutoCal.blur();
+      this._btnAutoCal.disabled = true;
+      try {
+        const res = await fetch("/api/calibrate/auto", { method: "POST" });
+        const data = await res.json();
+        const msg = data.message || (data.ok ? "Otomatik kalibrasyon tamamlandı." : "Algılanamadı.");
+        setTextIfChanged(this._autoCalNote, msg);
+        setClassIfChanged(this._autoCalNote, data.ok ? "muted-line" : "warn-line");
+        this._autoCalNote.hidden = false;
+        if (this._store && typeof this._store.setToast === "function") {
+          this._store.setToast({
+            severity: data.ok ? "ok" : "warning",
+            title: data.ok ? "Otomatik Kalibrasyon" : "Algılanamadı",
+            instruction: msg,
+          });
+        }
+        setTimeout(() => { this._autoCalNote.hidden = true; }, 4500);
+      } catch (_e) {
+        setTextIfChanged(this._autoCalNote, "Otomatik kalibrasyon isteği başarısız oldu.");
+        setClassIfChanged(this._autoCalNote, "warn-line");
+        this._autoCalNote.hidden = false;
+      } finally {
+        this._btnAutoCal.disabled = false;
+      }
     });
 
     this._btnCalLeft.addEventListener("click", () => {
@@ -325,6 +354,8 @@ export class WizardPanel {
     }
 
     // Joystick calibration
+    const rthActiveForCal = Boolean(s.rth && s.rth.active);
+    setDisabledIfChanged(this._btnAutoCal, Boolean(s.tracking_active || rthActiveForCal));
     const leftEnabled = Boolean(s.joystick.left.enabled);
     setDisabledIfChanged(this._btnCalLeft, !leftEnabled);
     setDisabledIfChanged(this._numRadLeft, !leftEnabled);
