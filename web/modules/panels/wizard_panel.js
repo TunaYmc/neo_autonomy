@@ -10,6 +10,9 @@ export class WizardPanel {
     this._ws = ws;
     this._lastAlertKey = "";
     this._debounceTimers = new Map();
+    this._sliderDragging = { orbit: false, dist: false, speed: false };
+    this._sliderLockUntil = { orbit: 0, dist: 0, speed: 0 };
+    this._sliderLastSent = { orbit: 0, dist: 0, speed: 0 };
 
     // Status dots & alert
     this._dotPhone = document.getElementById("dotPhone");
@@ -78,9 +81,54 @@ export class WizardPanel {
     this._wire();
   }
 
-  _debounced(key, delayMs, fn) {
+  _throttled(key, intervalMs, fn) {
+    const now = performance.now();
+    const elapsed = now - (this._sliderLastSent[key] || 0);
     clearTimeout(this._debounceTimers.get(key));
-    this._debounceTimers.set(key, setTimeout(fn, delayMs));
+    if (elapsed >= intervalMs) {
+      this._sliderLastSent[key] = now;
+      fn();
+    } else {
+      this._debounceTimers.set(
+        key,
+        setTimeout(() => {
+          this._sliderLastSent[key] = performance.now();
+          fn();
+        }, intervalMs - elapsed)
+      );
+    }
+  }
+
+  _bindSlider(key, el, labelEl, formatFn, sendFn) {
+    const lock = (ms) => {
+      this._sliderLockUntil[key] = performance.now() + ms;
+    };
+    const startDrag = () => {
+      this._sliderDragging[key] = true;
+      lock(800);
+    };
+    const endDrag = () => {
+      this._sliderDragging[key] = false;
+      lock(400);
+      clearTimeout(this._debounceTimers.get(key));
+      setTextIfChanged(labelEl, formatFn(el.value));
+      sendFn();
+    };
+    el.addEventListener("pointerdown", startDrag);
+    el.addEventListener("mousedown", startDrag);
+    el.addEventListener("touchstart", startDrag, { passive: true });
+    el.addEventListener("input", () => {
+      lock(800);
+      setTextIfChanged(labelEl, formatFn(el.value));
+      this._throttled(key, 60, sendFn);
+    });
+    el.addEventListener("pointerup", endDrag);
+    el.addEventListener("mouseup", endDrag);
+    el.addEventListener("touchend", endDrag);
+    el.addEventListener("change", () => {
+      el.blur();
+      endDrag();
+    });
   }
 
   _wire() {
@@ -110,6 +158,7 @@ export class WizardPanel {
     for (const btn of this._profileBtns) {
       btn.addEventListener("click", () => {
         btn.blur();
+        this._sliderLockUntil.speed = 0;
         this._ws.sendCommand("set_flight_profile", { profile: btn.dataset.profile });
       });
     }
@@ -131,22 +180,26 @@ export class WizardPanel {
       setTextIfChanged(this._lblOrbitSpeed, `%${Math.round(sp * 100)}`);
       this._ws.sendCommand("set_orbit_params", { direction: dir, speed_pct: sp });
     };
-    this._rngOrbitSpeed.addEventListener("input", () => this._debounced("orbit", 80, sendOrbitSpeed));
-    this._rngOrbitSpeed.addEventListener("change", () => {
-      this._rngOrbitSpeed.blur();
-      sendOrbitSpeed();
-    });
+    this._bindSlider(
+      "orbit",
+      this._rngOrbitSpeed,
+      this._lblOrbitSpeed,
+      (v) => `%${Math.round((parseFloat(v) || 0.25) * 100)}`,
+      sendOrbitSpeed
+    );
 
     const sendDist = () => {
       const v = parseInt(this._rngDist.value, 10) || 0;
       setTextIfChanged(this._lblDist, formatDistanceLabel(v));
       this._ws.sendCommand("set_follow_distance", { offset: v });
     };
-    this._rngDist.addEventListener("input", () => this._debounced("dist", 80, sendDist));
-    this._rngDist.addEventListener("change", () => {
-      this._rngDist.blur();
-      sendDist();
-    });
+    this._bindSlider(
+      "dist",
+      this._rngDist,
+      this._lblDist,
+      (v) => formatDistanceLabel(parseInt(v, 10) || 0),
+      sendDist
+    );
 
     const sendSpeed = () => {
       const pct = parseInt(this._rngSpeed.value, 10) || 50;
@@ -160,11 +213,13 @@ export class WizardPanel {
         }
       });
     };
-    this._rngSpeed.addEventListener("input", () => this._debounced("speed", 80, sendSpeed));
-    this._rngSpeed.addEventListener("change", () => {
-      this._rngSpeed.blur();
-      sendSpeed();
-    });
+    this._bindSlider(
+      "speed",
+      this._rngSpeed,
+      this._lblSpeed,
+      (v) => `%${parseInt(v, 10) || 50}`,
+      sendSpeed
+    );
 
     this._btnAutoCal.addEventListener("click", async () => {
       this._btnAutoCal.blur();
@@ -333,7 +388,8 @@ export class WizardPanel {
     this._btnOrbitLeft.setAttribute("aria-pressed", dirLeft ? "true" : "false");
     setClassIfChanged(this._btnOrbitRight, !dirLeft ? "seg-btn seg-active" : "seg-btn");
     this._btnOrbitRight.setAttribute("aria-pressed", !dirLeft ? "true" : "false");
-    if (document.activeElement !== this._rngOrbitSpeed) {
+    const nowMs = performance.now();
+    if (!this._sliderDragging.orbit && nowMs >= this._sliderLockUntil.orbit && document.activeElement !== this._rngOrbitSpeed) {
       this._rngOrbitSpeed.value = String(s.orbit.speed_pct);
       setTextIfChanged(this._lblOrbitSpeed, `%${Math.round(s.orbit.speed_pct * 100)}`);
     }
@@ -344,11 +400,11 @@ export class WizardPanel {
       setClassIfChanged(btn, active ? "seg-btn seg-active" : "seg-btn");
     }
     setTextIfChanged(this._profileDesc, s.flight_profile_desc);
-    if (document.activeElement !== this._rngDist) {
+    if (!this._sliderDragging.dist && nowMs >= this._sliderLockUntil.dist && document.activeElement !== this._rngDist) {
       this._rngDist.value = String(s.follow_distance);
       setTextIfChanged(this._lblDist, formatDistanceLabel(s.follow_distance));
     }
-    if (document.activeElement !== this._rngSpeed) {
+    if (!this._sliderDragging.speed && nowMs >= this._sliderLockUntil.speed && document.activeElement !== this._rngSpeed) {
       this._rngSpeed.value = String(s.max_speed);
       setTextIfChanged(this._lblSpeed, `%${s.max_speed}`);
     }

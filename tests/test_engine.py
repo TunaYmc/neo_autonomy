@@ -1677,6 +1677,102 @@ class CenterLockTests(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_pretrack_distance_pitch_only_and_speed_limit_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, tr, _src, iw, _hw = _make_engine(tmp)
+            adb.dual_calls = []  # type: ignore[attr-defined]
+            adb.send_dual_touch = lambda lxy, rxy, fw, fh, autonomous=True: (  # type: ignore[method-assign]
+                adb.dual_calls.append((lxy, rxy, fw, fh)) or True
+            )
+            det = Detection(
+                track_id=9, cls_id=0, label="person", conf=0.95,
+                x1=820.0, y1=260.0, x2=920.0, y2=460.0,
+            )
+            tr.locked_track_id = None
+            iw.next_res = TrackResult(
+                detections=[det],
+                locked_target=None,
+                track_state="STANDBY",
+                target_lost=False,
+                missing_duration_sec=0.0,
+                frame_ts=time.monotonic(),
+                seq=1,
+            )
+            try:
+                eng.step_tick()
+                eng.status_tick()
+                eng.enqueue_command(Command(1, "calibrate_side", {"side": "LEFT"}))
+                eng.enqueue_command(Command(2, "canvas_click", {"fx": 280.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(3, "calibrate_side", {"side": "RIGHT"}))
+                eng.enqueue_command(Command(4, "canvas_click", {"fx": 1000.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.step_tick()
+
+                # 1. No target selected: changing distance & speed sends ZERO touch commands
+                eng.enqueue_command(Command(5, "set_follow_distance", {"offset": 30}))
+                eng.enqueue_command(Command(6, "set_max_speed", {"pct": 40}))
+                eng.step_tick()
+                self.assertEqual(len(adb.dual_calls), 0)  # type: ignore[attr-defined]
+                self.assertAlmostEqual(eng.pd.speed_limit_pct, 0.40, places=2)
+                self.assertEqual(eng.get_state_snapshot()["max_speed"], 40)
+
+                # 2. Target selected (step 4), tracking_active=False: Pitch-only pre-approach
+                def _scale_offset(off: int) -> None:
+                    scale = 1.0 + (float(off) / 100.0)
+                    tr.target_area = det.area * scale
+                    tr.target_height = det.height * (scale ** 0.5)
+
+                tr.set_relative_distance_offset = _scale_offset  # type: ignore[method-assign]
+                tr.locked_track_id = 9
+                tr.target_area = det.area
+                tr.target_height = det.height
+                iw.next_res = TrackResult(
+                    detections=[det],
+                    locked_target=det,
+                    track_state="LOCKED",
+                    target_lost=False,
+                    missing_duration_sec=0.0,
+                    smooth_cx=det.cx,
+                    smooth_cy=det.cy,
+                    smooth_area=det.area,
+                    smooth_height=det.height,
+                    frame_ts=time.monotonic(),
+                    seq=2,
+                )
+                eng.enqueue_command(Command(7, "canvas_click", {"fx": det.cx, "fy": det.cy, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(8, "set_follow_distance", {"offset": 45}))
+                eng.step_tick()
+                self.assertFalse(eng._is_tracking)
+
+                # After 20ms anchor settle + S-curve ramp, Pitch moves forward (touch_y < 520) while Roll=0, Yaw=0, Throttle=0
+                for _ in range(12):
+                    time.sleep(0.025)
+                    eng.step_tick()
+                self.assertTrue(eng._pretrack_pitch_active)
+                last_l, last_r, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
+                self.assertEqual(last_l, (280, 520))
+                self.assertEqual(last_r[0], 1000)
+                self.assertLess(last_r[1], 520)
+
+                # 3. Target arrives at new setpoint -> Pitch stops & touch releases (HOVER)
+                iw.next_res = TrackResult(
+                    detections=[det],
+                    locked_target=det,
+                    track_state="LOCKED",
+                    target_lost=False,
+                    missing_duration_sec=0.0,
+                    smooth_cx=det.cx,
+                    smooth_cy=det.cy,
+                    smooth_area=float(tr.target_area),
+                    smooth_height=float(tr.target_height),
+                    frame_ts=time.monotonic(),
+                    seq=3,
+                )
+                eng.step_tick()
+                self.assertFalse(eng._pretrack_pitch_active)
+                self.assertGreaterEqual(len(adb.release_calls), 1)
+            finally:
+                eng.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

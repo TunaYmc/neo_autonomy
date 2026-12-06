@@ -193,6 +193,7 @@ class FlightEngine:
         self._last_adb_write_ms: float = 0.0
         self._touch_anchored: bool = False
         self._touch_anchor_until: float = 0.0
+        self._pretrack_pitch_active: bool = False
         self._last_ds_sticks: Tuple[float, float, float, float, bool] = (
             0.0,
             0.0,
@@ -1219,6 +1220,110 @@ class FlightEngine:
                                 self._stop_rth("COMMAND_FAILED", emergency=True)
             elif self._autonomy_active:
                 self._release_touch_or_alarm()
+            elif (
+                self._step == 4
+                and self._flight_mode != "MANUAL"
+                and self._follow_distance_pct != 0
+                and not inference_stale
+                and track_res.locked_target is not None
+                and not track_res.is_coasting
+                and not track_res.target_lost
+                and self._joystick_center is not None
+                and self.tracker.target_area is not None
+                and not self.adb.is_estop_latched
+                and not self._critical_overlay
+                and fh <= fw
+            ):
+                jcx, jcy = self._joystick_center
+                ljcx, ljcy = (
+                    self._left_joystick_center
+                    if self._left_joystick_center is not None
+                    else (None, None)
+                )
+                cur_area = (
+                    track_res.smooth_area
+                    if track_res.smooth_area is not None
+                    else track_res.locked_target.area
+                )
+                cur_h = (
+                    track_res.smooth_height
+                    if track_res.smooth_height is not None
+                    else track_res.locked_target.height
+                )
+                pd_raw = self.pd.compute(
+                    target_cx=float(self._last_frame_w) * 0.5,
+                    current_area=cur_area,
+                    target_area=self.tracker.target_area,
+                    frame_width=fw,
+                    joy_cx=jcx,
+                    joy_cy=jcy,
+                    dt=dt,
+                    left_joy_cx=ljcx,
+                    left_joy_cy=ljcy,
+                    current_height=cur_h,
+                    target_height=self.tracker.target_height,
+                    target_cy=float(self._last_frame_h) * 0.5,
+                    frame_height=fh,
+                )
+                if abs(pd_raw.norm_area_err) <= 1e-6 or pd_raw.touch_y == int(round(jcy)):
+                    if self._pretrack_pitch_active:
+                        self._release_touch_or_alarm()
+                        self._pretrack_pitch_active = False
+                else:
+                    pd_out = PDOutput(
+                        touch_x=int(round(jcx)),
+                        touch_y=pd_raw.touch_y,
+                        roll_offset=0.0,
+                        pitch_offset=pd_raw.pitch_offset,
+                        err_x=0.0,
+                        norm_area_err=pd_raw.norm_area_err,
+                        left_touch_x=int(round(ljcx)) if ljcx is not None else None,
+                        left_touch_y=int(round(ljcy)) if ljcy is not None else None,
+                        yaw_offset=0.0,
+                        soft_deadzone_dist=pd_raw.soft_deadzone_dist,
+                        p_pitch=pd_raw.p_pitch,
+                        d_pitch=pd_raw.d_pitch,
+                        pre_expo_pitch=pd_raw.pre_expo_pitch,
+                        post_slew_pitch=pd_raw.post_slew_pitch,
+                    )
+                    if not demo_mode:
+                        right_xy = self._clamp_frame_touch(
+                            pd_out.touch_x, pd_out.touch_y, fw, fh
+                        )
+                        left_xy_raw = (
+                            self._clamp_frame_touch(
+                                pd_out.left_touch_x, pd_out.left_touch_y, fw, fh
+                            )
+                            if (
+                                pd_out.left_touch_x is not None
+                                and pd_out.left_touch_y is not None
+                            )
+                            else None
+                        )
+                        right_xy, left_xy = self._apply_neutral_anchor_if_needed(
+                            right_xy, left_xy_raw, fw, fh
+                        )
+                        adb_right_xy = right_xy
+                        adb_t0 = time.perf_counter()
+                        if left_xy is not None:
+                            adb_left_xy = left_xy
+                            adb_packet_sent = bool(
+                                self.adb.send_dual_touch(left_xy, right_xy, fw, fh)
+                            )
+                        else:
+                            res_single = self.adb.send_touch_move(
+                                right_xy[0], right_xy[1], fw, fh
+                            )
+                            adb_packet_sent = bool(
+                                res_single[0]
+                                if isinstance(res_single, tuple)
+                                else res_single
+                            )
+                        adb_write_ms = (time.perf_counter() - adb_t0) * 1000.0
+                        self._pretrack_pitch_active = True
+            elif self._pretrack_pitch_active:
+                self._release_touch_or_alarm()
+                self._pretrack_pitch_active = False
 
             self._last_pd_out = pd_out
             self._last_adb_right_xy = adb_right_xy
@@ -2049,6 +2154,7 @@ class FlightEngine:
         """PORT: MainWindow._release_touch_or_alarm"""
         self._touch_anchored = False
         self._touch_anchor_until = 0.0
+        self._pretrack_pitch_active = False
         ok = self.adb.release_touch(emergency=emergency)
         if not ok:
             alarm = Alert(
@@ -2128,6 +2234,7 @@ class FlightEngine:
             self._is_tracking = True
             self._touch_anchored = False
             self._touch_anchor_until = 0.0
+            self._pretrack_pitch_active = False
             self.dualsense.set_autonomous_active(True)
             self.health.mark_frame_received()
             self.pd.reset()
@@ -2280,6 +2387,7 @@ class FlightEngine:
         if self._rth_active:
             self._stop_rth("USER_CANCEL", emergency=True)
             return
+        self._pretrack_pitch_active = False
         self._yaw_search_active = False
         self.tracker.set_yaw_search_active(False)
         rel_ok = self._set_tracking(False, emergency=True)
