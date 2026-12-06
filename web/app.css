@@ -92,6 +92,8 @@ html, body {
   overflow: hidden;
   background: #000;
   user-select: none;
+  contain: layout style paint;
+  transform: translateZ(0);
 }
 
 #liveFeed, #hudCanvas {

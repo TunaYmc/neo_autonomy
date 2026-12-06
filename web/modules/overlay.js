@@ -10,11 +10,31 @@ export class OverlayRenderer {
     this._rafId = 0;
     this._prevLockedId = null;
     this._lockFlashUntil = 0;
+    this._dirty = true;
+    this._lastCw = 0;
+    this._lastCh = 0;
+    this._store.subscribe(() => { this._dirty = true; });
+  }
+
+  markDirty() {
+    this._dirty = true;
   }
 
   start() {
     const loop = (now) => {
-      this._draw(now);
+      const cw = this._canvas.width;
+      const ch = this._canvas.height;
+      const s = this._store.state;
+      const hasAnim = Boolean(
+        this._store.roiDraft ||
+        (s && (s.locked_target_id !== null || s.manual_active || now < this._lockFlashUntil))
+      );
+      if (this._dirty || hasAnim || cw !== this._lastCw || ch !== this._lastCh) {
+        this._dirty = false;
+        this._lastCw = cw;
+        this._lastCh = ch;
+        this._draw(now);
+      }
       this._rafId = requestAnimationFrame(loop);
     };
     this._rafId = requestAnimationFrame(loop);

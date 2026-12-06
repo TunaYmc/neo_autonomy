@@ -287,7 +287,7 @@ class DirectStreamSource:
             "audio=false",
             "control=false",
             "video_codec=h264",
-            "video_codec_options=i-frame-interval=1",
+            "video_codec_options=i-frame-interval=2",
             f"max_size={self._max_size}",
             f"max_fps={self._max_fps}",
             f"video_bit_rate={bps}",
@@ -368,9 +368,14 @@ class DirectStreamSource:
         av = self._get_av()
         codec = av.codec.CodecContext.create("h264", "r")
         try:
-            codec.thread_count = 1
+            # Slice-level threading speeds up decode without frame-reordering latency
+            codec.thread_type = "SLICE"
+            codec.thread_count = 2
         except Exception:
-            pass
+            try:
+                codec.thread_count = 1
+            except Exception:
+                pass
         try:
             low_delay = getattr(av.codec.context.Flags, "LOW_DELAY", 0)
             if low_delay:

@@ -11,6 +11,7 @@ export class Store {
     this.settingsOpen = false;
     this.diagOpen = false;
     this._subs = new Set();
+    this._rafPending = false;
   }
 
   subscribe(fn) {
@@ -19,8 +20,18 @@ export class Store {
   }
 
   _notify() {
-    for (const fn of this._subs) {
-      fn(this);
+    if (this._rafPending) return;
+    this._rafPending = true;
+    const flush = () => {
+      this._rafPending = false;
+      for (const fn of this._subs) {
+        fn(this);
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(flush);
+    } else {
+      flush();
     }
   }
 
@@ -42,6 +53,7 @@ export class Store {
 
   setRoiDraft(draft) {
     this.roiDraft = draft;
+    this._notify();
   }
 
   setToast(severity, title, instruction) {

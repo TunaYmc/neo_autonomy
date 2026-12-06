@@ -22,12 +22,12 @@ class PreviewEncoder:
         frame_getter,
         *,
         target_width: int = 640,
-        target_fps: float = 20.0,
+        target_fps: float = 45.0,
         jpeg_quality: int = 70,
     ) -> None:
         self._frame_getter = frame_getter
         self._target_width = max(160, int(target_width))
-        self._interval = 1.0 / max(1.0, float(target_fps))
+        self._interval = 1.0 / max(1.0, min(60.0, float(target_fps)))
         self._quality = max(20, min(95, int(jpeg_quality)))
 
         self._lock = threading.Lock()
@@ -97,7 +97,7 @@ class PreviewEncoder:
                 if fw > self._target_width:
                     scale = self._target_width / float(fw)
                     nh = max(2, int(round(fh * scale)))
-                    resized = cv2.resize(frame, (self._target_width, nh), interpolation=cv2.INTER_AREA)
+                    resized = cv2.resize(frame, (self._target_width, nh), interpolation=cv2.INTER_LINEAR)
                 else:
                     resized = frame
                 ok, enc = cv2.imencode(

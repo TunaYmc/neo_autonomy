@@ -83,7 +83,7 @@ def create_app(
         lifespan=_lifespan,
     )
     sec_headers = build_security_headers(port)
-    preview = PreviewEncoder(engine.get_latest_raw_frame, target_width=640, target_fps=20.0, jpeg_quality=70)
+    preview = PreviewEncoder(engine.get_latest_raw_frame, target_width=640, target_fps=45.0, jpeg_quality=70)
 
     clients: Set[_WSClientSlot] = set()
     controller_slot: Optional[_WSClientSlot] = None
@@ -220,6 +220,7 @@ def create_app(
         diag["ws"] = {
             "clients": len(clients),
             "controller_connected": controller_slot is not None,
+            "target_hz": 30,
             "sent_states": sum(c.sent_states for c in clients),
             "dropped_states": sum(c.dropped_states for c in clients),
             "rtt_ms": round(controller_slot.last_rtt_ms, 1) if controller_slot else 0.0,
@@ -252,7 +253,7 @@ def create_app(
                             + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
                         )
                         yield hdr + jpg + b"\r\n"
-                    await asyncio.sleep(0.015)
+                    await asyncio.sleep(0.008)
             finally:
                 preview.remove_client()
 
@@ -316,7 +317,7 @@ def create_app(
                         ev = slot.event_queue.get_nowait()
                         await ws.send_text(json.dumps(ev))
                     now = time.monotonic()
-                    if (now - last_state_push) >= 0.05:
+                    if (now - last_state_push) >= (1.0 / 30.0):
                         last_state_push = now
                         snap = engine.get_state_snapshot()
                         cur_seq = int(snap.get("seq", 0))
@@ -341,7 +342,7 @@ def create_app(
                             engine.on_controller_disconnected()
                             await ws.close(code=1001)
                             return
-                    await asyncio.sleep(0.015)
+                    await asyncio.sleep(0.008)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

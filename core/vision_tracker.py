@@ -252,9 +252,13 @@ class VisionTracker:
 
     def __init__(self, config: Optional[AppConfig] = None, load_model: bool = True) -> None:
         self.config = config or AppConfig()
-        if sys.platform == "win32":
-            torch.set_num_threads(6)
         self.device = self._select_device()
+        if self.device == "cpu" and hasattr(torch, "set_num_threads"):
+            try:
+                cpu_threads = min(4, max(2, (os.cpu_count() or 4) // 2))
+                torch.set_num_threads(cpu_threads)
+            except Exception:
+                pass
         self._det_model: Optional[YOLO] = None
         self._pose_model: Optional[YOLO] = None
         self._active_model_mode: str = "det"
