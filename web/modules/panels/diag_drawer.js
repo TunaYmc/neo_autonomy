@@ -7,6 +7,9 @@ export class DiagDrawer {
     this._store = store;
     this._drawer = document.getElementById("diagDrawer");
     this._pre = document.getElementById("diagJson");
+    this._procCpu = document.getElementById("diagProcCpu");
+    this._procRam = document.getElementById("diagProcRam");
+    this._sysRam = document.getElementById("diagSysRam");
     this._btnClose = document.getElementById("btnDiagClose");
     this._timer = null;
 
@@ -29,6 +32,10 @@ export class DiagDrawer {
       const res = await fetch("/api/diag");
       if (!res.ok) return;
       const d = await res.json();
+      const sys = d.system || {};
+      if (this._procCpu) setTextIfChanged(this._procCpu, `${Number(sys.proc_cpu_pct || 0).toFixed(1)}%`);
+      if (this._procRam) setTextIfChanged(this._procRam, `${Number(sys.proc_ram_mb || 0).toFixed(1)} MB`);
+      if (this._sysRam) setTextIfChanged(this._sysRam, `${Number(sys.sys_ram_pct || 0).toFixed(1)}%`);
       setTextIfChanged(this._pre, JSON.stringify(d, null, 2));
     } catch (_e) {}
   }

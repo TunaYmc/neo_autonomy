@@ -454,6 +454,27 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   z-index: 30;
 }
 .diag-drawer[hidden] { display: none; }
+.diag-sys-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 8px;
+}
+.diag-sys-pill {
+  background: var(--card-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.diag-sys-pill strong {
+  color: var(--text);
+  font-size: 12.5px;
+}
 .diag-pre {
   margin: 8px 0 0;
   max-height: 260px;

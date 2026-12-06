@@ -354,6 +354,21 @@ class TestWebServer(unittest.TestCase):
                 mock_launch.assert_called_once()
                 self.assertEqual(mock_launch.call_args.kwargs.get("mode"), "default")
 
+    def test_diag_includes_system_cpu_and_ram(self) -> None:
+        cookie = self._get_cookie()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/diag",
+            headers={"Cookie": cookie},
+        )
+        with urllib.request.urlopen(req) as r:
+            self.assertEqual(r.status, 200)
+            data = json.loads(r.read().decode())
+            self.assertIn("system", data)
+            sys_block = data["system"]
+            self.assertIn("proc_cpu_pct", sys_block)
+            self.assertIn("proc_ram_mb", sys_block)
+            self.assertIn("sys_ram_pct", sys_block)
+
 
 if __name__ == "__main__":
     unittest.main()

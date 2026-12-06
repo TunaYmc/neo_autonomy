@@ -1353,6 +1353,44 @@ class CenterLockTests(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_system_metrics_sampler_and_blackbox_csv_columns(self) -> None:
+        import csv
+        from core.blackbox import BlackBoxSample
+        from engine.system_metrics import SystemMetricsSampler
+
+        sampler = SystemMetricsSampler(interval_sec=1.0)
+        m = sampler.sample_once()
+        snap = sampler.snapshot()
+        self.assertEqual(m, snap)
+        self.assertGreaterEqual(snap.proc_cpu_pct, 0.0)
+        self.assertGreater(snap.proc_ram_mb, 0.0)
+        self.assertGreaterEqual(snap.sys_ram_pct, 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig()
+            bb = BlackBoxRecorder(cfg, base_dir=Path(tmp))
+            sdir = bb.start_session({"profile": "BALANCED"})
+            bb.submit_sample(
+                BlackBoxSample(
+                    timestamp_ms=int(time.time() * 1000),
+                    dt_ms=16.0,
+                    frame_age_ms=4.0,
+                    yolo_inf_ms=5.0,
+                    adb_write_ms=1.0,
+                    dropped_frames=0,
+                    proc_cpu_pct=12.3,
+                    proc_ram_mb=145.6,
+                    sys_ram_pct=48.2,
+                )
+            )
+            report = bb.stop_session()
+            assert sdir is not None and report is not None
+            with open(sdir / "telemetry.csv", "r", encoding="utf-8") as fh:
+                rows = list(csv.reader(fh))
+            self.assertEqual(rows[0][-3:], ["proc_cpu_pct", "proc_ram_mb", "sys_ram_pct"])
+            self.assertEqual(rows[1][-3:], ["12.3", "145.6", "48.2"])
+            self.assertIn("Sistem ve Kaynak Kullanımı", report.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

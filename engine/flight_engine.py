@@ -39,6 +39,7 @@ from engine.settings_schema import (
     validate_settings_dict,
 )
 from engine.state import build_state_snapshot
+from engine.system_metrics import get_system_metrics_sampler
 
 
 @contextmanager
@@ -207,6 +208,7 @@ class FlightEngine:
         self._snapshot: Dict[str, Any] = {}
         self._controller_connected: bool = False
         self._controller_active: bool = False
+        self._metrics_sampler = get_system_metrics_sampler()
         self._dt_samples_ms: Deque[float] = deque(maxlen=512)
         self._loop_error_count: int = 0
         self._last_status_tick_ts: float = 0.0
@@ -1243,6 +1245,9 @@ class FlightEngine:
                     rth_fps=self._rth_fps if self._rth_active else 0.0,
                     pilot_hist_corr=self._rth_last_corr,
                     rth_stop_reason=self._rth_last_stop_reason,
+                    proc_cpu_pct=self._metrics_sampler.snapshot().proc_cpu_pct,
+                    proc_ram_mb=self._metrics_sampler.snapshot().proc_ram_mb,
+                    sys_ram_pct=self._metrics_sampler.snapshot().sys_ram_pct,
                 )
                 self.blackbox.submit_sample(bb_sample, small_frame)
 

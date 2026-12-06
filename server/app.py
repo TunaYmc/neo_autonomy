@@ -217,6 +217,11 @@ def create_app(
         _require_cookie(request)
         diag = engine.get_diag_snapshot()
         diag["preview"] = preview.get_stats()
+        diag["system"] = engine._metrics_sampler.snapshot_dict() if hasattr(engine, "_metrics_sampler") else {
+            "proc_cpu_pct": 0.0,
+            "proc_ram_mb": 0.0,
+            "sys_ram_pct": 0.0,
+        }
         diag["ws"] = {
             "clients": len(clients),
             "controller_connected": controller_slot is not None,

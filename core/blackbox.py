@@ -116,6 +116,9 @@ class BlackBoxSample:
     rth_scan_step: int = 0
     rth_fps: float = 0.0
     pilot_hist_corr: float = 0.0
+    proc_cpu_pct: float = 0.0
+    proc_ram_mb: float = 0.0
+    sys_ram_pct: float = 0.0
 
 
 @dataclass
@@ -194,6 +197,9 @@ class BlackBoxRecorder:
         "rth_scan_step",
         "rth_fps",
         "pilot_hist_corr",
+        "proc_cpu_pct",
+        "proc_ram_mb",
+        "sys_ram_pct",
     ]
 
     def __init__(self, config: Optional[AppConfig] = None, base_dir: Optional[Path] = None) -> None:
@@ -251,6 +257,9 @@ class BlackBoxRecorder:
         self._rth_max_scan_step: int = 0
         self._rth_fps_samples: List[float] = []
         self._rth_stop_reason: str = ""
+        self._proc_cpu_samples: List[float] = []
+        self._proc_ram_samples: List[float] = []
+        self._sys_ram_samples: List[float] = []
         self._incident_log: List[Dict[str, Any]] = []
 
     @property
@@ -336,6 +345,9 @@ class BlackBoxRecorder:
         self._rth_max_scan_step = 0
         self._rth_fps_samples.clear()
         self._rth_stop_reason = ""
+        self._proc_cpu_samples.clear()
+        self._proc_ram_samples.clear()
+        self._sys_ram_samples.clear()
         self._incident_log.clear()
 
         self._last_flush_mono = time.monotonic()
@@ -492,6 +504,10 @@ class BlackBoxRecorder:
         self._adb_samples.append(sample.adb_write_ms)
         self._age_samples.append(sample.frame_age_ms)
         self._jerk_samples.append(sample.cmd_jerk)
+        if sample.proc_cpu_pct > 0.0 or sample.proc_ram_mb > 0.0 or sample.sys_ram_pct > 0.0:
+            self._proc_cpu_samples.append(sample.proc_cpu_pct)
+            self._proc_ram_samples.append(sample.proc_ram_mb)
+            self._sys_ram_samples.append(sample.sys_ram_pct)
         profile = str(self._session_meta.get("profile", "BALANCED"))
         jerk_thresh = 45.0 * {"CINEMATIC": 0.70, "BALANCED": 1.00, "DYNAMIC": 1.60}.get(profile, 1.00)
         if sample.cmd_jerk > jerk_thresh:
@@ -846,6 +862,9 @@ class BlackBoxRecorder:
             int(s.rth_scan_step),
             round(s.rth_fps, 2),
             round(s.pilot_hist_corr, 4),
+            round(s.proc_cpu_pct, 1),
+            round(s.proc_ram_mb, 1),
+            round(s.sys_ram_pct, 1),
         ]
 
     @staticmethod
@@ -894,6 +913,19 @@ class BlackBoxRecorder:
             f"- **Tahmin Modu (`KALMAN_COAST`):** {self._coast_frames} kare | **Kayıp (`LOST`):** {self._lost_frames} kare",
             "",
         ]
+        if self._proc_cpu_samples or self._proc_ram_samples:
+            cpu_avg, cpu_p95, cpu_max = self._stats(self._proc_cpu_samples)
+            ram_avg, ram_p95, ram_max = self._stats(self._proc_ram_samples)
+            sys_avg, sys_p95, sys_max = self._stats(self._sys_ram_samples)
+            lines.extend(
+                [
+                    "## Sistem ve Kaynak Kullanımı",
+                    f"- **Süreç CPU (`proc_cpu_pct`):** ort={cpu_avg:.1f}%, P95={cpu_p95:.1f}%, maks={cpu_max:.1f}%",
+                    f"- **Süreç RAM (`proc_ram_mb`):** ort={ram_avg:.1f} MB, P95={ram_p95:.1f} MB, maks={ram_max:.1f} MB",
+                    f"- **Sistem RAM (`sys_ram_pct`):** ort={sys_avg:.1f}%, P95={sys_p95:.1f}%, maks={sys_max:.1f}%",
+                    "",
+                ]
+            )
         if self._rth_states_seen or self._rth_stop_reason:
             rth_fps_avg = (
                 sum(self._rth_fps_samples) / len(self._rth_fps_samples)
