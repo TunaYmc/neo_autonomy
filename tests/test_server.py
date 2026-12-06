@@ -310,6 +310,50 @@ class TestWebServer(unittest.TestCase):
         self.assertIn("rth_enabled", keys)
         self.assertIn("key_rth_toggle", keys)
 
+    def test_web_main_browser_flags_default_app_and_no_browser(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import web_main
+
+        url = "http://127.0.0.1:12345/?token=abc"
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / ".web_profile"
+
+            # Default mode: opens system default browser via webbrowser.open(url, new=2)
+            with patch.object(web_main.webbrowser, "open") as mock_open, patch.object(
+                web_main, "_find_chrome_or_edge"
+            ) as mock_find:
+                web_main._launch_browser(url, pdir)
+                mock_open.assert_called_once_with(url, new=2)
+                mock_find.assert_not_called()
+
+            # App mode with Chrome present: launches --app subprocess
+            with patch.object(web_main, "_find_chrome_or_edge", return_value="/usr/bin/chrome"), patch.object(
+                web_main.subprocess, "Popen"
+            ) as mock_popen, patch.object(web_main.webbrowser, "open") as mock_open:
+                web_main._launch_browser(url, pdir, mode="app")
+                mock_popen.assert_called_once()
+                mock_open.assert_not_called()
+
+            # --no-browser CLI flag skips _launch_browser; default CLI calls mode="default"
+            fake_engine = MagicMock()
+            fake_engine.run_loop.return_value = None
+            with patch.object(web_main, "acquire_process_lock", return_value=Path(tmp) / ".lock"), patch.object(
+                web_main, "release_process_lock"
+            ), patch.object(web_main, "FlightEngine", return_value=fake_engine), patch.object(
+                web_main, "create_app", return_value=MagicMock()
+            ), patch.object(web_main.uvicorn, "Server") as mock_srv, patch.object(
+                web_main, "_wait_for_health", return_value=True
+            ), patch.object(web_main, "_launch_browser") as mock_launch:
+                mock_srv.return_value.run.return_value = None
+                rc1 = web_main.main(["--source", "window", "--no-browser"])
+                self.assertEqual(rc1, 0)
+                mock_launch.assert_not_called()
+
+                rc2 = web_main.main(["--source", "window"])
+                self.assertEqual(rc2, 0)
+                mock_launch.assert_called_once()
+                self.assertEqual(mock_launch.call_args.kwargs.get("mode"), "default")
+
 
 if __name__ == "__main__":
     unittest.main()

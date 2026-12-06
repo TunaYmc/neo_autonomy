@@ -93,7 +93,7 @@ python3 -m unittest discover -s tests -v
 
 ## Web Arayüzü (`web_main.py`)
 
-PySide6 masaüstü arayüzünün yanında, **Chrome** (`--app` modu) üzerinden açılan saf HTML/CSS/ES modüllü yerel kontrol arayüzüdür. Tüm görüntü işleme, YOLOv8, PD, ADB dokunma, DualSense ve kara kutu mantığı Python ana thread'inde çalışır; tarayıcı yalnızca ekran ve kumanda panelidir.
+PySide6 masaüstü arayüzünün yanında, sistemin **varsayılan tarayıcısında** açılan saf HTML/CSS/ES modüllü yerel kontrol arayüzüdür. Tüm görüntü işleme, YOLOv8, PD, ADB dokunma, DualSense ve kara kutu mantığı Python ana thread'inde çalışır; tarayıcı yalnızca ekran ve kumanda panelidir.
 
 > **UYARI: ESKİ MASAÜSTÜ ARAYÜZÜNÜ (`main.py`) VE WEB ARAYÜZÜNÜ (`web_main.py`) AYNI ANDA ÇALIŞTIRMAYIN!**
 > İki süreç aynı anda çalıştırılırsa aynı telefona dokunma komutu göndermeye çalışır. Ortak `.neo_autonomy.lock` kilit dosyası aynı anda ikinci sürecin açılmasını engeller.
@@ -103,25 +103,26 @@ PySide6 masaüstü arayüzünün yanında, **Chrome** (`--app` modu) üzerinden 
    ```bash
    pip install -r requirements-web.txt
    ```
-   *(Paketler: `fastapi`, `uvicorn`, `av` / PyAV)*
+   *(Paketler: `fastapi`, `uvicorn`, `websockets`, `av` / PyAV)*
 2. Başlatın:
    ```bash
    python web_main.py
    ```
+   - Varsayılan olarak yerel kontrol URL'si sistem varsayılan tarayıcınızda yeni sekmede (`webbrowser.open(..., new=2)`) açılır (`--browser default`).
+   - İsteğe bağlı Chrome/Edge uygulama penceresi modu: `python web_main.py --browser app`.
+   - Tarayıcı açmadan yalnızca sunucuyu başlatmak için: `python web_main.py --no-browser`.
    - Varsayılan video kaynağı `--source direct` (pencere açmadan `scrcpy-server` ham H.264 + PyAV ile doğrudan akış; başarısız olursa otomatik olarak `WindowCaptureSource` yedeğine düşer).
    - İsteğe bağlı pencere yakalama modu: `python web_main.py --source window`.
-3. **Tarayıcı gereksinimi:** Chrome veya Edge otomatik olarak `--app=URL` modunda (`.web_profile/` ayrı profili ile) açılır. Bulunamazsa varsayılan tarayıcı açılır ve uygulama modu olmadığı uyarısı verilir.
 
 ### Güvenlik Modeli ve Kısayollar
 - Sunucu **yalnızca `127.0.0.1`** üzerinde rastgele boş bir porta bağlanır (LAN/telefon erişimi kapalıdır).
 - Her açılışta tek seferlik `secrets.token_urlsafe(32)` token üretilir, doğrulandıktan sonra `HttpOnly; SameSite=strict` çereze alınır ve adres çubuğundan temizlenir (`302`).
 - WebSocket (`/ws`) `Origin` ve `Host` doğrulaması, sıkı CSP (`default-src 'self'`, inline script yok) ve **tek kontrolcü** kuralı uygulanır (ikinci sekme salt-okunurdur).
-- **1,5 sn kopma kuralı:** Kontrolcü sekmeden 1,5 sn mesaj (`ping` dahil) gelmezse otonom takip otomatik durdurulur ve dron `HOVER`'a geçer.
-- **Kısayollar:** `Space` (Takip Başlat/Durdur), `Escape` (her koşulda anında Acil Durdur / Hover), `G` (Kara Kutu yer imi). **Gerçek acil durdurma her zaman DualSense Daire tuşudur** (tarayıcı odak kaybederse klavye çalışmaz).
+- **1,5 sn kopma kuralı:** Kontrolcü sekmeden 1,5 sn mesaj (`ping` dahil) gelmezse (veya sekme kapatılırsa) otonom takip otomatik durdurulur ve dron `HOVER`'a geçer.
+- **Kısayollar:** `Space` (Takip Başlat/Durdur), `Escape` (her koşulda anında Acil Durdur / Hover), `G` (Kara Kutu yer imi), `R` (Hibrit RTH Başlat/İptal). **Gerçek acil durdurma her zaman DualSense Daire tuşudur** (tarayıcı odak kaybederse klavye çalışmaz).
 
 ### Bilinen Kısıtlar
-- Chrome `--app` modunda `Ctrl+W` veya `Alt+F4` pencereyi kapatabilir; uçuş sırasında sekme/pencere kapanırsa 1,5 sn kopma→hover kuralı devreye girer ve yeniden bağlanılabilir (süreç **Kapat** butonu veya `Ctrl+C` ile kapatılır).
-- Hibrit RTH ve Pilot Profili Web arayüzünde gizlidir / kapsam dışıdır.
+- Tarayıcı sekmesi `Ctrl+W` / `Cmd+W` ile kapatılırsa ~1,5 sn kopma→hover kuralı devreye girer; süreç **Kapat** butonu veya terminalden `Ctrl+C` ile kapatılır.
 - Çevrimdışı öz-test sayfası: uygulama açıkken `/static/selftest.html`.
 
 ### Sorun Giderme

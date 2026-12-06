@@ -114,25 +114,27 @@ def _wait_for_health(port: int, timeout_sec: float = 15.0) -> bool:
     return False
 
 
-def _launch_browser(url: str, profile_dir: Path) -> None:
-    exe = _find_chrome_or_edge()
-    if exe:
-        profile_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            exe,
-            f"--app={url}",
-            f"--user-data-dir={profile_dir}",
-            "--window-size=1380,820",
-            "--no-first-run",
-            "--disable-features=Translate",
-        ]
-        try:
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        except OSError as exc:
-            print(f"[WEB] Tarayıcı başlatılamadı ({exc}), varsayılan tarayıcıya düşülüyor.")
-    print("[WEB] UYARI: Chrome/Edge bulunamadı — uygulama modu yok, varsayılan tarayıcı açılıyor.")
-    webbrowser.open(url)
+def _launch_browser(url: str, profile_dir: Path, mode: str = "default") -> None:
+    if mode == "app":
+        exe = _find_chrome_or_edge()
+        if exe:
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                exe,
+                f"--app={url}",
+                f"--user-data-dir={profile_dir}",
+                "--window-size=1380,820",
+                "--no-first-run",
+                "--disable-features=Translate",
+            ]
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except OSError as exc:
+                print(f"[WEB] Tarayıcı başlatılamadı ({exc}), sistem varsayılan tarayıcısına düşülüyor.")
+        else:
+            print("[WEB] UYARI: Chrome/Edge bulunamadı — sistem varsayılan tarayıcısı açılıyor.")
+    webbrowser.open(url, new=2)
 
 
 def _global_excepthook(exc_type, exc_value, exc_tb) -> None:  # noqa: ANN001
@@ -175,6 +177,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         choices=("direct", "window"),
         default="direct",
         help="Video akış kaynağı: direct (PyAV H.264) veya window (pencere yakalama)",
+    )
+    parser.add_argument(
+        "--browser",
+        choices=("default", "app"),
+        default="default",
+        help="Tarayıcı açılış modu: default (sistem varsayılan tarayıcısı) veya app (Chrome/Edge uygulama penceresi)",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Tarayıcıyı otomatik açma; yalnızca yerel URL'yi yazdır.",
     )
     cli_args = parser.parse_args(argv)
 
@@ -232,8 +245,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 1
 
         launch_url = f"http://127.0.0.1:{port}/?token={token}"
-        _launch_browser(launch_url, root_dir / ".web_profile")
-        print(f"[WEB] Arayüz hazır: http://127.0.0.1:{port}/")
+        if not cli_args.no_browser:
+            _launch_browser(launch_url, root_dir / ".web_profile", mode=cli_args.browser)
+        print(
+            f"[WEB] Arayüz hazır: http://127.0.0.1:{port}/ "
+            "(Sekme kapatılırsa ~1.5 sn içinde otomatik HOVER devreye girer.)"
+        )
 
         # Main thread runs DualSense + control loop (SDL2 requirement)
         engine.run_loop()
