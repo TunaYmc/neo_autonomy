@@ -45,6 +45,8 @@ if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
     sys.modules["torch"] = fake_torch
 
 from config import AppConfig
+from core.adb_bridge import ADBBridge
+from core.blackbox import BlackBoxRecorder
 from core.desktop_workers import InferenceWorker
 from core.health_guard import Alert, HealthGuard
 from core.pd_controller import PDController
@@ -199,7 +201,7 @@ class _FakeBlackBox:
     def stop_session(self) -> None:
         self.is_active = False
 
-    def record_frame(self, sample, _frame) -> None:
+    def submit_sample(self, sample, _frame) -> None:
         self.samples.append(sample)
 
     def trigger_incident(self, _kind: str, _reason: str) -> None:
@@ -741,6 +743,93 @@ class TestFlightEngine(unittest.TestCase):
             self.assertLessEqual(len(eng._dt_samples_ms), 512)
             self.assertLessEqual(len(eng._cmd_queue._recent_order), 1024)
             eng.shutdown()
+
+    def test_real_core_classes_active_tracking_and_blackbox_bookmark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig()
+            cfg.calibration_profile_path = str(Path(tmp) / "calibration_profile.json")
+            cfg.blackbox_logs_dir = str(Path(tmp) / "logs")
+            adb = _SpyADB(dual_touch=True, dual_ok=True)
+            tracker = VisionTracker(cfg, load_model=False)
+            tracker._det_model = object()  # type: ignore[assignment]
+            tracker._pose_model = object()  # type: ignore[assignment]
+            pd = PDController(cfg)
+            health = HealthGuard(cfg)
+            bb = BlackBoxRecorder(cfg, base_dir=Path(tmp))
+            src = _FakeFrameSource(1280, 720)
+            demo = _FakeDemoSource()
+            inf_w = _FakeInferenceWorker(tracker)
+            hw = _FakeHealthWorker()
+
+            det = Detection(track_id=7, cls_id=0, label="person", conf=0.92, x1=520, y1=220, x2=620, y2=420)
+            inf_w.next_res = TrackResult(
+                detections=[det],
+                locked_target=det,
+                target_lost=False,
+                missing_duration_sec=0.0,
+                smooth_cx=570.0,
+                smooth_cy=320.0,
+                smooth_area=20000.0,
+                smooth_height=200.0,
+                seq=1,
+                frame_ts=time.monotonic(),
+                track_state="LOCKED",
+            )
+
+            eng = FlightEngine(
+                cfg,
+                adb=adb,  # type: ignore[arg-type]
+                tracker=tracker,
+                pd=pd,
+                dualsense=_FakeDualSense(),  # type: ignore[arg-type]
+                health=health,
+                blackbox=bb,
+                frame_source=src,
+                demo_source=demo,  # type: ignore[arg-type]
+                capture_worker=_FakeCaptureWorker(),  # type: ignore[arg-type]
+                inference_worker=inf_w,
+                health_worker=hw,  # type: ignore[arg-type]
+                load_models_async=False,
+                start_workers=False,
+            )
+            try:
+                eng.status_tick()
+                eng.step_tick()
+                # Calibrate right & left + lock target directly on real tracker
+                eng.enqueue_command(Command(1, "calibrate_side", {"side": "RIGHT"}))
+                eng.enqueue_command(Command(2, "canvas_click", {"fx": 1000, "fy": 540, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(3, "calibrate_side", {"side": "LEFT"}))
+                eng.enqueue_command(Command(4, "canvas_click", {"fx": 280, "fy": 540, "fw": 1280, "fh": 720}))
+                eng.step_tick()
+                tracker.locked_track_id = 7
+                tracker.target_area = 20000.0
+                tracker.target_height = 200.0
+                eng._set_step(4)
+
+                # Start tracking in FOLLOW mode -> BlackBoxRecorder active, submit_sample runs cleanly
+                eng.enqueue_command(Command(5, "toggle_tracking", {}))
+                eng.step_tick()
+                self.assertTrue(eng.get_state_snapshot()["tracking_active"])
+                self.assertTrue(bb.is_active)
+
+                # Bookmark (G) + coasting + CIRCLE mode ticks
+                eng.enqueue_command(Command(6, "blackbox_bookmark", {}))
+                inf_w.next_res.frame_ts = time.monotonic()
+                inf_w.next_res.seq = 2
+                eng.step_tick()
+                self.assertEqual(eng.get_state_snapshot()["blackbox"]["bookmark_count"], 1)
+
+                inf_w.next_res.is_coasting = True
+                inf_w.next_res.track_state = "KALMAN_COAST"
+                eng.step_tick()
+
+                # Emergency stop cleanly stops tracking & blackbox
+                eng.request_emergency_stop()
+                eng.step_tick()
+                self.assertFalse(eng.get_state_snapshot()["tracking_active"])
+                self.assertEqual(eng._loop_error_count, 0)
+            finally:
+                eng.shutdown()
 
 
 if __name__ == "__main__":

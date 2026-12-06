@@ -163,6 +163,7 @@ class FlightEngine:
         self._last_err_x_sign: int = 1
         self._model_load_error: Optional[str] = None
         self._rth_enabled: bool = bool(self.config.rth_enabled)
+        self._blackbox_bookmark_count: int = 0
 
         self._critical_overlay: str = ""
         self._latest_alert: Alert = Alert(
@@ -1049,8 +1050,11 @@ class FlightEngine:
                     frame_luma=track_res.frame_luma,
                     blur_score=track_res.blur_score,
                     ego_motion_px=track_res.ego_motion_px,
+                    dynamic_conf_thresh=track_res.dynamic_conf_thresh,
+                    coast_taper=track_res.coast_taper,
+                    search_yaw_active=self._yaw_search_active,
                 )
-                self.blackbox.record_frame(bb_sample, small_frame)
+                self.blackbox.submit_sample(bb_sample, small_frame)
 
             inst_fps = 1.0 / dt
             self._fps_smooth = (
@@ -1600,6 +1604,7 @@ class FlightEngine:
         if not self.blackbox.is_active:
             return
         self.blackbox.trigger_incident("MANUAL_BOOKMARK", source)
+        self._blackbox_bookmark_count += 1
         alert = Alert(
             severity="info",
             title="KARA KUTU KAYDEDİLDİ",
@@ -1678,6 +1683,7 @@ class FlightEngine:
             self.health.mark_frame_received()
             self.pd.reset()
             self._prev_cmd_tuple = (0.0, 0.0, 0.0)
+            self._blackbox_bookmark_count = 0
             self.blackbox.start_session(
                 {
                     "profile": self._flight_profile,
@@ -1930,7 +1936,7 @@ class FlightEngine:
                 adb_write_ms=self._last_adb_write_ms,
                 blackbox_active=self.blackbox.is_active,
                 blackbox_bookmark_count=int(
-                    getattr(self.blackbox, "bookmark_count", 0)
+                    getattr(self.blackbox, "bookmark_count", self._blackbox_bookmark_count)
                 ),
                 controller_connected=self._controller_connected,
                 controller_active=self._controller_active,
