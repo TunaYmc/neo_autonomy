@@ -136,7 +136,9 @@ Diğer genel ack reason kodları: `read_only`, `rate_limited`, `unknown_command`
   - Chrome `--app` modunda `Ctrl+W` / `Alt+F4` tarayıcıyı kapatabilir; 1.5 sn kopma→hover kuralı ile karşılanır.
   - Tek ekranda Chrome penceresi `scrcpy` penceresini örtebilir (Faz 3'te doğrudan akış / WGC ile çözülecek).
   - Geliştirme ortamı Linux olduğu için Windows (`PrintWindow`, `timeBeginPeriod(1)`, `GetGuiResources`) ve macOS (`Quartz`, `.app` Chrome yolu) yolları kodlanıp birim testlerle sınanacak, gerçek donanım doğrulaması kullanıcı tarafından yapılacaktır.
-- **Açık sorular (Kullanıcıdan onay beklenenler):**
-  1. `requirements-web.txt` için yeni bağımlılık onayı (`fastapi`, `uvicorn`, Faz 3 için `av` (PyAV), Faz 6 testleri için `playwright`).
-  2. `.web_profile/` ve `.web_uploads/` (ve kilit dosyası `.neo_autonomy.web.lock`) `.gitignore`'a eklensin mi?
-  3. Kurulu `scrcpy` ve `adb` sürümleri nedir? NCNN modelleri (`yolov8n_ncnn_model`, `yolov8n-pose_ncnn_model`) bilgisayarda yüklü mü, ilk açılışta indirme izni var mı?
+- **Açık sorular ve Son Durum (Faz 0–7 Tamamlandı):**
+  1. `requirements-web.txt`: `fastapi>=0.110.0`, `uvicorn>=0.27.0`, `av>=12.0.0` (Seçenek A1 onaylandı; Playwright yerine `web/selftest.html` + manuel kontrol listesi kullanıldı).
+  2. `.gitignore`: `.web_profile/`, `.web_uploads/` ve ortak tek kilit dosyası `.neo_autonomy.lock` eklendi.
+  3. Gerçek donanım doğrulaması (Windows + Nothing Phone 3, `scrcpy 5.0.1`, `adb 37.0.1`):
+     - `DirectStreamSource` (PyAV) doğrudan açıldı: **61.1 FPS**, **Kare Yaşı 5 ms**, **WS 6 ms**, **YOLOv8 Algılama 13 ms**, 2-parmak dokunma köprüsü aktif.
+     - Eski arayüz (`ui/`, `main.py`) yerinde ve çalışır durumda korundu.

@@ -88,3 +88,46 @@ Kurulumu tamamladıktan sonra her kullanımda yalnızca şu adımları izleyin:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## Web Arayüzü (`web_main.py`)
+
+PySide6 masaüstü arayüzünün yanında, **Chrome** (`--app` modu) üzerinden açılan saf HTML/CSS/ES modüllü yerel kontrol arayüzüdür. Tüm görüntü işleme, YOLOv8, PD, ADB dokunma, DualSense ve kara kutu mantığı Python ana thread'inde çalışır; tarayıcı yalnızca ekran ve kumanda panelidir.
+
+> **UYARI: ESKİ MASAÜSTÜ ARAYÜZÜNÜ (`main.py`) VE WEB ARAYÜZÜNÜ (`web_main.py`) AYNI ANDA ÇALIŞTIRMAYIN!**
+> İki süreç aynı anda çalıştırılırsa aynı telefona dokunma komutu göndermeye çalışır. Ortak `.neo_autonomy.lock` kilit dosyası aynı anda ikinci sürecin açılmasını engeller.
+
+### Kurulum ve Çalıştırma
+1. Temel bağımlılıklara ek olarak web bağımlılıklarını kurun:
+   ```bash
+   pip install -r requirements-web.txt
+   ```
+   *(Paketler: `fastapi`, `uvicorn`, `av` / PyAV)*
+2. Başlatın:
+   ```bash
+   python web_main.py
+   ```
+   - Varsayılan video kaynağı `--source direct` (pencere açmadan `scrcpy-server` ham H.264 + PyAV ile doğrudan akış; başarısız olursa otomatik olarak `WindowCaptureSource` yedeğine düşer).
+   - İsteğe bağlı pencere yakalama modu: `python web_main.py --source window`.
+3. **Tarayıcı gereksinimi:** Chrome veya Edge otomatik olarak `--app=URL` modunda (`.web_profile/` ayrı profili ile) açılır. Bulunamazsa varsayılan tarayıcı açılır ve uygulama modu olmadığı uyarısı verilir.
+
+### Güvenlik Modeli ve Kısayollar
+- Sunucu **yalnızca `127.0.0.1`** üzerinde rastgele boş bir porta bağlanır (LAN/telefon erişimi kapalıdır).
+- Her açılışta tek seferlik `secrets.token_urlsafe(32)` token üretilir, doğrulandıktan sonra `HttpOnly; SameSite=strict` çereze alınır ve adres çubuğundan temizlenir (`302`).
+- WebSocket (`/ws`) `Origin` ve `Host` doğrulaması, sıkı CSP (`default-src 'self'`, inline script yok) ve **tek kontrolcü** kuralı uygulanır (ikinci sekme salt-okunurdur).
+- **1,5 sn kopma kuralı:** Kontrolcü sekmeden 1,5 sn mesaj (`ping` dahil) gelmezse otonom takip otomatik durdurulur ve dron `HOVER`'a geçer.
+- **Kısayollar:** `Space` (Takip Başlat/Durdur), `Escape` (her koşulda anında Acil Durdur / Hover), `G` (Kara Kutu yer imi). **Gerçek acil durdurma her zaman DualSense Daire tuşudur** (tarayıcı odak kaybederse klavye çalışmaz).
+
+### Bilinen Kısıtlar
+- Chrome `--app` modunda `Ctrl+W` veya `Alt+F4` pencereyi kapatabilir; uçuş sırasında sekme/pencere kapanırsa 1,5 sn kopma→hover kuralı devreye girer ve yeniden bağlanılabilir (süreç **Kapat** butonu veya `Ctrl+C` ile kapatılır).
+- Hibrit RTH ve Pilot Profili Web arayüzünde gizlidir / kapsam dışıdır.
+- Çevrimdışı öz-test sayfası: uygulama açıkken `/static/selftest.html`.
+
+### Sorun Giderme
+- **Port / başlangıç hatası:** `web_main.py` otomatik boş port seçer; 15 sn içinde `/health` yanıt vermezse net hata verip kapanır.
+- **Token / 401 hatası:** Tarayıcıyı ilk açılan URL dışından manuel açtıysanız eski çerez geçersizdir; `web_main.py`'yi yeniden başlatın.
+- **Kilit dosyası (`.neo_autonomy.lock`):** Ölü sürece ait eski kilit otomatik temizlenir; çalışan bir `main.py` veya `web_main.py` varsa onu kapatmadan yenisi açılmaz.
+- **Doğrudan akışta kare gelmiyor:** `--source direct` başarısız olursa otomatik pencere yakalamaya düşer; elle zorlamak için `python web_main.py --source window` kullanın.
+- **Modeller hazırlanıyor uyarısı:** İlk açılışta `yolov8n.pt` / `yolov8n-pose.pt` indirilirken/yüklenirken **Takibi Başlat** kilitlidir; yükleme bitince otomatik açılır.
+
