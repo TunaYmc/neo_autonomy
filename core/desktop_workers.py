@@ -94,6 +94,11 @@ class InferenceWorker:
         )
         self._latest_latency_ms: float = 0.0
         self._latest_result_ts: float = 0.0
+        self._error_count: int = 0
+        self._consecutive_errors: int = 0
+        self._inference_failed: bool = False
+        self._last_error: str = ""
+        self._max_consecutive_errors: int = 5
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -133,6 +138,21 @@ class InferenceWorker:
             self._latest_latency_ms = 0.0
             self._latest_result_ts = 0.0
 
+    def get_error_stats(self) -> Tuple[int, int, bool, str]:
+        with self._lock:
+            return (
+                self._error_count,
+                self._consecutive_errors,
+                self._inference_failed,
+                self._last_error,
+            )
+
+    def clear_inference_failed(self) -> None:
+        with self._lock:
+            self._consecutive_errors = 0
+            self._inference_failed = False
+            self._last_error = ""
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             self._wake_event.wait(timeout=0.1)
@@ -149,13 +169,27 @@ class InferenceWorker:
                 continue
 
             t0 = time.perf_counter()
-            res = self._tracker.update(frame, frame_ts=frame_ts)
+            try:
+                res = self._tracker.update(frame, frame_ts=frame_ts)
+            except Exception as exc:
+                with self._lock:
+                    self._error_count += 1
+                    self._consecutive_errors += 1
+                    self._last_error = str(exc)
+                    if self._consecutive_errors >= self._max_consecutive_errors:
+                        self._inference_failed = True
+                    err_n = self._consecutive_errors
+                print(f"[INFERENCE-ERR] ({err_n}/{self._max_consecutive_errors}) {exc}")
+                continue
             latency_ms = (time.perf_counter() - t0) * 1000.0
             done_ts = time.monotonic()
             with self._lock:
                 self._latest_result = res
                 self._latest_latency_ms = latency_ms
                 self._latest_result_ts = done_ts
+                self._consecutive_errors = 0
+                self._inference_failed = False
+                self._last_error = ""
 
 
 class HealthPollWorker:

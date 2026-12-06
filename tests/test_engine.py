@@ -1,0 +1,623 @@
+"""Unit tests for Qt-free FlightEngine, schema, profile store, and hardened InferenceWorker."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import types
+import unittest
+
+import numpy as np
+
+if importlib.util.find_spec("pygame") is None and "pygame" not in sys.modules:
+    fake_pygame = types.ModuleType("pygame")
+    fake_pygame.get_init = lambda: True  # type: ignore[attr-defined]
+    fake_pygame.init = lambda: None  # type: ignore[attr-defined]
+    fake_pygame.event = types.SimpleNamespace(pump=lambda: None)  # type: ignore[attr-defined]
+    fake_pygame.joystick = types.SimpleNamespace(  # type: ignore[attr-defined]
+        JoystickType=object,
+        get_init=lambda: True,
+        init=lambda: None,
+        quit=lambda: None,
+        get_count=lambda: 0,
+    )
+    sys.modules["pygame"] = fake_pygame
+
+if importlib.util.find_spec("mss") is None and "mss" not in sys.modules:
+    fake_mss = types.ModuleType("mss")
+    fake_mss.mss = lambda: None  # type: ignore[attr-defined]
+    sys.modules["mss"] = fake_mss
+
+if importlib.util.find_spec("ultralytics") is None and "ultralytics" not in sys.modules:
+    fake_ultra = types.ModuleType("ultralytics")
+    fake_ultra.YOLO = object  # type: ignore[attr-defined]
+    sys.modules["ultralytics"] = fake_ultra
+
+if importlib.util.find_spec("torch") is None and "torch" not in sys.modules:
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))  # type: ignore[attr-defined]
+    sys.modules["torch"] = fake_torch
+
+from config import AppConfig
+from core.desktop_workers import InferenceWorker
+from core.health_guard import Alert, HealthGuard
+from core.pd_controller import PDController
+from core.vision_tracker import Detection, TrackResult
+from engine.commands import Command
+from engine.flight_engine import FlightEngine
+from engine.profile_store import load_profile, save_profile_atomic
+from engine.settings_schema import SETTINGS_KEYS, get_default_settings_dict, validate_settings_dict
+
+
+class _SpyADB:
+    def __init__(self, dual_touch: bool = True, dual_ok: bool = True) -> None:
+        self.supports_dual_touch = dual_touch
+        self.dual_ok = dual_ok
+        self.is_estop_latched = False
+        self.release_calls: list[bool] = []
+        self.dual_calls: list[tuple] = []
+        self.single_calls: list[tuple] = []
+        self.clear_latch_calls = 0
+
+    def release_touch(self, emergency: bool = False) -> bool:
+        self.release_calls.append(emergency)
+        if emergency:
+            self.is_estop_latched = True
+        return True
+
+    def clear_estop_latch(self) -> None:
+        self.is_estop_latched = False
+        self.clear_latch_calls += 1
+
+    def send_dual_touch(self, left_xy, right_xy, fw: int, fh: int, autonomous: bool = True) -> bool:
+        self.dual_calls.append((left_xy, right_xy, fw, fh, autonomous))
+        return self.dual_ok
+
+    def send_touch_move(self, x: int, y: int, fw: int, fh: int, autonomous: bool = True):
+        self.single_calls.append((x, y, fw, fh, autonomous))
+        return (True, x, y)
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeDualSense:
+    def __init__(self) -> None:
+        self.deadzone = 0.12
+        self.rth_hold_sec = 0.8
+        self.bookmark_debounce_sec = 0.5
+        self.estop_button_index = 1
+        self.pilot_save_button_index = 2
+        self.triangle_button_index = 3
+        self.rth_button_index = 9
+        self._connected = True
+        self.auto_active = False
+
+    def set_manual_callback(self, _cb) -> None:
+        pass
+
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def set_autonomous_active(self, active: bool) -> None:
+        self.auto_active = active
+
+    def poll(self):
+        return (0.0, 0.0, 0.0, 0.0, False)
+
+    def consume_estop_event(self) -> bool:
+        return False
+
+    def consume_disconnect_event(self) -> bool:
+        return False
+
+    def consume_override_event(self) -> bool:
+        return False
+
+    def consume_bookmark_event(self) -> bool:
+        return False
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+
+class _FakeFrameSource:
+    def __init__(self, fw: int = 1280, fh: int = 720, demo: bool = False) -> None:
+        self._demo = demo
+        self._running = True
+        self._stale = False
+        self._fresh_ts = time.monotonic()
+        self._dropped = 0
+        self.frame = np.zeros((fh, fw, 3), dtype=np.uint8)
+        self.ok = True
+
+    @property
+    def is_demo_mode(self) -> bool:
+        return self._demo
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    @property
+    def last_frame_is_stale(self) -> bool:
+        return self._stale
+
+    @property
+    def last_fresh_frame_ts(self) -> float:
+        return self._fresh_ts
+
+    @property
+    def dropped_frames(self) -> int:
+        return self._dropped
+
+    def start(self) -> bool:
+        self._running = True
+        return True
+
+    def stop(self) -> None:
+        self._running = False
+
+    def close(self) -> None:
+        self._running = False
+
+    def get_latest_frame_with_ts(self):
+        return (self.ok, self.frame, time.monotonic())
+
+
+class _FakeDemoSource(_FakeFrameSource):
+    def __init__(self) -> None:
+        super().__init__(demo=False)
+
+    def start_file(self, _path: str) -> bool:
+        self._demo = True
+        return True
+
+    def stop(self) -> None:
+        self._demo = False
+
+
+class _FakeBlackBox:
+    def __init__(self) -> None:
+        self.is_active = False
+        self.bookmark_count = 0
+        self.samples: list = []
+
+    def start_session(self, _meta: dict) -> None:
+        self.is_active = True
+
+    def stop_session(self) -> None:
+        self.is_active = False
+
+    def record_frame(self, sample, _frame) -> None:
+        self.samples.append(sample)
+
+    def trigger_incident(self, _kind: str, _reason: str) -> None:
+        self.bookmark_count += 1
+
+
+class _SpyTracker:
+    def __init__(self) -> None:
+        self.models_ready = True
+        self.device = "CPU"
+        self.locked_track_id: int | None = None
+        self.target_area: float | None = None
+        self.target_height: float | None = None
+        self.alpha_pos = 0.25
+        self.alpha_area = 0.12
+        self.distance_offset = 0
+        self.yaw_search = False
+        self.ego_px = 0.0
+        self.raise_on_update = False
+
+    def load_models(self) -> None:
+        self.models_ready = True
+
+    def warmup(self, _frame) -> None:
+        pass
+
+    def set_ema_alphas(self, a_pos: float, a_area: float) -> None:
+        self.alpha_pos = a_pos
+        self.alpha_area = a_area
+
+    def set_relative_distance_offset(self, offset: int) -> None:
+        self.distance_offset = offset
+
+    def set_yaw_search_active(self, active: bool) -> None:
+        self.yaw_search = active
+
+    def set_ego_motion_px(self, px: float) -> None:
+        self.ego_px = px
+
+    def clear_target(self) -> None:
+        self.locked_track_id = None
+        self.target_area = None
+        self.target_height = None
+
+    def select_target_at(self, _fx: float, _fy: float):
+        det = Detection(track_id=3, cls_id=0, label="person", conf=0.9, x1=500, y1=200, x2=600, y2=400)
+        self.locked_track_id = 3
+        self.target_area = float(det.area)
+        self.target_height = float(det.height)
+        return det
+
+    def select_roi(self, x1: float, y1: float, x2: float, y2: float):
+        det = Detection(track_id=99, cls_id=-1, label="ROI", conf=1.0, x1=int(x1), y1=int(y1), x2=int(x2), y2=int(y2))
+        self.locked_track_id = 99
+        self.target_area = float(det.area)
+        self.target_height = float(det.height)
+        return det
+
+    def update(self, _frame, frame_ts: float = 0.0) -> TrackResult:
+        if self.raise_on_update:
+            raise RuntimeError("boom inference")
+        det = (
+            Detection(track_id=self.locked_track_id, cls_id=0, label="person", conf=0.9, x1=500, y1=200, x2=600, y2=400)
+            if self.locked_track_id is not None
+            else None
+        )
+        return TrackResult(
+            detections=[det] if det is not None else [],
+            locked_target=det,
+            target_lost=False,
+            missing_duration_sec=0.0,
+            smooth_cx=550.0 if det is not None else None,
+            smooth_cy=300.0 if det is not None else None,
+            smooth_area=20000.0 if det is not None else None,
+            smooth_height=200.0 if det is not None else None,
+            seq=1,
+            frame_ts=frame_ts or time.monotonic(),
+            track_state="LOCKED" if det is not None else "STANDBY",
+        )
+
+
+class _FakeInferenceWorker(InferenceWorker):
+    def __init__(self, tracker) -> None:
+        super().__init__(tracker)
+        self.next_res: TrackResult | None = None
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    def submit_frame(self, frame: np.ndarray, frame_ts: float = 0.0) -> None:
+        pass
+
+    def get_latest_result(self):
+        if self.next_res is not None:
+            return (self.next_res, 4.2, time.monotonic())
+        return (self._tracker.update(np.zeros((10, 10, 3), dtype=np.uint8), frame_ts=time.monotonic()), 4.2, time.monotonic())
+
+
+class _FakeHealthWorker:
+    def __init__(self) -> None:
+        self.phone_ok = True
+        self.ds_ok = True
+        self.is_demo = False
+        self.landscape_ok = True
+        self.dual_touch = True
+        self.alert = Alert("ok", "Hazır", "Sistem hazır.")
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    def set_context(self, *_args, **_kwargs) -> None:
+        pass
+
+    def get_latest(self):
+        return (
+            (self.phone_ok, self.ds_ok, self.is_demo, self.landscape_ok, "CPU", self.dual_touch),
+            self.alert,
+        )
+
+
+class _FakeCaptureWorker:
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+
+def _make_engine(tmp_dir: str, dual_touch: bool = True, dual_ok: bool = True):
+    cfg = AppConfig()
+    cfg.calibration_profile_path = str(Path(tmp_dir) / "calibration_profile.json")
+    adb = _SpyADB(dual_touch=dual_touch, dual_ok=dual_ok)
+    tracker = _SpyTracker()
+    src = _FakeFrameSource(1280, 720)
+    demo = _FakeDemoSource()
+    inf_w = _FakeInferenceWorker(tracker)
+    hw = _FakeHealthWorker()
+    bb = _FakeBlackBox()
+    ds = _FakeDualSense()
+    eng = FlightEngine(
+        cfg,
+        adb=adb,  # type: ignore[arg-type]
+        tracker=tracker,  # type: ignore[arg-type]
+        dualsense=ds,  # type: ignore[arg-type]
+        health=HealthGuard(cfg),
+        blackbox=bb,  # type: ignore[arg-type]
+        frame_source=src,
+        demo_source=demo,  # type: ignore[arg-type]
+        capture_worker=_FakeCaptureWorker(),  # type: ignore[arg-type]
+        inference_worker=inf_w,
+        health_worker=hw,  # type: ignore[arg-type]
+        load_models_async=False,
+        start_workers=False,
+    )
+    return eng, adb, tracker, src, inf_w, hw
+
+
+class TestFlightEngine(unittest.TestCase):
+    def test_step_transitions_and_recalibrate_and_mode_drop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _adb, _tr, _src, _iw, _hw = _make_engine(tmp)
+            acks = []
+            eng.add_ack_listener(acks.append)
+
+            eng.status_tick()
+            self.assertEqual(eng.get_state_snapshot()["step"], 2)
+
+            # Calibrate right and left centers -> step 3
+            eng.enqueue_command(Command(1, "calibrate_side", {"side": "RIGHT"}))
+            eng.enqueue_command(Command(2, "canvas_click", {"fx": 1000, "fy": 540, "fw": 1280, "fh": 720}))
+            eng.enqueue_command(Command(3, "calibrate_side", {"side": "LEFT"}))
+            eng.enqueue_command(Command(4, "canvas_click", {"fx": 280, "fy": 540, "fw": 1280, "fh": 720}))
+            eng.step_tick()
+            self.assertEqual(eng.get_state_snapshot()["step"], 3)
+
+            # Select target -> step 4
+            eng.enqueue_command(Command(5, "canvas_click", {"fx": 550, "fy": 300, "fw": 1280, "fh": 720}))
+            eng.step_tick()
+            self.assertEqual(eng.get_state_snapshot()["step"], 4)
+
+            # Recalibrate -> resets custom centers & drops to step 2
+            eng._sync_default_joystick_geometry = lambda *_a: None  # type: ignore[method-assign]
+            eng.enqueue_command(Command(6, "recalibrate", {}))
+            eng.step_tick()
+            snap = eng.get_state_snapshot()
+            self.assertEqual(snap["step"], 2)
+            self.assertIsNone(snap["joystick"]["right"]["center"])
+            self.assertIsNone(snap["joystick"]["left"]["center"])
+
+            # Calibrate only right in FOLLOW -> step 3; switching to CIRCLE without left drops to step 2
+            eng.enqueue_command(Command(7, "calibrate_side", {"side": "RIGHT"}))
+            eng.enqueue_command(Command(8, "canvas_click", {"fx": 1000, "fy": 540, "fw": 1280, "fh": 720}))
+            eng.step_tick()
+            self.assertEqual(eng.get_state_snapshot()["step"], 3)
+            eng.enqueue_command(Command(9, "set_flight_mode", {"mode": "CIRCLE"}))
+            eng.step_tick()
+            self.assertEqual(eng.get_state_snapshot()["step"], 2)
+            eng.shutdown()
+
+    def test_presets_speed_limit_safe_mode_and_radius_clamping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _adb, tr, _src, _iw, _hw = _make_engine(tmp)
+            acks = []
+            eng.add_ack_listener(acks.append)
+
+            eng.enqueue_command(Command(1, "set_flight_profile", {"profile": "CINEMATIC"}))
+            eng.step_tick()
+            self.assertAlmostEqual(eng.pd.kp_roll, 0.95)
+            self.assertAlmostEqual(eng.pd.kp_pitch, 180.0)
+            self.assertAlmostEqual(tr.alpha_pos, 0.20)
+
+            eng.enqueue_command(Command(2, "set_flight_profile", {"profile": "DYNAMIC"}))
+            eng.step_tick()
+            self.assertAlmostEqual(eng.pd.kp_roll, 1.60)
+            self.assertAlmostEqual(eng.pd.kp_pitch, 270.0)
+            self.assertAlmostEqual(tr.alpha_area, 0.25)
+
+            # Safe mode speed clamp (80 -> 50)
+            eng.enqueue_command(Command(3, "set_max_speed", {"pct": 80}))
+            eng.step_tick()
+            self.assertEqual(eng.get_state_snapshot()["max_speed"], 50)
+            self.assertEqual(acks[-1].reason, "clamped_to_safe_mode")
+
+            # Radius clamping (9 -> 10, 600 -> 500)
+            eng.enqueue_command(Command(4, "set_joystick_radius", {"side": "RIGHT", "radius_px": 9}))
+            eng.enqueue_command(Command(5, "set_joystick_radius", {"side": "LEFT", "radius_px": 600}))
+            eng.step_tick()
+            snap = eng.get_state_snapshot()
+            self.assertEqual(snap["joystick"]["right"]["radius_px"], 10)
+            self.assertEqual(snap["joystick"]["left"]["radius_px"], 500)
+            self.assertTrue(acks[-2].data["clamped"])
+            self.assertTrue(acks[-1].data["clamped"])
+            eng.shutdown()
+
+    def test_center_validation_and_roi_min_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _adb, _tr, _src, _iw, _hw = _make_engine(tmp)
+            acks = []
+            eng.add_ack_listener(acks.append)
+            eng.status_tick()
+
+            # Portrait rejected
+            eng.enqueue_command(Command(1, "canvas_click", {"fx": 200, "fy": 400, "fw": 400, "fh": 800}))
+            # Invalid right joystick zone (too close to edge)
+            eng.enqueue_command(Command(2, "calibrate_side", {"side": "RIGHT"}))
+            eng.enqueue_command(Command(3, "canvas_click", {"fx": 1275, "fy": 715, "fw": 1280, "fh": 720}))
+            eng.step_tick()
+            self.assertEqual(acks[0].reason, "portrait_rejected")
+            self.assertEqual(acks[2].reason, "invalid_joystick_zone")
+
+            # Calibrate valid right -> step 3, then ROI < 20 px rejected
+            eng.enqueue_command(Command(4, "canvas_click", {"fx": 1000, "fy": 540, "fw": 1280, "fh": 720}))
+            eng.enqueue_command(Command(5, "roi_select", {"x1": 100, "y1": 100, "x2": 115, "y2": 115, "fw": 1280, "fh": 720}))
+            eng.step_tick()
+            self.assertEqual(acks[-1].reason, "roi_too_small")
+            self.assertFalse(acks[-1].ok)
+            eng.shutdown()
+
+    def test_target_lost_frame_freeze_and_estop_latch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, tr, src, iw, _hw = _make_engine(tmp)
+            eng.status_tick()
+            eng.step_tick()
+            eng.enqueue_command(Command(1, "canvas_click", {"fx": 1000, "fy": 540, "fw": 1280, "fh": 720}))
+            eng.enqueue_command(Command(2, "canvas_click", {"fx": 550, "fy": 300, "fw": 1280, "fh": 720}))
+            eng.enqueue_command(Command(3, "toggle_tracking", {}))
+            eng.step_tick()
+            self.assertTrue(eng.get_state_snapshot()["tracking_active"])
+
+            # Target lost -> hover + step 3
+            iw.next_res = TrackResult(detections=[], locked_target=None, target_lost=True, missing_duration_sec=1.3)
+            eng.step_tick()
+            snap = eng.get_state_snapshot()
+            self.assertFalse(snap["tracking_active"])
+            self.assertEqual(snap["step"], 3)
+
+            # Re-lock, start tracking, then emergency stop -> latch set, cleared on next start
+            iw.next_res = None
+            eng.enqueue_command(Command(4, "canvas_click", {"fx": 550, "fy": 300, "fw": 1280, "fh": 720}))
+            eng.enqueue_command(Command(5, "toggle_tracking", {}))
+            eng.step_tick()
+            self.assertTrue(eng.get_state_snapshot()["tracking_active"])
+
+            eng.request_emergency_stop()
+            eng.step_tick()
+            self.assertFalse(eng.get_state_snapshot()["tracking_active"])
+            self.assertTrue(adb.is_estop_latched)
+            self.assertIn(True, adb.release_calls)
+
+            eng.enqueue_command(Command(6, "toggle_tracking", {}))
+            eng.step_tick()
+            self.assertFalse(adb.is_estop_latched)
+            self.assertTrue(eng.get_state_snapshot()["tracking_active"])
+
+            # Frame freeze stops tracking
+            src._stale = True
+            eng.health._last_frame_ts = time.monotonic() - 2.0
+            eng.step_tick()
+            self.assertFalse(eng.get_state_snapshot()["tracking_active"])
+            eng.shutdown()
+
+    def test_watchdog_and_dual_touch_drop_and_dedup_and_invalid_cmd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, _tr, _src, _iw, _hw = _make_engine(tmp, dual_touch=True, dual_ok=False)
+            acks = []
+            eng.add_ack_listener(acks.append)
+            eng.config.ui_watchdog_timeout_sec = 0.08
+            eng.status_tick()
+            eng.step_tick()
+
+            # Calibrate both + select target
+            eng.enqueue_command(Command(1, "calibrate_side", {"side": "RIGHT"}))
+            eng.enqueue_command(Command(2, "canvas_click", {"fx": 1000, "fy": 540, "fw": 1280, "fh": 720}))
+            eng.enqueue_command(Command(3, "calibrate_side", {"side": "LEFT"}))
+            eng.enqueue_command(Command(4, "canvas_click", {"fx": 280, "fy": 540, "fw": 1280, "fh": 720}))
+            eng.enqueue_command(Command(5, "canvas_click", {"fx": 550, "fy": 300, "fw": 1280, "fh": 720}))
+            eng.enqueue_command(Command(6, "set_flight_mode", {"mode": "CIRCLE"}))
+            eng.enqueue_command(Command(7, "toggle_tracking", {}))
+            eng.step_tick()
+            # CIRCLE mode with dual_ok=False stops tracking on dual-touch drop
+            self.assertFalse(eng.get_state_snapshot()["tracking_active"])
+
+            # FOLLOW mode with dual_ok=False falls back to single touch
+            eng.enqueue_command(Command(8, "set_flight_mode", {"mode": "FOLLOW"}))
+            eng.enqueue_command(Command(9, "toggle_tracking", {}))
+            eng.step_tick()
+            self.assertTrue(eng.get_state_snapshot()["tracking_active"])
+            self.assertGreater(len(adb.single_calls), 0)
+
+            # Duplicate command id rejected
+            rej = eng.enqueue_command(Command(9, "toggle_tracking", {}))
+            self.assertIsNotNone(rej)
+            self.assertEqual(rej.reason, "duplicate_id")  # type: ignore[union-attr]
+
+            # Invalid command does not mutate state
+            eng.enqueue_command(Command(10, "nonexistent_cmd", {}))
+            eng.step_tick()
+            self.assertEqual(acks[-1].reason, "unknown_command")
+            self.assertTrue(eng.get_state_snapshot()["tracking_active"])
+
+            # Watchdog triggers when heartbeat stops > ui_watchdog_timeout_sec
+            eng.start_watchdog()
+            eng._heartbeat_ts = time.monotonic() - 0.5
+            time.sleep(0.15)
+            self.assertFalse(eng._is_tracking)
+            self.assertIn(True, adb.release_calls)
+            eng.shutdown()
+
+    def test_schema_keys_match_main_window_and_atomic_validation(self) -> None:
+        src = (Path(__file__).resolve().parent.parent / "ui" / "main_window.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(src)
+        mw_keys = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_collect_settings_dict":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Dict):
+                        mw_keys = tuple(ast.literal_eval(k) for k in sub.value.keys)
+                        break
+        self.assertIsNotNone(mw_keys)
+        self.assertEqual(set(SETTINGS_KEYS), set(mw_keys))  # type: ignore[arg-type]
+
+        # Atomic apply_settings validation
+        ok, _cleaned, errors = validate_settings_dict(
+            {"safe_mode_speed_limit": 0.6, "key_emergency_stop": ""}
+        )
+        self.assertFalse(ok)
+        self.assertIn("key_emergency_stop", errors)
+        defaults = get_default_settings_dict()
+        ok2, cleaned2, errors2 = validate_settings_dict(defaults)
+        self.assertTrue(ok2)
+        self.assertEqual(errors2, {})
+        self.assertEqual(set(cleaned2.keys()), set(SETTINGS_KEYS))
+
+    def test_profile_store_compat_and_inference_worker_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "calibration_profile.json"
+            sample = {
+                "left_center": [280.0, 540.0],
+                "right_center": [1000.0, 540.0],
+                "left_center_ratio": [0.22, 0.75],
+                "right_center_ratio": [0.78, 0.75],
+                "left_radius": 120,
+                "right_radius": 130,
+                "flight_profile": "BALANCED",
+                "follow_distance_pct": 14,
+                "max_speed_pct": 50,
+                "advanced_settings": {"safe_mode_enabled": True},
+            }
+            self.assertTrue(save_profile_atomic(p, sample))
+            loaded = load_profile(p)
+            self.assertEqual(loaded["right_radius"], 130)  # type: ignore[index]
+
+        # InferenceWorker survives 5 exceptions and raises inference_failed flag
+        tr = _SpyTracker()
+        tr.raise_on_update = True
+        worker = InferenceWorker(tr)  # type: ignore[arg-type]
+        worker.start()
+        try:
+            frame = np.zeros((32, 32, 3), dtype=np.uint8)
+            for _ in range(5):
+                worker.submit_frame(frame)
+                time.sleep(0.03)
+            err_cnt, consec, failed, last_err = worker.get_error_stats()
+            self.assertGreaterEqual(err_cnt, 5)
+            self.assertGreaterEqual(consec, 5)
+            self.assertTrue(failed)
+            self.assertIn("boom", last_err)
+            self.assertTrue(worker._thread.is_alive())  # type: ignore[union-attr]
+        finally:
+            worker.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

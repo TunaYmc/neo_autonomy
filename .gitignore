@@ -9,3 +9,6 @@ venv/
 calibration_profile.json
 .DS_Store
 logs/
+.web_profile/
+.web_uploads/
+.neo_autonomy.lock
