@@ -298,8 +298,8 @@ class FlightEngine:
         for cb in listeners:
             try:
                 cb(kind, payload)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[ENGINE-EVENT-ERR] {kind}: {exc}")
 
     def _emit_ack(self, ack: CommandAck) -> None:
         with self._listeners_lock:
@@ -307,8 +307,8 @@ class FlightEngine:
         for cb in listeners:
             try:
                 cb(ack)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[ENGINE-ACK-ERR] {ack.cmd_id}: {exc}")
 
     def enqueue_command(self, cmd: Command) -> Optional[CommandAck]:
         """Thread-safe command submission from server thread."""
@@ -607,9 +607,10 @@ class FlightEngine:
                     self._loop_error_count += 1
                     try:
                         self.adb.release_touch(emergency=True)
-                    except Exception:
-                        pass
+                    except Exception as rel_exc:
+                        print(f"[ENGINE-ERR] release_touch failed: {rel_exc}")
                     self._is_tracking = False
+                    self._rth_active = False
                     msg = f"Kontrol döngüsü hatası: {exc}"
                     self._critical_overlay = msg
                     self._latest_alert = Alert("critical", "Kontrol Hatası", msg)

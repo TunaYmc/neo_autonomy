@@ -1202,6 +1202,157 @@ class CenterLockTests(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_long_running_3000_ticks_bounded_queues_coasting_vehicle_and_estop(self) -> None:
+        from core.rth_controller import RTHController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig()
+            cfg.calibration_profile_path = str(Path(tmp) / "cal.json")
+            cfg.blackbox_dir = str(Path(tmp) / "bb")
+            cfg.blackbox_enabled = False
+            adb = _SpyADB(dual_touch=True, dual_ok=True)
+            adb.dual_calls = []  # type: ignore[attr-defined]
+            adb.send_dual_touch = lambda lxy, rxy, fw, fh, autonomous=True: (  # type: ignore[method-assign]
+                adb.dual_calls.append((lxy, rxy, fw, fh)) or True
+            )
+
+            tr = _SpyTracker()
+            tr.models_ready = True
+            tr.pilot_profile = None  # type: ignore[attr-defined]
+            tr.set_pilot_capture_mode = lambda active: None  # type: ignore[attr-defined]
+            tr.set_active_model_mode = lambda mode: None  # type: ignore[attr-defined]
+            tr.target_area = 20000.0
+            tr.target_height = 100.0
+            car_det = Detection(
+                track_id=7, cls_id=2, label="car", conf=0.92,
+                x1=540.0, y1=310.0, x2=740.0, y2=410.0,
+            )
+            tr.locked_track_id = 7
+
+            src = _FakeFrameSource(1280, 720)
+            iw = _FakeInferenceWorker(tr)
+            iw.next_res = TrackResult(
+                detections=[car_det],
+                locked_target=car_det,
+                track_state="LOCKED",
+                target_lost=False,
+                missing_duration_sec=0.0,
+                smooth_cx=car_det.cx,
+                smooth_cy=car_det.cy,
+                smooth_area=car_det.area,
+                smooth_height=car_det.height,
+                frame_ts=time.monotonic(),
+                seq=1,
+            )
+            eng = FlightEngine(
+                cfg,
+                adb=adb,  # type: ignore[arg-type]
+                tracker=tr,  # type: ignore[arg-type]
+                pd=PDController(cfg),
+                dualsense=_FakeDualSense(),  # type: ignore[arg-type]
+                health=HealthGuard(cfg),
+                blackbox=BlackBoxRecorder(cfg),
+                rth=RTHController(cfg),
+                frame_source=src,
+                demo_source=_FakeDemoSource(),  # type: ignore[arg-type]
+                capture_worker=_FakeCaptureWorker(),  # type: ignore[arg-type]
+                inference_worker=iw,  # type: ignore[arg-type]
+                health_worker=_FakeHealthWorker(),  # type: ignore[arg-type]
+                load_models_async=False,
+                start_workers=False,
+            )
+            try:
+                eng.step_tick()
+                eng.status_tick()
+                eng.enqueue_command(Command(1, "calibrate_side", {"side": "LEFT"}))
+                eng.enqueue_command(Command(2, "canvas_click", {"fx": 280.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(3, "calibrate_side", {"side": "RIGHT"}))
+                eng.enqueue_command(Command(4, "canvas_click", {"fx": 1000.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(5, "canvas_click", {"fx": car_det.cx, "fy": car_det.cy, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(6, "toggle_tracking", {}))
+                eng.step_tick()
+                self.assertTrue(eng._is_tracking)
+
+                # 3000-tick endurance run with centered car target -> zero errors & bounded buffers
+                for i in range(2, 3002):
+                    iw.next_res = TrackResult(
+                        detections=[car_det],
+                        locked_target=car_det,
+                        track_state="LOCKED",
+                        target_lost=False,
+                        missing_duration_sec=0.0,
+                        smooth_cx=640.0,
+                        smooth_cy=360.0,
+                        smooth_area=car_det.area,
+                        smooth_height=car_det.height,
+                        frame_ts=time.monotonic(),
+                        seq=i,
+                    )
+                    eng.step_tick()
+
+                self.assertEqual(eng._loop_error_count, 0)
+                self.assertLessEqual(len(eng._dt_samples_ms), 512)
+                self.assertTrue(eng._is_tracking)
+                self.assertEqual(len(adb.release_calls), 0)
+
+                # Coasting -> target_lost -> safe HOVER
+                iw.next_res = TrackResult(
+                    detections=[],
+                    locked_target=None,
+                    track_state="KALMAN_COAST",
+                    is_coasting=True,
+                    target_lost=False,
+                    missing_duration_sec=0.2,
+                    smooth_cx=660.0,
+                    smooth_cy=360.0,
+                    smooth_area=car_det.area,
+                    smooth_height=car_det.height,
+                    frame_ts=time.monotonic(),
+                    seq=3003,
+                )
+                eng.step_tick()
+                self.assertTrue(eng._is_tracking)
+
+                iw.next_res = TrackResult(
+                    detections=[],
+                    locked_target=None,
+                    track_state="STANDBY",
+                    is_coasting=False,
+                    target_lost=True,
+                    missing_duration_sec=1.3,
+                    frame_ts=time.monotonic(),
+                    seq=3004,
+                )
+                eng.step_tick()
+                self.assertFalse(eng._is_tracking)
+                self.assertGreaterEqual(len(adb.release_calls), 1)
+
+                # Re-lock and test immediate Escape emergency stop latch
+                tr.locked_track_id = 7
+                iw.next_res = TrackResult(
+                    detections=[car_det],
+                    locked_target=car_det,
+                    track_state="LOCKED",
+                    target_lost=False,
+                    missing_duration_sec=0.0,
+                    smooth_cx=car_det.cx,
+                    smooth_cy=car_det.cy,
+                    smooth_area=car_det.area,
+                    smooth_height=car_det.height,
+                    frame_ts=time.monotonic(),
+                    seq=3005,
+                )
+                eng.enqueue_command(Command(7, "canvas_click", {"fx": car_det.cx, "fy": car_det.cy, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(8, "toggle_tracking", {}))
+                eng.step_tick()
+                self.assertTrue(eng._is_tracking)
+                eng.request_emergency_stop()
+                eng.step_tick()
+                self.assertFalse(eng._is_tracking)
+                self.assertTrue(adb.is_estop_latched)
+            finally:
+                eng.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -408,12 +408,15 @@ class DirectStreamSource:
     def feed_h264_bytes(self, codec: Any, data: bytes) -> int:
         """Parse and decode Annex-B H.264 bytes into latest BGR frame; returns decoded count."""
         decoded = 0
+        last_frame = None
         for pkt in codec.parse(data):
             for frame in codec.decode(pkt):
-                bgr = frame.to_ndarray(format="bgr24")
-                if bgr is not None and bgr.size > 0:
-                    self._record_decoded_frame(bgr)
-                    decoded += 1
+                last_frame = frame
+                decoded += 1
+        if last_frame is not None:
+            bgr = last_frame.to_ndarray(format="bgr24")
+            if bgr is not None and bgr.size > 0:
+                self._record_decoded_frame(bgr)
         return decoded
 
     def _decode_loop(self, initial_sock: socket.socket) -> None:
