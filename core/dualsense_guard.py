@@ -31,7 +31,6 @@ class DualSenseGuard:
         pilot_save_button_index: int = 2,
         rth_button_index: int = 9,
         rth_hold_sec: float = 0.80,
-        headless_mode: bool = False,
     ) -> None:
         self._on_override = on_override_triggered
         self._on_manual_sticks = on_manual_sticks
@@ -44,7 +43,6 @@ class DualSenseGuard:
         self.pilot_save_button_index = pilot_save_button_index
         self.rth_button_index = rth_button_index
         self.rth_hold_sec = max(0.1, float(rth_hold_sec))
-        self._headless_mode = bool(headless_mode)
 
         self.joystick: Optional[pygame.joystick.JoystickType] = None
         self._connected: bool = False
@@ -73,7 +71,7 @@ class DualSenseGuard:
     def _init_pygame_and_joystick(self) -> None:
         """Initialize pygame + joystick on the Main Thread and attach controller 0 if present."""
         try:
-            if self._headless_mode or not os.environ.get("DISPLAY"):
+            if not os.environ.get("DISPLAY"):
                 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
                 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
             if not pygame.get_init():

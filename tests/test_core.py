@@ -2325,6 +2325,18 @@ class TestRTHStage1PilotAndDualModel(unittest.TestCase):
 
 
 class TestRTHStage2StateMachine(unittest.TestCase):
+    def test_desktop_inference_worker_lifecycle(self) -> None:
+        from core.desktop_workers import InferenceWorker
+
+        tracker = types.SimpleNamespace(models_ready=False)
+        worker = InferenceWorker(tracker)
+        worker.start()
+        self.assertTrue(worker._thread.is_alive())
+        worker.clear_latest_result()
+        self.assertEqual(worker.get_latest_result()[0].detections, [])
+        worker.stop()
+        self.assertIsNone(worker._thread)
+
     def test_pilot_color_distribution(self) -> None:
         import numpy as np
         from core.pilot_profile import pilot_color_distribution
@@ -3132,48 +3144,6 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         valid_out2, _ = vt_out.get_pilot_candidate_diagnostics(800, 400, detections=[det_light])
         self.assertEqual([d.track_id for d in valid_out2], [23])
 
-    def test_autonomy_engine_runs_without_pyside6_and_backward_compat_profile(self) -> None:
-        import json
-        import sys
-        import tempfile
-        import pathlib
-        import numpy as np
-        from unittest.mock import patch
-
-        with patch.dict(sys.modules, {"PySide6": None}):
-            from core.autonomy_engine import AutonomyEngine
-
-            cfg = AppConfig(headless_mode=True, blackbox_enabled=False)
-            self.assertEqual(cfg.inference_imgsz, 320)
-            self.assertTrue(cfg.use_ncnn_models)
-            self.assertAlmostEqual(cfg.inference_stale_timeout_sec, 0.65)
-            self.assertAlmostEqual(cfg.rth_scan_skip_first_sec, 0.25)
-
-            engine = AutonomyEngine(cfg, load_models_sync=False)
-            with tempfile.TemporaryDirectory() as td:
-                old_prof = pathlib.Path(td) / "calibration_profile.json"
-                old_prof.write_text(
-                    json.dumps(
-                        {
-                            "max_speed_pct": 60,
-                            "advanced_settings": {"safe_mode_enabled": False, "unknown_legacy_key": 123},
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                engine.load_calibration_profile(old_prof)
-                self.assertFalse(engine._safe_mode_enabled)
-                self.assertEqual(engine.config.inference_imgsz, 320)
-
-            with engine._frame_lock:
-                engine._latest_raw_frame = np.zeros((180, 320, 3), dtype=np.uint8)
-            jpg = engine.get_latest_jpeg()
-            self.assertIsNotNone(jpg)
-            assert jpg is not None
-            self.assertTrue(jpg.startswith(b"\xff\xd8"))
-            snap = engine.get_status_snapshot()
-            self.assertIn("flight_phase", snap)
-            engine.stop()
 
     def test_ncnn_model_resolution_and_pt_fallback(self) -> None:
         import tempfile
@@ -3208,85 +3178,8 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         vt.update(np.zeros((240, 320, 3), dtype=np.uint8), now=1.0)
         self.assertEqual(m.seen_imgsz, 320)
 
-    def test_dualsense_headless_sets_sdl_dummy_drivers(self) -> None:
-        import os
-        from unittest.mock import patch
 
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SDL_VIDEODRIVER", None)
-            os.environ.pop("SDL_AUDIODRIVER", None)
-            _ = DualSenseGuard(headless_mode=True)
-            self.assertEqual(os.environ.get("SDL_VIDEODRIVER"), "dummy")
-            self.assertEqual(os.environ.get("SDL_AUDIODRIVER"), "dummy")
 
-    def test_web_ui_endpoints_and_safe_shutdown_closes_blackbox(self) -> None:
-        import tempfile
-        from core.autonomy_engine import AutonomyEngine
-        from web_ui.server import WebHandlers
-
-        with tempfile.TemporaryDirectory() as td:
-            cfg = AppConfig(headless_mode=True, blackbox_enabled=True, blackbox_logs_dir=td)
-            engine = AutonomyEngine(cfg, load_models_sync=False)
-            engine.blackbox.start_session({"flight_mode": "FOLLOW"})
-            self.assertTrue(engine.blackbox.is_active)
-
-            shutdown_called = {"n": 0}
-            handlers = WebHandlers(
-                engine, shutdown_executor=lambda: shutdown_called.__setitem__("n", shutdown_called["n"] + 1)
-            )
-
-            st = handlers.status()
-            self.assertIn("flight_phase", st)
-
-            gs = handlers.get_settings()
-            self.assertIn("schema", gs)
-            self.assertIn("values", gs)
-
-            ps = handlers.post_settings({"pilot_max_capture_height_ratio": 0.85, "rth_approach_enabled": True})
-            self.assertTrue(ps["ok"])
-            self.assertAlmostEqual(float(ps["values"]["pilot_max_capture_height_ratio"]), 0.85)
-            self.assertFalse(ps["values"]["rth_approach_enabled"])
-
-            act_stop = handlers.action("emergency_stop")
-            self.assertEqual(act_stop["status"], 200)
-
-            sd = handlers.system_shutdown()
-            self.assertTrue(sd["ok"])
-            self.assertFalse(engine.blackbox.is_active)
-            self.assertEqual(shutdown_called["n"], 1)
-
-    def test_web_ui_no_forbidden_technical_terms_or_external_cdns(self) -> None:
-        import pathlib
-        from web_ui.server import SETTINGS_SCHEMA
-
-        html_path = pathlib.Path(__file__).resolve().parent.parent / "web_ui" / "static" / "index.html"
-        html_txt = html_path.read_text(encoding="utf-8")
-        self.assertNotIn("http://", html_txt.lower())
-        self.assertNotIn("https://", html_txt.lower())
-
-        texts = [html_txt.lower()]
-        for item in SETTINGS_SCHEMA:
-            texts.append(str(item.get("title", "")).lower())
-            texts.append(str(item.get("desc", "")).lower())
-            for opt in item.get("options", []):
-                texts.append(str(opt.get("label", "")).lower())
-
-        combined = "\n".join(texts)
-        forbidden = (
-            "oran",
-            "piksel",
-            "threshold",
-            "luma",
-            "slew",
-            "fps",
-            "latency",
-            "ncnn",
-            "mjpeg",
-            "histogram",
-            "bytetrack",
-        )
-        for term in forbidden:
-            self.assertNotIn(term, combined, f"Forbidden technical term found in Web UI: {term}")
 
     def test_rth_idea_c_instant_brake_mid_turn_and_wrist_grace(self) -> None:
         import numpy as np
@@ -3328,7 +3221,7 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
     def test_mega_bugfixes_rth_climb_bridge_dt_adb_vision_health_pd(self) -> None:
         import numpy as np
         from unittest.mock import patch
-        from core.autonomy_engine import InferenceWorker
+        from core.desktop_workers import InferenceWorker
         from core.rth_controller import RTHController
 
         # 1. RTH CLIMB_SAFE early pilot verification and dt stepping
@@ -3418,121 +3311,6 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertNotEqual(out_pd.pre_expo_yaw, 0.0)
         self.assertGreater(abs(out_pd.pre_expo_yaw), 1.0)
 
-    def test_pi_low_latency_scrcpy_rotation_passthrough_and_calibration(self) -> None:
-        import json
-        import tempfile
-        import pathlib
-        import numpy as np
-        from core.autonomy_engine import AutonomyEngine
-        from web_ui.server import WebHandlers
-
-        # 1. ffmpeg low-delay flags + transpose filters (0, 90, 180, 270)
-        cmd0 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 0)
-        self.assertIn("nobuffer", cmd0)
-        self.assertIn("low_delay", cmd0)
-        self.assertIn("32768", cmd0)
-        self.assertIn("matroska", cmd0)
-        self.assertNotIn("-vf", cmd0)
-
-        cmd90 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 90)
-        self.assertEqual(cmd90[cmd90.index("-vf") + 1], "transpose=1")
-        cmd180 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 180)
-        self.assertEqual(cmd180[cmd180.index("-vf") + 1], "transpose=1,transpose=1")
-        cmd270 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 270)
-        self.assertEqual(cmd270[cmd270.index("-vf") + 1], "transpose=2")
-
-        # 2. Idle AutonomyEngine skips inference and passes through raw MJPEG without re-encoding
-        with tempfile.TemporaryDirectory() as td:
-            prof_path = pathlib.Path(td) / "calibration_profile.json"
-            engine = AutonomyEngine(AppConfig(headless_mode=True, blackbox_enabled=False), load_models_sync=False)
-            engine.PROFILE_PATH = prof_path  # type: ignore[misc]
-            raw_jpg = b"\xff\xd8RAW_PASSTHROUGH_BYTES\xff\xd9"
-            with engine.scrcpy._headless_lock:
-                engine.scrcpy._headless_latest_jpeg = raw_jpg
-                engine.scrcpy._headless_latest_frame = np.zeros((344, 768, 3), dtype=np.uint8)
-            engine.scrcpy.is_running = True
-
-            submitted: list[int] = []
-            engine.inference_worker.submit_frame = lambda *_a, **_kw: submitted.append(1)  # type: ignore[method-assign]
-            engine.step_tick()
-            self.assertEqual(submitted, [])
-            self.assertEqual(engine.get_latest_jpeg(), raw_jpg)
-
-            # 3. rotate_stream & /api/calibration persist to calibration_profile.json
-            handlers = WebHandlers(engine)
-            rot1 = handlers.action("rotate_stream")
-            self.assertEqual(rot1["status"], 200)
-            self.assertEqual(engine.config.stream_rotation_deg, 90)
-
-            cal_res = handlers.post_calibration(
-                {"left_radius_px": 120, "right_radius_px": 150, "stream_rotation_deg": 270}
-            )
-            self.assertTrue(cal_res["ok"])
-            self.assertEqual(cal_res["calibration"]["stream_rotation_deg"], 270)
-            saved = json.loads(prof_path.read_text(encoding="utf-8"))
-            self.assertEqual(saved["advanced_settings"]["stream_rotation_deg"], 270)
-
-        # 4. Raw H264 ffmpeg command & socket pump
-        cmd_h264 = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd("ffmpeg", 90, input_format="h264")
-        self.assertEqual(cmd_h264[cmd_h264.index("-f") + 1], "h264")
-        self.assertEqual(cmd_h264[cmd_h264.index("-threads") + 1], "1")
-        self.assertEqual(cmd_h264[cmd_h264.index("-vf") + 1], "transpose=1")
-        cmd_fifo = scrcpy_mod.ScrcpyManager.build_ffmpeg_headless_cmd(
-            "ffmpeg", 0, input_format="matroska", input_path="/tmp/test.mkv"
-        )
-        self.assertEqual(cmd_fifo[cmd_fifo.index("-i") + 1], "/tmp/test.mkv")
-
-        import io
-        import struct
-
-        class _FakeBytesIO(io.BytesIO):
-            def __init__(self) -> None:
-                super().__init__()
-                self.written = bytearray()
-
-            def write(self, b):  # type: ignore[override]
-                self.written.extend(b)
-                return len(b)
-
-        # Simulate 12-byte scrcpy codec meta header before first Annex-B NAL start code
-        chunks = [b"h264\x00\x00\x03\x00\x00\x00\x01\x58\x00\x00\x00\x01\x67", b"\x00\x00\x00\x01\x65", b""]
-
-        class _FakeVideoSock:
-            def __init__(self, data_chunks) -> None:
-                self._buf = bytearray(b"".join(data_chunks))
-
-            def recv(self, n: int) -> bytes:
-                if not self._buf:
-                    return b""
-                out = bytes(self._buf[:n])
-                del self._buf[:n]
-                return out
-
-        fake_stdin = _FakeBytesIO()
-        fake_ff = types.SimpleNamespace(stdin=fake_stdin)
-        mgr = scrcpy_mod.ScrcpyManager(headless_mode=True)
-        mgr._pump_h264_sock_to_ffmpeg(_FakeVideoSock(chunks), fake_ff)  # type: ignore[arg-type]
-        self.assertEqual(bytes(fake_stdin.written), b"\x00\x00\x00\x01\x67\x00\x00\x00\x01\x65")
-        self.assertTrue(fake_stdin.closed)
-
-        # Framed scrcpy send_frame_meta=true: codec meta + config packet + video frame (AUD appended)
-        sps_pps = b"\x00\x00\x00\x01\x67\x42\x00\x1f"
-        idr = b"\x00\x00\x00\x01\x65\x88\x84"
-        framed_stream = (
-            b"h264\x00\x00\x03\x00\x00\x00\x01\x58"
-            + struct.pack(">QI", 1 << 63, len(sps_pps))
-            + sps_pps
-            + struct.pack(">QI", (1 << 62) | 1234, len(idr))
-            + idr
-        )
-        fake_stdin2 = _FakeBytesIO()
-        fake_ff2 = types.SimpleNamespace(stdin=fake_stdin2)
-        mgr._pump_h264_sock_to_ffmpeg(_FakeVideoSock([framed_stream]), fake_ff2, framed=True)  # type: ignore[arg-type]
-        self.assertEqual(
-            bytes(fake_stdin2.written),
-            sps_pps + idr + b"\x00\x00\x00\x01\x09\xf0",
-        )
-        self.assertTrue(fake_stdin2.closed)
 
 
 if __name__ == "__main__":

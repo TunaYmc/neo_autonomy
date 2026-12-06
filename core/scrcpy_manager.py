@@ -6,13 +6,9 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import os
-import random
 import shutil
-import socket
-import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -236,8 +232,6 @@ class ScrcpyManager:
         max_fps: int = 60,
         bounds_cache_sec: float = 0.5,
         device_serial: Optional[str] = None,
-        headless_mode: bool = False,
-        stream_rotation_deg: int = 0,
     ) -> None:
         self.window_title = window_title
         self.max_size = max_size
@@ -245,24 +239,8 @@ class ScrcpyManager:
         self.max_fps = max(15, int(max_fps))
         self.bounds_cache_sec = max(0.0, float(bounds_cache_sec))
         self.device_serial: Optional[str] = device_serial.strip() if device_serial else None
-        self.headless_mode: bool = bool(headless_mode)
-        self.stream_rotation_deg: int = int(stream_rotation_deg) % 360
 
         self._scrcpy_proc: Optional[subprocess.Popen[bytes]] = None
-        self._ffmpeg_proc: Optional[subprocess.Popen[bytes]] = None
-        self._headless_sock: Optional[socket.socket] = None
-        self._headless_fwd_port: Optional[int] = None
-        self._headless_fifo_path: Optional[str] = None
-        self._headless_pump_thread: Optional[threading.Thread] = None
-        self._headless_thread: Optional[threading.Thread] = None
-        self._headless_stop = threading.Event()
-        self._headless_lock = threading.Lock()
-        self._headless_latest_frame: Optional[np.ndarray] = None
-        self._headless_latest_jpeg: Optional[bytes] = None
-        self._headless_frame_seq: int = 0
-        self._headless_stream_fps: float = 0.0
-        self._headless_frame_ms: float = 0.0
-        self._headless_prev_ts: float = 0.0
         self._sct: Optional[mss.mss] = None
         self._logged_step2: bool = False
         self._logged_step3: bool = False
@@ -305,8 +283,6 @@ class ScrcpyManager:
         return self._demo_path
 
     def _spawn_scrcpy(self, cmd: list[str]) -> bool:
-        if self._is_headless_linux():
-            return self._spawn_headless_scrcpy_stream(cmd)
         try:
             # Strip SDL_VIDEODRIVER=dummy (set for pygame in dualsense_guard) so scrcpy
             # creates a real OS window instead of rendering to SDL's dummy/offscreen driver.
@@ -352,509 +328,6 @@ class ScrcpyManager:
         except Exception:
             pass
 
-    def _is_headless_linux(self) -> bool:
-        return sys.platform.startswith("linux") and (
-            self.headless_mode
-            or (not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
-        )
-
-    @staticmethod
-    def build_ffmpeg_headless_cmd(
-        ffmpeg_exe: str,
-        rotation_deg: int = 0,
-        input_format: str = "matroska",
-        input_path: str = "pipe:0",
-    ) -> list[str]:
-        """Build low-latency ffmpeg MJPEG pipe command with optional transpose rotation."""
-        cmd = [
-            ffmpeg_exe,
-            "-loglevel",
-            "warning",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-threads",
-            "1",
-            "-probesize",
-            "32768",
-            "-analyzeduration",
-            "100000",
-            "-f",
-            input_format,
-            "-i",
-            input_path,
-        ]
-        rot = int(rotation_deg) % 360
-        if rot == 90:
-            cmd.extend(["-vf", "transpose=1"])
-        elif rot == 180:
-            cmd.extend(["-vf", "transpose=1,transpose=1"])
-        elif rot == 270:
-            cmd.extend(["-vf", "transpose=2"])
-        cmd.extend(
-            [
-                "-flush_packets",
-                "1",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "mjpeg",
-                "-q:v",
-                "5",
-                "-",
-            ]
-        )
-        return cmd
-
-    def set_stream_rotation(self, rotation_deg: int, restart_if_running: bool = True) -> int:
-        """Set stream rotation (0/90/180/270) and restart headless ffmpeg/scrcpy if active."""
-        deg = (int(rotation_deg) // 90 * 90) % 360
-        if deg == self.stream_rotation_deg:
-            return deg
-        self.stream_rotation_deg = deg
-        if restart_if_running and self._is_headless_linux() and self.is_running and not self._demo_mode:
-            self.stop_live_scrcpy()
-            self.start_live_scrcpy()
-        return deg
-
-    def rotate_stream_90(self) -> int:
-        return self.set_stream_rotation((self.stream_rotation_deg + 90) % 360)
-
-    def get_latest_raw_jpeg(self) -> Optional[bytes]:
-        """Return latest MJPEG bytes directly without re-encoding."""
-        with self._headless_lock:
-            return self._headless_latest_jpeg
-
-    def _wake_device_screen(self) -> None:
-        """Nudge Android display awake so MediaCodec emits an immediate keyframe."""
-        adb_exe = shutil.which("adb")
-        if adb_exe is None:
-            return
-        cmd = [adb_exe]
-        if self.device_serial:
-            cmd.extend(["-s", self.device_serial])
-        cmd.extend(["shell", "input", "keyevent", "224"])
-        try:
-            subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
-
-    @staticmethod
-    def _parse_bitrate_bps(bitrate: str) -> int:
-        s = str(bitrate).strip().upper()
-        try:
-            if s.endswith("M"):
-                return int(float(s[:-1]) * 1_000_000)
-            if s.endswith("K"):
-                return int(float(s[:-1]) * 1_000)
-            return int(float(s))
-        except ValueError:
-            return 4_000_000
-
-    def _spawn_headless_raw_h264_stream(self) -> bool:
-        """Stream raw Annex-B H.264 directly from scrcpy-server TCP socket into ffmpeg (no MKV buffering)."""
-        from core.adb_bridge import ADBBridge
-
-        adb_exe = shutil.which("adb")
-        ffmpeg_exe = shutil.which("ffmpeg")
-        found = ADBBridge._find_scrcpy_server_and_version()
-        if adb_exe is None or ffmpeg_exe is None or found is None:
-            return False
-
-        server_path, version = found
-        adb_prefix = [adb_exe, "-s", self.device_serial] if self.device_serial else [adb_exe]
-        try:
-            self._headless_stop.clear()
-            with self._headless_lock:
-                self._headless_latest_frame = None
-                self._headless_latest_jpeg = None
-            self._wake_device_screen()
-
-            push_res = subprocess.run(
-                [*adb_prefix, "push", server_path, "/data/local/tmp/scrcpy-video-server.jar"],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            if push_res.returncode != 0:
-                return False
-
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_s:
-                tmp_s.bind(("127.0.0.1", 0))
-                port = int(tmp_s.getsockname()[1])
-
-            scid = f"{random.randint(1, 0x7FFFFFFF):08x}"
-            fwd_res = subprocess.run(
-                [*adb_prefix, "forward", f"tcp:{port}", f"localabstract:scrcpy_{scid}"],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if fwd_res.returncode != 0:
-                return False
-            self._headless_fwd_port = port
-
-            eff_max = min(int(self.max_size), 768)
-            eff_fps = min(int(self.max_fps), 30)
-            bps = self._parse_bitrate_bps(self.bitrate)
-            srv_cmd = [
-                *adb_prefix,
-                "shell",
-                "CLASSPATH=/data/local/tmp/scrcpy-video-server.jar",
-                "app_process",
-                "/",
-                "com.genymobile.scrcpy.Server",
-                version,
-                f"scid={scid}",
-                "log_level=warn",
-                "video=true",
-                "audio=false",
-                "control=false",
-                "video_codec=h264",
-                "video_codec_options=i-frame-interval=1,repeat-previous-frame-after:long=100000",
-                f"max_size={eff_max}",
-                f"max_fps={eff_fps}",
-                f"video_bit_rate={bps}",
-                "tunnel_forward=true",
-                "send_device_meta=false",
-                "send_frame_meta=false",
-                "send_dummy_byte=false",
-                "cleanup=false",
-            ]
-            self._scrcpy_proc = subprocess.Popen(
-                srv_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            threading.Thread(
-                target=self._drain_pipe,
-                args=(self._scrcpy_proc.stderr, "[SCRCPY-VID-ERR]"),
-                daemon=True,
-            ).start()
-
-            sock: Optional[socket.socket] = None
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                if self._scrcpy_proc.poll() is not None:
-                    break
-                try:
-                    cand = socket.create_connection(("127.0.0.1", port), timeout=0.5)
-                    peek = cand.recv(4, socket.MSG_PEEK)
-                    if peek:
-                        cand.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        cand.settimeout(1.0)
-                        sock = cand
-                        break
-                    cand.close()
-                except OSError:
-                    time.sleep(0.05)
-
-            if sock is None:
-                self.stop_live_scrcpy()
-                return False
-
-            self._headless_sock = sock
-            ff_cmd = self.build_ffmpeg_headless_cmd(
-                ffmpeg_exe, self.stream_rotation_deg, input_format="h264"
-            )
-            self._ffmpeg_proc = subprocess.Popen(
-                ff_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            self.is_running = True
-            print(f"[SCRCPY-HEADLESS] Raw H264 akisi baslatildi (port={port}, max_size={eff_max})")
-            threading.Thread(
-                target=self._drain_pipe,
-                args=(self._ffmpeg_proc.stderr, "[FFMPEG-ERR]"),
-                daemon=True,
-            ).start()
-            self._headless_pump_thread = threading.Thread(
-                target=self._pump_h264_sock_to_ffmpeg,
-                args=(sock, self._ffmpeg_proc, False),
-                name="ScrcpyH264Pump",
-                daemon=True,
-            )
-            self._headless_pump_thread.start()
-            self._headless_thread = threading.Thread(
-                target=self._read_headless_mjpeg_loop,
-                name="ScrcpyHeadlessReader",
-                daemon=True,
-            )
-            self._headless_thread.start()
-            return True
-        except Exception as exc:
-            print(f"[SCRCPY-HEADLESS-ERR] Raw H264 baslatma hatasi: {exc}")
-            self.stop_live_scrcpy()
-            return False
-
-    def _recv_exact(self, sock: socket.socket, size: int) -> Optional[bytes]:
-        buf = bytearray()
-        while len(buf) < size and not self._headless_stop.is_set():
-            try:
-                chunk = sock.recv(size - len(buf))
-                if not chunk:
-                    return None
-                buf.extend(chunk)
-            except (TimeoutError, socket.timeout):
-                continue
-            except OSError:
-                return None
-        return bytes(buf) if len(buf) == size else None
-
-    def _pump_h264_sock_to_ffmpeg(
-        self, sock: socket.socket, ff_proc: subprocess.Popen[bytes], framed: bool = False
-    ) -> None:
-        if ff_proc.stdin is None:
-            return
-        if framed:
-            pkt_count = 0
-            try:
-                codec_hdr = self._recv_exact(sock, 12)
-                if codec_hdr is None:
-                    print("[SCRCPY-HEADLESS-ERR] Codec meta basligi alinamadi")
-                    return
-                while not self._headless_stop.is_set():
-                    frame_hdr = self._recv_exact(sock, 12)
-                    if frame_hdr is None:
-                        if not self._headless_stop.is_set():
-                            print(f"[SCRCPY-HEADLESS-ERR] H264 soketi kapandi (paket={pkt_count})")
-                        break
-                    pts_flags, pkt_size = struct.unpack(">QI", frame_hdr)
-                    if pkt_size == 0 or pkt_size > 16_000_000:
-                        print(f"[SCRCPY-HEADLESS-ERR] Gecersiz paket boyutu: {pkt_size}")
-                        break
-                    payload = self._recv_exact(sock, pkt_size)
-                    if payload is None:
-                        if not self._headless_stop.is_set():
-                            print(f"[SCRCPY-HEADLESS-ERR] H264 paket govdesi kesildi (paket={pkt_count})")
-                        break
-                    is_config = bool(pts_flags & (1 << 63))
-                    if is_config:
-                        ff_proc.stdin.write(payload)
-                    else:
-                        # Append H.264 AUD so ffmpeg h264_parser flushes the frame immediately.
-                        ff_proc.stdin.write(payload + b"\x00\x00\x00\x01\x09\xf0")
-                        pkt_count += 1
-                    ff_proc.stdin.flush()
-            except OSError as exc:
-                if not self._headless_stop.is_set():
-                    print(f"[SCRCPY-HEADLESS-ERR] ffmpeg stdin yazma hatasi: {exc}")
-            finally:
-                try:
-                    ff_proc.stdin.close()
-                except Exception:
-                    pass
-            return
-
-        synced = False
-        sync_buf = bytearray()
-        total_bytes = 0
-        chunk_count = 0
-        while not self._headless_stop.is_set():
-            try:
-                data = sock.recv(16384)
-                if not data:
-                    if not self._headless_stop.is_set():
-                        print(f"[SCRCPY-HEADLESS-ERR] Raw H264 soketi kapandi (chunks={chunk_count}, bytes={total_bytes})")
-                    break
-                chunk_count += 1
-                total_bytes += len(data)
-                if chunk_count == 50:
-                    print(f"[SCRCPY-HEADLESS] H264 akisi aktif (chunks={chunk_count}, bytes={total_bytes})")
-                if not synced:
-                    sync_buf.extend(data)
-                    if len(sync_buf) < 12:
-                        continue
-                    for tag in (b"h264", b"h265", b"av01"):
-                        h_idx = sync_buf.find(tag)
-                        if 0 <= h_idx <= 4:
-                            if len(sync_buf) < h_idx + 12:
-                                h_idx = -2
-                            else:
-                                del sync_buf[: h_idx + 12]
-                            break
-                    else:
-                        h_idx = -1
-                    if h_idx == -2:
-                        continue
-                    idx = sync_buf.find(b"\x00\x00\x00\x01")
-                    if idx < 0:
-                        if len(sync_buf) > 65536:
-                            del sync_buf[:-4]
-                        continue
-                    synced = True
-                    payload = bytes(sync_buf[idx:])
-                    print(
-                        f"[SCRCPY-HEADLESS] H264 sync ok (offset={idx}, skipped={bytes(sync_buf[:idx]).hex()}, head={payload[:16].hex()})"
-                    )
-                    sync_buf.clear()
-                    ff_proc.stdin.write(payload)
-                    ff_proc.stdin.flush()
-                else:
-                    ff_proc.stdin.write(data)
-                    ff_proc.stdin.flush()
-            except (TimeoutError, socket.timeout):
-                continue
-            except OSError as exc:
-                if not self._headless_stop.is_set():
-                    print(f"[SCRCPY-HEADLESS-ERR] Raw H264 akis hatasi: {exc} (chunks={chunk_count}, bytes={total_bytes})")
-                break
-        try:
-            ff_proc.stdin.close()
-        except Exception:
-            pass
-
-    def _spawn_headless_scrcpy_stream(self, cmd: list[str]) -> bool:
-        """Fallback: run scrcpy --no-window -> named FIFO -> ffmpeg (no stdout log corruption)."""
-        ffmpeg_exe = shutil.which("ffmpeg") or "ffmpeg"
-        fifo_path = os.path.join(
-            tempfile.gettempdir(), f"neo_scrcpy_{os.getpid()}_{random.randint(100, 999)}.mkv"
-        )
-        try:
-            if os.path.exists(fifo_path):
-                os.unlink(fifo_path)
-            os.mkfifo(fifo_path)
-            self._headless_fifo_path = fifo_path
-            fifo_cmd = [
-                f"--record={fifo_path}" if a == "--record=-" else a for a in cmd
-            ]
-        except Exception:
-            fifo_path = ""
-            fifo_cmd = cmd
-
-        try:
-            self._headless_stop.clear()
-            with self._headless_lock:
-                self._headless_latest_frame = None
-                self._headless_latest_jpeg = None
-            self._wake_device_screen()
-            if fifo_path:
-                self._scrcpy_proc = subprocess.Popen(
-                    fifo_cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-                ff_cmd = self.build_ffmpeg_headless_cmd(
-                    ffmpeg_exe, self.stream_rotation_deg, input_path=fifo_path
-                )
-                self._ffmpeg_proc = subprocess.Popen(
-                    ff_cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-            else:
-                self._scrcpy_proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                ff_cmd = self.build_ffmpeg_headless_cmd(ffmpeg_exe, self.stream_rotation_deg)
-                self._ffmpeg_proc = subprocess.Popen(
-                    ff_cmd,
-                    stdin=self._scrcpy_proc.stdout,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                if self._scrcpy_proc.stdout is not None:
-                    self._scrcpy_proc.stdout.close()
-            self.is_running = True
-            print(f"[SCRCPY-HEADLESS] Arka plan akisi baslatildi (PID: {self._scrcpy_proc.pid})")
-            threading.Thread(
-                target=self._drain_pipe,
-                args=(self._scrcpy_proc.stderr, "[SCRCPY-ERR]"),
-                daemon=True,
-            ).start()
-            threading.Thread(
-                target=self._drain_pipe,
-                args=(self._ffmpeg_proc.stderr, "[FFMPEG-ERR]"),
-                daemon=True,
-            ).start()
-            self._headless_thread = threading.Thread(
-                target=self._read_headless_mjpeg_loop,
-                name="ScrcpyHeadlessReader",
-                daemon=True,
-            )
-            self._headless_thread.start()
-            return True
-        except (FileNotFoundError, subprocess.SubprocessError) as exc:
-            print(f"[SCRCPY-HEADLESS-ERR] Baslatma hatasi: {exc}")
-            self.stop_live_scrcpy()
-            return False
-
-    def _read_headless_mjpeg_loop(self) -> None:
-        proc = self._ffmpeg_proc
-        if proc is None or proc.stdout is None:
-            return
-        fd = proc.stdout.fileno()
-        buf = bytearray()
-        while not self._headless_stop.is_set():
-            try:
-                chunk = os.read(fd, 16384)
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf.extend(chunk)
-            # Drain to the latest complete JPEG in buf so queued frames never add latency.
-            latest_jpg: Optional[bytes] = None
-            while True:
-                start = buf.find(b"\xff\xd8")
-                if start < 0:
-                    if len(buf) > 1048576:
-                        buf.clear()
-                    break
-                end = buf.find(b"\xff\xd9", start + 2)
-                if end < 0:
-                    if start > 0:
-                        del buf[:start]
-                    break
-                latest_jpg = bytes(buf[start : end + 2])
-                del buf[: end + 2]
-            if latest_jpg is not None:
-                arr = np.frombuffer(latest_jpg, dtype=np.uint8)
-                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                if frame is not None and frame.size > 0:
-                    now_ts = time.monotonic()
-                    with self._headless_lock:
-                        self._headless_latest_frame = frame
-                        self._headless_latest_jpeg = latest_jpg
-                        self._headless_frame_seq += 1
-                        if self._headless_prev_ts > 0.0:
-                            dt_ms = (now_ts - self._headless_prev_ts) * 1000.0
-                            if 1.0 <= dt_ms <= 2000.0:
-                                inst_fps = 1000.0 / dt_ms
-                                self._headless_frame_ms = (
-                                    dt_ms if self._headless_frame_ms == 0.0 else (0.8 * self._headless_frame_ms + 0.2 * dt_ms)
-                                )
-                                self._headless_stream_fps = (
-                                    inst_fps if self._headless_stream_fps == 0.0 else (0.8 * self._headless_stream_fps + 0.2 * inst_fps)
-                                )
-                        self._headless_prev_ts = now_ts
-                    self.last_fresh_frame_ts = now_ts
-                    self.last_frame_is_stale = False
-                    if not self._logged_step3:
-                        self._logged_step3 = True
-                        print(f"[SCRCPY-STEP 3] Ilk headless kare alindi: {frame.shape[1]}x{frame.shape[0]}")
-                    elif self._headless_frame_seq in (2, 30):
-                        print(
-                            f"[SCRCPY-HEADLESS] Kare akisi aktif (seq={self._headless_frame_seq}, "
-                            f"fps={self._headless_stream_fps:.1f}, ms={self._headless_frame_ms:.1f})"
-                        )
-
     def start_live_scrcpy(self, minimal: bool = False) -> bool:
         """Launch `scrcpy` subprocess with fixed window title and borderless bounds."""
         self.stop_demo_video()
@@ -873,20 +346,6 @@ class ScrcpyManager:
         self._last_diag_ts = time.monotonic()
 
         exe = shutil.which("scrcpy") or "scrcpy"
-        if minimal and self._is_headless_linux():
-            eff_max = min(int(self.max_size), 768)
-            cmd = [
-                exe,
-                "--no-window",
-                "--no-audio",
-                f"--max-size={eff_max}",
-                f"--max-fps={self.max_fps}",
-                "--record=-",
-                "--record-format=mkv",
-            ]
-            if self.device_serial:
-                cmd.extend(["--serial", self.device_serial])
-            return self._spawn_scrcpy(cmd)
         if minimal:
             cmd = [
                 exe,
@@ -907,24 +366,6 @@ class ScrcpyManager:
                 "--window-width=1280",
                 "--window-height=576",
             ]
-        elif self._is_headless_linux():
-            if not minimal and self._spawn_headless_raw_h264_stream():
-                return True
-            eff_max = min(int(self.max_size), 768)
-            cmd = [
-                exe,
-                "--no-window",
-                "--no-audio",
-                "--video-codec=h264",
-                f"--max-size={eff_max}",
-                f"--max-fps={min(int(self.max_fps), 30)}",
-                f"--video-bit-rate={self.bitrate}",
-                "--record=-",
-                "--record-format=mkv",
-            ]
-            if self.device_serial:
-                cmd.extend(["--serial", self.device_serial])
-            return self._spawn_scrcpy(cmd)
         else:
             cmd = [
                 exe,
@@ -946,55 +387,6 @@ class ScrcpyManager:
         self._cached_bounds = None
         self._cached_bounds_ts = 0.0
         self.is_running = False
-        self._headless_stop.set()
-        if self._headless_sock is not None:
-            try:
-                self._headless_sock.close()
-            except OSError:
-                pass
-            self._headless_sock = None
-        if self._headless_fwd_port is not None:
-            adb_exe = shutil.which("adb")
-            if adb_exe is not None:
-                adb_prefix = [adb_exe, "-s", self.device_serial] if self.device_serial else [adb_exe]
-                try:
-                    subprocess.run(
-                        [*adb_prefix, "forward", "--remove", f"tcp:{self._headless_fwd_port}"],
-                        capture_output=True,
-                        timeout=1.5,
-                        check=False,
-                    )
-                except Exception:
-                    pass
-            self._headless_fwd_port = None
-        if self._headless_pump_thread is not None:
-            self._headless_pump_thread.join(timeout=1.0)
-            self._headless_pump_thread = None
-        if self._headless_fifo_path is not None:
-            try:
-                if os.path.exists(self._headless_fifo_path):
-                    os.unlink(self._headless_fifo_path)
-            except OSError:
-                pass
-            self._headless_fifo_path = None
-        if self._ffmpeg_proc is not None:
-            try:
-                self._ffmpeg_proc.terminate()
-                self._ffmpeg_proc.wait(timeout=1.0)
-            except (OSError, subprocess.SubprocessError):
-                self._ffmpeg_proc.kill()
-            finally:
-                self._ffmpeg_proc = None
-        if self._headless_thread is not None:
-            self._headless_thread.join(timeout=1.0)
-            self._headless_thread = None
-        with self._headless_lock:
-            self._headless_latest_frame = None
-            self._headless_latest_jpeg = None
-            self._headless_frame_seq = 0
-            self._headless_prev_ts = 0.0
-            self._headless_frame_ms = 0.0
-            self._headless_stream_fps = 0.0
         if self._scrcpy_proc is not None:
             try:
                 self._scrcpy_proc.terminate()
@@ -1495,28 +887,12 @@ class ScrcpyManager:
                 user32.ReleaseDC(hwnd, wnd_dc)
 
     def _read_scrcpy_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self._is_headless_linux():
-            scrcpy_dead = self._scrcpy_proc is not None and self._scrcpy_proc.poll() is not None
-            ffmpeg_dead = self._ffmpeg_proc is not None and self._ffmpeg_proc.poll() is not None
-            if (scrcpy_dead or ffmpeg_dead) and not self._tried_minimal_fallback:
-                self._tried_minimal_fallback = True
-                print("[SCRCPY-HEADLESS-FALLBACK] Minimal argumanlarla yeniden deneniyor...")
-                self.stop_live_scrcpy()
-                self.start_live_scrcpy(minimal=True)
-                return (False, None)
-            with self._headless_lock:
-                bgr = self._headless_latest_frame
-            if bgr is None:
-                return (False, None)
-        else:
-            bounds = self.find_scrcpy_window_bounds()
-            if bounds is None:
-                return (False, None)
+        bounds = self.find_scrcpy_window_bounds()
+        if bounds is None:
+            return (False, None)
 
         try:
-            if self._is_headless_linux():
-                pass
-            elif sys.platform == "win32" and self._last_hwnd:
+            if sys.platform == "win32" and self._last_hwnd:
                 bgr = self._capture_window_windows(
                     self._last_hwnd, bounds["width"], bounds["height"]
                 )

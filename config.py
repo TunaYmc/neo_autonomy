@@ -132,10 +132,6 @@ class AppConfig:
     yolo_imgsz: int = 480
     inference_imgsz: int = 320
     use_ncnn_models: bool = True
-    headless_mode: bool = False
-    stream_rotation_deg: int = 0
-    web_host: str = "0.0.0.0"
-    web_port: int = 8000
     ghost_joystick_center_ratio: Tuple[float, float] = field(
         default_factory=lambda: (0.786, 0.750)
     )

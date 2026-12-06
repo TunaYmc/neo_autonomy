@@ -31,7 +31,14 @@ from PySide6.QtWidgets import (
 
 from config import AppConfig
 from core.adb_bridge import ADBBridge
-from core.autonomy_engine import AutonomyEngine
+from core.desktop_workers import CaptureWorker, InferenceWorker, HealthPollWorker
+from core.blackbox import BlackBoxRecorder
+from core.dualsense_guard import DualSenseGuard
+from core.health_guard import HealthGuard
+from core.pd_controller import PDController
+from core.rth_controller import RTHController
+from core.scrcpy_manager import ScrcpyManager
+from core.vision_tracker import VisionTracker
 from core.blackbox import BlackBoxSample
 from core.health_guard import Alert
 from core.pd_controller import PDOutput
@@ -53,18 +60,17 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("DJI Neo Autonomy")
         self.resize(1380, 820)
 
-        self.engine = AutonomyEngine(self.config, load_models_sync=False)
-        self.adb = self.engine.adb
-        self.scrcpy = self.engine.scrcpy
-        self.tracker = self.engine.tracker
+        self.adb = ADBBridge(device_serial=self.config.adb_device_serial)
+        self.scrcpy = ScrcpyManager(window_title=self.config.scrcpy_window_title, max_size=self.config.scrcpy_max_size, bitrate=self.config.scrcpy_bitrate, max_fps=self.config.scrcpy_max_fps, bounds_cache_sec=self.config.scrcpy_bounds_cache_sec, device_serial=self.config.adb_device_serial)
+        self.tracker = VisionTracker(self.config, load_model=False)
         self._model_load_error: Optional[str] = None
         self._model_load_thread: Optional[threading.Thread] = None
-        self.pd = self.engine.pd
-        self.health = self.engine.health
-        self.dualsense = self.engine.dualsense
+        self.pd = PDController(self.config)
+        self.health = HealthGuard(self.config)
+        self.dualsense = DualSenseGuard(deadzone=self.config.dualsense_deadzone, poll_hz=self.config.dualsense_poll_hz, triangle_button_index=self.config.dualsense_triangle_button, bookmark_debounce_sec=self.config.dualsense_bookmark_debounce_sec, estop_button_index=self.config.dualsense_estop_button, pilot_save_button_index=self.config.dualsense_pilot_save_button, rth_button_index=self.config.dualsense_rth_button, rth_hold_sec=self.config.dualsense_rth_hold_sec)
         self.dualsense.set_manual_sticks_callback(self._on_dualsense_manual_sticks)
-        self.rth = self.engine.rth
-        self.blackbox = self.engine.blackbox
+        self.rth = RTHController(self.config)
+        self.blackbox = BlackBoxRecorder(self.config)
         self._bb_stop_thread: Optional[threading.Thread] = None
         self._prev_cmd_tuple: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
@@ -124,9 +130,9 @@ class MainWindow(QMainWindow):
         )
         self._watchdog_thread.start()
 
-        self.capture_worker = self.engine.capture_worker
-        self.inference_worker = self.engine.inference_worker
-        self.health_worker = self.engine.health_worker
+        self.capture_worker = CaptureWorker(self.scrcpy, target_fps=self.config.target_fps)
+        self.inference_worker = InferenceWorker(self.tracker)
+        self.health_worker = HealthPollWorker(self.config, self.adb, self.dualsense, self.health, self.tracker)
 
         self._load_calibration_profile()
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import ctypes
 import signal
 import sys
@@ -25,7 +24,6 @@ def _enable_windows_dpi_awareness() -> None:
             pass
 
 _ACTIVE_WINDOW: Optional[Any] = None
-_ACTIVE_ENGINE: Optional[Any] = None
 
 
 def _apply_dark_palette(app: Any) -> None:
@@ -53,11 +51,6 @@ def _global_excepthook(exc_type, exc_value, exc_tb) -> None:  # noqa: ANN001
         except Exception:
             pass
 
-    if _ACTIVE_ENGINE is not None:
-        try:
-            _ACTIVE_ENGINE.adb.release_touch(emergency=True)
-        except Exception:
-            pass
     err_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
     sys.stderr.write(err_text)
     try:
@@ -100,11 +93,6 @@ def _signal_handler(signum, _frame) -> None:  # noqa: ANN001
             _ACTIVE_WINDOW.adb.release_touch(emergency=True)
         except Exception:
             pass
-    if _ACTIVE_ENGINE is not None:
-        try:
-            _ACTIVE_ENGINE.adb.release_touch(emergency=True)
-        except Exception:
-            pass
     try:
         from PySide6.QtWidgets import QApplication
 
@@ -115,51 +103,15 @@ def _signal_handler(signum, _frame) -> None:  # noqa: ANN001
         pass
 
 
-def _run_web_mode(host: Optional[str] = None, port: Optional[int] = None) -> int:
-    global _ACTIVE_ENGINE
-    import uvicorn
-
-    from config import AppConfig
-    from core.autonomy_engine import AutonomyEngine
-    from web_ui.server import create_app
-
-    cfg = AppConfig(headless_mode=True)
-    if host:
-        cfg.web_host = host
-    if port:
-        cfg.web_port = int(port)
-
-    engine = AutonomyEngine(cfg, load_models_sync=False)
-    _ACTIVE_ENGINE = engine
-    engine.start(start_loop_thread=True)
-    app = create_app(engine)
-    try:
-        uvicorn.run(app, host=cfg.web_host, port=cfg.web_port, log_level="info")
-    finally:
-        engine.stop()
-    return 0
-
-
 def main(argv: Optional[list[str]] = None) -> int:
     global _ACTIVE_WINDOW
-    parser = argparse.ArgumentParser(description="DJI Neo Autonomy Ground Station")
-    parser.add_argument(
-        "--web",
-        action="store_true",
-        help="Start headless Raspberry Pi mode with offline FastAPI Web UI (no PySide6)",
-    )
-    parser.add_argument("--host", default=None, help="Web UI bind host (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=None, help="Web UI port (default: 8000)")
-    args, qt_args = parser.parse_known_args(argv)
+    qt_args = sys.argv[1:] if argv is None else argv
 
     sys.excepthook = _global_excepthook
     threading.excepthook = _thread_excepthook
     signal.signal(signal.SIGINT, _signal_handler)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _signal_handler)
-
-    if args.web:
-        return _run_web_mode(host=args.host, port=args.port)
 
     _enable_windows_dpi_awareness()
     from PySide6.QtWidgets import QApplication
