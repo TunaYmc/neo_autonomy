@@ -14,7 +14,7 @@ import unittest
 
 import numpy as np
 
-if importlib.util.find_spec("pygame") is None and "pygame" not in sys.modules:
+if "pygame" not in sys.modules and importlib.util.find_spec("pygame") is None:
     fake_pygame = types.ModuleType("pygame")
     fake_pygame.get_init = lambda: True  # type: ignore[attr-defined]
     fake_pygame.init = lambda: None  # type: ignore[attr-defined]
@@ -28,17 +28,17 @@ if importlib.util.find_spec("pygame") is None and "pygame" not in sys.modules:
     )
     sys.modules["pygame"] = fake_pygame
 
-if importlib.util.find_spec("mss") is None and "mss" not in sys.modules:
+if "mss" not in sys.modules and importlib.util.find_spec("mss") is None:
     fake_mss = types.ModuleType("mss")
     fake_mss.mss = lambda: None  # type: ignore[attr-defined]
     sys.modules["mss"] = fake_mss
 
-if importlib.util.find_spec("ultralytics") is None and "ultralytics" not in sys.modules:
+if "ultralytics" not in sys.modules and importlib.util.find_spec("ultralytics") is None:
     fake_ultra = types.ModuleType("ultralytics")
     fake_ultra.YOLO = object  # type: ignore[attr-defined]
     sys.modules["ultralytics"] = fake_ultra
 
-if importlib.util.find_spec("torch") is None and "torch" not in sys.modules:
+if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
     fake_torch = types.ModuleType("torch")
     fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
     fake_torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))  # type: ignore[attr-defined]
@@ -51,6 +51,7 @@ from core.pd_controller import PDController
 from core.vision_tracker import Detection, TrackResult
 from engine.commands import Command
 from engine.flight_engine import FlightEngine
+from engine.frame_source import AutoFallbackFrameSource, DirectStreamSource
 from engine.profile_store import load_profile, save_profile_atomic
 from engine.settings_schema import SETTINGS_KEYS, get_default_settings_dict, validate_settings_dict
 
@@ -617,6 +618,52 @@ class TestFlightEngine(unittest.TestCase):
             self.assertTrue(worker._thread.is_alive())  # type: ignore[union-attr]
         finally:
             worker.stop()
+
+    def test_direct_stream_source_header_decode_stale_and_fallback(self) -> None:
+        # 1. Strip 12-byte scrcpy codec meta and sync to 4-byte Annex-B start code
+        raw = bytearray(b"h264\x00\x00\x05\x00\x00\x00\x02\xd0\x00\x00\x00\x01\x67\x42")
+        payload = DirectStreamSource.strip_scrcpy_header(raw)
+        self.assertEqual(payload, b"\x00\x00\x00\x01\x67\x42")
+
+        # 2. Decode via PyAV-compatible codec mock and verify freeze/stale detection
+        class _FakeAvFrame:
+            def __init__(self, val: int) -> None:
+                self._arr = np.full((360, 640, 3), val, dtype=np.uint8)
+
+            def to_ndarray(self, format: str = "bgr24"):  # noqa: A002
+                return self._arr
+
+        class _FakeCodec:
+            def parse(self, data: bytes):
+                return [data] if data else []
+
+            def decode(self, pkt: bytes):
+                return [_FakeAvFrame(120)] if pkt else []
+
+        src = DirectStreamSource()
+        n = src.feed_h264_bytes(_FakeCodec(), b"\x00\x00\x00\x01\x65\x88")
+        self.assertEqual(n, 1)
+        ok, frame, _ts = src.get_latest_frame_with_ts()
+        self.assertTrue(ok)
+        self.assertEqual(frame.shape, (360, 640, 3))  # type: ignore[union-attr]
+        self.assertFalse(src.last_frame_is_stale)
+
+        # Simulate stream stall > 0.5s -> last_frame_is_stale becomes True
+        src._last_fresh_frame_ts = time.monotonic() - 1.0
+        self.assertTrue(src.last_frame_is_stale)
+
+        # 3. AutoFallbackFrameSource falls back when primary.start() fails
+        fallback_msgs: list[str] = []
+        primary = DirectStreamSource(av_module=None)
+        primary.start = lambda: False  # type: ignore[method-assign]
+        primary.last_error = "no device"
+        win_fb = _FakeFrameSource(1280, 720)
+        win_fb._running = False
+        auto = AutoFallbackFrameSource(primary, win_fb, on_fallback=fallback_msgs.append)
+        self.assertTrue(auto.start())
+        self.assertTrue(auto.using_fallback)
+        self.assertTrue(win_fb.is_running)
+        self.assertEqual(len(fallback_msgs), 1)
 
 
 if __name__ == "__main__":

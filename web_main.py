@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import os
 from pathlib import Path
@@ -20,7 +21,9 @@ import webbrowser
 
 import uvicorn
 
+from config import AppConfig
 from engine.flight_engine import FlightEngine
+from engine.frame_source import AutoFallbackFrameSource, DirectStreamSource, WindowCaptureSource
 from engine.process_lock import acquire_process_lock, release_process_lock
 from server.app import create_app
 from server.security import generate_session_token
@@ -164,8 +167,17 @@ def _signal_handler(_signum, _frame) -> None:  # noqa: ANN001
             pass
 
 
-def main() -> int:
+def main(argv: Optional[list[str]] = None) -> int:
     global _ACTIVE_ENGINE, _LOCK_PATH
+    parser = argparse.ArgumentParser(description="Neo Autonomy Web Kontrol Arayüzü")
+    parser.add_argument(
+        "--source",
+        choices=("direct", "window"),
+        default="direct",
+        help="Video akış kaynağı: direct (PyAV H.264) veya window (pencere yakalama)",
+    )
+    cli_args = parser.parse_args(argv)
+
     print(
         "[WEB] DİKKAT: ESKİ MASAÜSTÜ ARAYÜZÜNÜ (main.py) VE WEB ARAYÜZÜNÜ (web_main.py) "
         "AYNI ANDA ÇALIŞTIRMAYIN!"
@@ -186,7 +198,19 @@ def main() -> int:
 
     port = _find_free_port()
     token = generate_session_token()
-    engine = FlightEngine(load_models_async=True, start_workers=True)
+    cfg = AppConfig()
+    if cli_args.source == "direct":
+        engine = FlightEngine(cfg, load_models_async=True, start_workers=True)
+        direct_src = DirectStreamSource(
+            max_size=cfg.scrcpy_max_size,
+            bitrate=cfg.scrcpy_bitrate,
+            max_fps=cfg.scrcpy_max_fps,
+            device_serial=cfg.adb_device_serial,
+        )
+        win_src = WindowCaptureSource(engine.scrcpy, engine.capture_worker)
+        engine.frame_source = AutoFallbackFrameSource(direct_src, win_src)
+    else:
+        engine = FlightEngine(cfg, load_models_async=True, start_workers=True)
     _ACTIVE_ENGINE = engine
 
     app = create_app(engine, port=port, session_token=token)
