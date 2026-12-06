@@ -9,6 +9,8 @@ import threading
 import traceback
 from typing import Any, Optional
 
+from engine.process_lock import acquire_process_lock, release_process_lock
+
 
 def _enable_windows_dpi_awareness() -> None:
     """Prevent Windows DPI scaling mismatch between ClientToScreen and mss pixels."""
@@ -106,6 +108,7 @@ def _signal_handler(signum, _frame) -> None:  # noqa: ANN001
 def main(argv: Optional[list[str]] = None) -> int:
     global _ACTIVE_WINDOW
     qt_args = sys.argv[1:] if argv is None else argv
+    lock_path = acquire_process_lock()
 
     sys.excepthook = _global_excepthook
     threading.excepthook = _thread_excepthook
@@ -124,7 +127,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     _ACTIVE_WINDOW = window
     window.show()
 
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        release_process_lock(lock_path)
 
 
 if __name__ == "__main__":
