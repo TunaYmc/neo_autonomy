@@ -1509,6 +1509,45 @@ class CenterLockTests(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_dji_fly_low_contrast_knob_and_arrows_detection_and_static_frame_freshness(self) -> None:
+        import cv2
+        from engine.frame_source import DirectStreamSource
+        from engine.joystick_detector import detect_virtual_joysticks
+
+        # Low-contrast DJI Fly-like HUD: faint broken ring + bright thumb knob + 4 directional triangles
+        rng = np.random.default_rng(42)
+        dji = rng.integers(32, 46, size=(576, 1280, 3), dtype=np.uint8)
+        for cx, cy in ((256, 420), (1024, 420)):
+            # Faint outer dashed-like arcs (low contrast)
+            for ang in range(20, 360, 90):
+                cv2.ellipse(dji, (cx, cy), (70, 70), 0, ang, ang + 50, (70, 70, 70), 2)
+            # 4 directional arrow triangles around the knob
+            cv2.fillPoly(dji, [np.array([[cx, cy - 58], [cx - 7, cy - 46], [cx + 7, cy - 46]])], (160, 160, 160))
+            cv2.fillPoly(dji, [np.array([[cx, cy + 58], [cx - 7, cy + 46], [cx + 7, cy + 46]])], (160, 160, 160))
+            cv2.fillPoly(dji, [np.array([[cx - 58, cy], [cx - 46, cy - 7], [cx - 46, cy + 7]])], (160, 160, 160))
+            cv2.fillPoly(dji, [np.array([[cx + 58, cy], [cx + 46, cy - 7], [cx + 46, cy + 7]])], (160, 160, 160))
+            # Center thumb knob
+            cv2.circle(dji, (cx, cy), 25, (195, 195, 195), -1)
+            cv2.circle(dji, (cx, cy), 25, (230, 230, 230), 2)
+
+        res = detect_virtual_joysticks(dji, target_width=2400, target_height=1080)
+        self.assertTrue(res.ok, res.message)
+        assert res.left is not None and res.right is not None
+        self.assertLessEqual(abs(res.left.cx - 480.0), 8.0)
+        self.assertLessEqual(abs(res.left.cy - 787.5), 8.0)
+        self.assertLessEqual(abs(res.right.cx - 1920.0), 8.0)
+        self.assertLessEqual(abs(res.right.cy - 787.5), 8.0)
+
+        # Static repeated frames from DirectStreamSource must keep stream fresh (not stale)
+        src = DirectStreamSource()
+        static_bgr = np.full((360, 640, 3), 50, dtype=np.uint8)
+        src._record_decoded_frame(static_bgr)
+        ts1 = src.last_fresh_frame_ts
+        time.sleep(0.12)
+        src._record_decoded_frame(static_bgr.copy())
+        self.assertFalse(src.last_frame_is_stale)
+        self.assertGreater(src.last_fresh_frame_ts, ts1)
+
 
 if __name__ == "__main__":
     unittest.main()

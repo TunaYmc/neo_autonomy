@@ -31,6 +31,86 @@ class JoystickDetectionResult:
     message: str
 
 
+def _detect_dji_knob_fallback(
+    blurred: np.ndarray,
+    x_offset: int,
+    y_offset: int,
+    min_outer_r: int,
+    max_outer_r: int,
+) -> Optional[Tuple[float, float, float, float, float]]:
+    """Fallback for low-contrast DJI Fly joysticks: find center thumb knob + 4-way arrow edges."""
+    if cv2 is None:
+        return None
+    rh, rw = blurred.shape[:2]
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    enhanced = clahe.apply(blurred)
+    min_knob = max(6, int(round(rh * 0.035)))
+    max_knob = max(min_knob + 4, int(round(rh * 0.16)))
+
+    knobs = None
+    for p2 in (16, 12):
+        kc = cv2.HoughCircles(
+            enhanced,
+            cv2.HOUGH_GRADIENT,
+            dp=1.1,
+            minDist=max(24, min_knob * 2),
+            param1=65,
+            param2=p2,
+            minRadius=min_knob,
+            maxRadius=max_knob,
+        )
+        if kc is not None and len(kc[0]) > 0:
+            knobs = kc[0]
+            break
+    if knobs is None:
+        return None
+
+    edges = cv2.Canny(enhanced, 25, 75)
+    best_score = -1.0
+    best_match: Optional[Tuple[float, float, float, float, float]] = None
+
+    yy, xx = np.ogrid[:rh, :rw]
+    for kx_f, ky_f, kr_f in knobs[:12]:
+        kx, ky, kr = float(kx_f), float(ky_f), float(kr_f)
+        est_outer = max(float(min_outer_r), min(float(max_outer_r), kr * 2.85))
+        if (kx - est_outer * 0.7) < 0 or (kx + est_outer * 0.7) > rw:
+            continue
+        if (ky - est_outer * 0.7) < 0 or (ky + est_outer * 0.7) > rh:
+            continue
+
+        dx = xx - kx
+        dy = yy - ky
+        dist2 = dx * dx + dy * dy
+        r_lo2 = (kr * 1.45) ** 2
+        r_hi2 = (est_outer * 1.15) ** 2
+        annulus = (dist2 >= r_lo2) & (dist2 <= r_hi2)
+        if not np.any(annulus):
+            continue
+
+        # DJI Fly outer ring has 4 directional icons/arrows in N/S/E/W quadrants
+        q_up = int(np.count_nonzero(edges[annulus & (dy < -abs(dx))]))
+        q_dn = int(np.count_nonzero(edges[annulus & (dy > abs(dx))]))
+        q_lt = int(np.count_nonzero(edges[annulus & (dx < -abs(dy))]))
+        q_rt = int(np.count_nonzero(edges[annulus & (dx > abs(dy))]))
+        active_quads = sum(1 for q in (q_up, q_dn, q_lt, q_rt) if q >= 4)
+        if active_quads < 3:
+            continue
+
+        # Center knob should have local brightness/contrast difference vs inner gap
+        inner_mask = dist2 <= (kr * 0.8) ** 2
+        gap_mask = (dist2 >= (kr * 1.15) ** 2) & (dist2 <= (kr * 1.75) ** 2)
+        contrast_bonus = 0.0
+        if np.any(inner_mask) and np.any(gap_mask):
+            contrast_bonus = abs(float(np.mean(enhanced[inner_mask])) - float(np.mean(enhanced[gap_mask])))
+
+        score = float(active_quads * 20) + min(40.0, contrast_bonus) + min(30.0, (q_up + q_dn + q_lt + q_rt) * 0.1)
+        if score > best_score:
+            best_score = score
+            best_match = (x_offset + kx, y_offset + ky, est_outer, kr, 0.0)
+
+    return best_match
+
+
 def _detect_concentric_in_roi(
     roi_bgr: np.ndarray,
     x_offset: int,
@@ -124,7 +204,10 @@ def _detect_concentric_in_roi(
                         diff,
                     )
 
-    return best_match
+    if best_match is not None:
+        return best_match
+
+    return _detect_dji_knob_fallback(blurred, x_offset, y_offset, min_outer_r, max_outer_r)
 
 
 def detect_virtual_joysticks(
@@ -163,10 +246,10 @@ def detect_virtual_joysticks(
     sy = th / float(fh)
     scale_r = 0.5 * (sx + sy)
 
-    # Left ROI: x 2%..45%, y 40%..95% | Right ROI: x 55%..98%, y 40%..95%
-    lx1, lx2 = max(0, int(round(fw * 0.02))), min(fw, int(round(fw * 0.45)))
-    rx1, rx2 = max(0, int(round(fw * 0.55))), min(fw, int(round(fw * 0.98)))
-    y1, y2 = max(0, int(round(fh * 0.40))), min(fh, int(round(fh * 0.95)))
+    # Left ROI: x 4%..44%, y 45%..94% | Right ROI: x 56%..96%, y 45%..94%
+    lx1, lx2 = max(0, int(round(fw * 0.04))), min(fw, int(round(fw * 0.44)))
+    rx1, rx2 = max(0, int(round(fw * 0.56))), min(fw, int(round(fw * 0.96)))
+    y1, y2 = max(0, int(round(fh * 0.45))), min(fh, int(round(fh * 0.94)))
 
     roi_h = max(1, y2 - y1)
     left_w = max(1, lx2 - lx1)

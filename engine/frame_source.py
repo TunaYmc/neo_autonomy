@@ -287,7 +287,7 @@ class DirectStreamSource:
             "audio=false",
             "control=false",
             "video_codec=h264",
-            "video_codec_options=i-frame-interval=2",
+            "video_codec_options=i-frame-interval=2,repeat-previous-frame-after=200000",
             f"max_size={self._max_size}",
             f"max_fps={self._max_fps}",
             f"video_bit_rate={bps}",
@@ -386,20 +386,16 @@ class DirectStreamSource:
 
     def _record_decoded_frame(self, bgr: np.ndarray) -> None:
         now = time.monotonic()
+        # A newly decoded H.264 frame means the live stream is active even on a static scene.
+        self._last_frame_is_stale = False
+        self._last_fresh_frame_ts = now
         if (now - self._last_sig_ts) >= 0.1 and cv2 is not None:
             self._last_sig_ts = now
             small = cv2.cvtColor(
                 cv2.resize(bgr, (64, 36), interpolation=cv2.INTER_AREA),
                 cv2.COLOR_BGR2GRAY,
             )
-            if self._last_sig is not None:
-                diff = float(np.mean(np.abs(small.astype(np.int16) - self._last_sig.astype(np.int16))))
-                self._last_frame_is_stale = diff < 0.05
-            else:
-                self._last_frame_is_stale = False
             self._last_sig = small
-        if not self._last_frame_is_stale:
-            self._last_fresh_frame_ts = now
         with self._lock:
             self._latest_frame = bgr
             self._latest_frame_ts = now
