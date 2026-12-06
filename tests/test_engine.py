@@ -1514,10 +1514,11 @@ class CenterLockTests(unittest.TestCase):
         from engine.frame_source import DirectStreamSource
         from engine.joystick_detector import detect_virtual_joysticks
 
-        # Low-contrast DJI Fly-like HUD: faint broken ring + bright thumb knob + 4 directional triangles
+        # Low-contrast DJI Fly-like HUD + bottom-left telemetry text ("0.5m 0.0m/s")
         rng = np.random.default_rng(42)
         dji = rng.integers(32, 46, size=(576, 1280, 3), dtype=np.uint8)
-        for cx, cy in ((256, 420), (1024, 420)):
+        cv2.putText(dji, "0.5m  0.0m/s  12ms", (40, 548), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (235, 235, 235), 2)
+        for cx, cy in ((256, 405), (1024, 405)):
             # Faint outer dashed-like arcs (low contrast)
             for ang in range(20, 360, 90):
                 cv2.ellipse(dji, (cx, cy), (70, 70), 0, ang, ang + 50, (70, 70, 70), 2)
@@ -1534,9 +1535,9 @@ class CenterLockTests(unittest.TestCase):
         self.assertTrue(res.ok, res.message)
         assert res.left is not None and res.right is not None
         self.assertLessEqual(abs(res.left.cx - 480.0), 8.0)
-        self.assertLessEqual(abs(res.left.cy - 787.5), 8.0)
+        self.assertLessEqual(abs(res.left.cy - 759.4), 8.0)
         self.assertLessEqual(abs(res.right.cx - 1920.0), 8.0)
-        self.assertLessEqual(abs(res.right.cy - 787.5), 8.0)
+        self.assertLessEqual(abs(res.right.cy - 759.4), 8.0)
 
         # Static repeated frames from DirectStreamSource must keep stream fresh (not stale)
         src = DirectStreamSource()

@@ -31,12 +31,26 @@ class JoystickDetectionResult:
     message: str
 
 
+def _is_inside_frame(
+    cx_full: float, cy_full: float, outer_r: float, fw: int, fh: int
+) -> bool:
+    """Reject candidate rings that extend outside the frame boundaries."""
+    return (
+        (cx_full - outer_r) > 0.0
+        and (cx_full + outer_r) < float(fw)
+        and (cy_full - outer_r) > 0.0
+        and (cy_full + outer_r) < float(fh)
+    )
+
+
 def _detect_dji_knob_fallback(
     blurred: np.ndarray,
     x_offset: int,
     y_offset: int,
     min_outer_r: int,
     max_outer_r: int,
+    fw: int,
+    fh: int,
 ) -> Optional[Tuple[float, float, float, float, float]]:
     """Fallback for low-contrast DJI Fly joysticks: find center thumb knob + 4-way arrow edges."""
     if cv2 is None:
@@ -73,9 +87,11 @@ def _detect_dji_knob_fallback(
     for kx_f, ky_f, kr_f in knobs[:12]:
         kx, ky, kr = float(kx_f), float(ky_f), float(kr_f)
         est_outer = max(float(min_outer_r), min(float(max_outer_r), kr * 2.85))
-        if (kx - est_outer * 0.7) < 0 or (kx + est_outer * 0.7) > rw:
+        if not _is_inside_frame(x_offset + kx, y_offset + ky, est_outer, fw, fh):
             continue
-        if (ky - est_outer * 0.7) < 0 or (ky + est_outer * 0.7) > rh:
+        if (kx - est_outer * 0.65) < 0 or (kx + est_outer * 0.65) > rw:
+            continue
+        if (ky - est_outer * 0.65) < 0 or (ky + est_outer * 0.65) > rh:
             continue
 
         dx = xx - kx
@@ -117,6 +133,8 @@ def _detect_concentric_in_roi(
     y_offset: int,
     min_outer_r: int,
     max_outer_r: int,
+    fw: int,
+    fh: int,
 ) -> Optional[Tuple[float, float, float, float, float]]:
     """Find best (cx, cy, outer_r, inner_r, center_diff) inside a BGR/gray ROI."""
     if cv2 is None or roi_bgr is None or roi_bgr.size == 0:
@@ -155,6 +173,8 @@ def _detect_concentric_in_roi(
     for ox_f, oy_f, or_f in outer_candidates[:12]:
         ox, oy, orad = float(ox_f), float(oy_f), float(or_f)
         if orad < min_outer_r or orad > max_outer_r:
+            continue
+        if not _is_inside_frame(x_offset + ox, y_offset + oy, orad, fw, fh):
             continue
         half = int(round(orad * 0.65))
         px1 = max(0, int(round(ox)) - half)
@@ -207,7 +227,9 @@ def _detect_concentric_in_roi(
     if best_match is not None:
         return best_match
 
-    return _detect_dji_knob_fallback(blurred, x_offset, y_offset, min_outer_r, max_outer_r)
+    return _detect_dji_knob_fallback(
+        blurred, x_offset, y_offset, min_outer_r, max_outer_r, fw, fh
+    )
 
 
 def detect_virtual_joysticks(
@@ -246,10 +268,11 @@ def detect_virtual_joysticks(
     sy = th / float(fh)
     scale_r = 0.5 * (sx + sy)
 
-    # Left ROI: x 4%..44%, y 45%..94% | Right ROI: x 56%..96%, y 45%..94%
-    lx1, lx2 = max(0, int(round(fw * 0.04))), min(fw, int(round(fw * 0.44)))
-    rx1, rx2 = max(0, int(round(fw * 0.56))), min(fw, int(round(fw * 0.96)))
-    y1, y2 = max(0, int(round(fh * 0.45))), min(fh, int(round(fh * 0.94)))
+    # Left ROI: x 10%..44%, y 44%..89% (excludes left sidebar & bottom telemetry bar)
+    # Right ROI: x 56%..90%, y 44%..89%
+    lx1, lx2 = max(0, int(round(fw * 0.10))), min(fw, int(round(fw * 0.44)))
+    rx1, rx2 = max(0, int(round(fw * 0.56))), min(fw, int(round(fw * 0.90)))
+    y1, y2 = max(0, int(round(fh * 0.44))), min(fh, int(round(fh * 0.89)))
 
     roi_h = max(1, y2 - y1)
     left_w = max(1, lx2 - lx1)
@@ -260,10 +283,10 @@ def detect_virtual_joysticks(
     max_outer_right = min(int(min(right_w, roi_h) * 0.49), int(round(400.0 / max(0.1, scale_r))))
 
     left_raw = _detect_concentric_in_roi(
-        frame[y1:y2, lx1:lx2], lx1, y1, min_outer_frame, max_outer_left
+        frame[y1:y2, lx1:lx2], lx1, y1, min_outer_frame, max_outer_left, fw, fh
     )
     right_raw = _detect_concentric_in_roi(
-        frame[y1:y2, rx1:rx2], rx1, y1, min_outer_frame, max_outer_right
+        frame[y1:y2, rx1:rx2], rx1, y1, min_outer_frame, max_outer_right, fw, fh
     )
 
     def _to_target(raw: Optional[Tuple[float, float, float, float, float]]) -> Optional[DetectedJoystick]:
@@ -301,6 +324,30 @@ def detect_virtual_joysticks(
             message=(
                 f"{missing} sanal joystick algılanamadı. Arka planı koyu bir yüzeye çevirip "
                 "tekrar deneyin veya halkayı elle yerleştirin."
+            ),
+        )
+
+    assert left_raw is not None and right_raw is not None
+    if abs(left_raw[1] - right_raw[1]) > (0.08 * float(fh)):
+        return JoystickDetectionResult(
+            ok=False,
+            left=None,
+            right=None,
+            message=(
+                "Sol ve sağ sanal joysticklerin dikey hizası tutarsız bulundu. "
+                "Arka planı koyu bir yüzeye çevirip tekrar deneyin."
+            ),
+        )
+    r_lo = min(left_raw[2], right_raw[2])
+    r_hi = max(left_raw[2], right_raw[2])
+    if r_lo <= 0.0 or (r_hi / r_lo) > 1.65:
+        return JoystickDetectionResult(
+            ok=False,
+            left=None,
+            right=None,
+            message=(
+                "Sol ve sağ joystick yarıçapları tutarsız bulundu. "
+                "Arka planı koyu bir yüzeye çevirip tekrar deneyin."
             ),
         )
 

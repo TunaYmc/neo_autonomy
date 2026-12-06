@@ -321,7 +321,7 @@ class DirectStreamSource:
                 dummy = cand.recv(1)
                 if len(dummy) == 1:
                     cand.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    cand.settimeout(1.0)
+                    cand.settimeout(0.5)
                     self._sock = cand
                     return cand
                 cand.close()
@@ -447,6 +447,14 @@ class DirectStreamSource:
                     else:
                         self.feed_h264_bytes(codec, data)
                 except (TimeoutError, socket.timeout):
+                    # Keep frame fresh while scrcpy-server is alive and screen is static
+                    if (
+                        self._proc is not None
+                        and self._proc.poll() is None
+                        and self._latest_frame is not None
+                    ):
+                        self._last_frame_is_stale = False
+                        self._last_fresh_frame_ts = time.monotonic()
                     continue
                 except OSError:
                     self._dropped_frames += 1
