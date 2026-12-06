@@ -71,6 +71,7 @@ class AppConfig:
     circle_ramp_up_sec: float = 2.0
     circle_ramp_down_sec: float = 0.8
     circle_feedforward_yaw_gain: float = 0.65
+    min_effective_stick: float = 0.0
 
     # --- Beginner Safe Mode ---
     safe_mode_enabled_default: bool = True

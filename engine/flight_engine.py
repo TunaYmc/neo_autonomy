@@ -223,6 +223,13 @@ class FlightEngine:
         self._model_thread: Optional[threading.Thread] = None
         self._closed = False
 
+        # Web / Engine flight authority defaults (overridable by calibration_profile.json)
+        if float(self.config.min_effective_stick) <= 0.0:
+            self.config.min_effective_stick = 0.24
+        if float(self.config.circle_feedforward_yaw_gain) < 1.15:
+            self.config.circle_feedforward_yaw_gain = 1.15
+        self.pd.set_min_effective_stick(float(self.config.min_effective_stick))
+
         # Manual sticks callback (PORT: MainWindow.__init__)
         self.dualsense.set_manual_sticks_callback(self._on_dualsense_manual_sticks)
         self._load_calibration_profile()
@@ -1831,6 +1838,7 @@ class FlightEngine:
         self._rth_enabled = bool(self.config.rth_enabled)
         self.pd.deadzone_x_px = min(float(self.config.deadzone_x_px), 6.0)
         self.pd.deadzone_area_ratio = float(self.config.deadzone_area_ratio)
+        self.pd.set_min_effective_stick(float(self.config.min_effective_stick))
         limit_pct = int(round(self.config.safe_mode_speed_limit * 100))
         if self._safe_mode_enabled:
             new_speed = min(self._max_speed_pct, limit_pct)

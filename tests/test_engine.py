@@ -570,7 +570,10 @@ class TestFlightEngine(unittest.TestCase):
                         mw_keys = tuple(ast.literal_eval(k) for k in sub.value.keys)
                         break
         self.assertIsNotNone(mw_keys)
-        self.assertEqual(set(SETTINGS_KEYS), set(mw_keys))  # type: ignore[arg-type]
+        self.assertEqual(
+            set(SETTINGS_KEYS),
+            set(mw_keys) | {"min_effective_stick", "circle_feedforward_yaw_gain"},  # type: ignore[arg-type]
+        )
 
         # Atomic apply_settings validation
         ok, _cleaned, errors = validate_settings_dict(
@@ -1037,6 +1040,165 @@ class CenterLockTests(unittest.TestCase):
                 eng.enqueue_command(Command(12, "pilot_reset", {}))
                 eng.step_tick()
                 self.assertTrue(acks[-1].ok)
+            finally:
+                eng.shutdown()
+
+    def test_real_core_classes_run_loop_follow_circle_manual_rth_and_deadzone(self) -> None:
+        import threading
+        from core.rth_controller import RTHController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig()
+            cfg.calibration_profile_path = str(Path(tmp) / "cal.json")
+            cfg.blackbox_dir = str(Path(tmp) / "bb")
+            cfg.blackbox_enabled = True
+            cfg.ui_timer_interval_ms = 16
+            cfg.circle_ramp_up_sec = 0.05
+
+            adb = _SpyADB(dual_touch=True, dual_ok=True)
+            adb.send_dual_touch = lambda lxy, rxy, fw, fh, autonomous=True: (  # type: ignore[method-assign]
+                adb.dual_calls.append((lxy, rxy, fw, fh)) or True
+            )
+            adb.dual_calls = []  # type: ignore[attr-defined]
+
+            tr = _SpyTracker()
+            tr.models_ready = True
+            tr.pilot_profile = None  # type: ignore[attr-defined]
+            tr.set_pilot_capture_mode = lambda active: None  # type: ignore[attr-defined]
+            tr.set_active_model_mode = lambda mode: None  # type: ignore[attr-defined]
+            tr.target_area = 10000.0
+            tr.target_height = 200.0
+            det = Detection(
+                track_id=1, cls_id=0, label="person", conf=0.9,
+                x1=720.0, y1=260.0, x2=820.0, y2=460.0,
+            )
+            tr.locked_track_id = 1
+
+            src = _FakeFrameSource(1280, 720)
+            iw = _FakeInferenceWorker(tr)
+            iw.next_res = TrackResult(
+                detections=[det],
+                locked_target=det,
+                track_state="LOCKED",
+                target_lost=False,
+                missing_duration_sec=0.0,
+                smooth_cx=det.cx,
+                smooth_cy=det.cy,
+                smooth_area=det.area,
+                smooth_height=det.height,
+                frame_ts=time.monotonic(),
+                seq=1,
+            )
+            hw = _FakeHealthWorker()
+            eng = FlightEngine(
+                cfg,
+                adb=adb,  # type: ignore[arg-type]
+                tracker=tr,  # type: ignore[arg-type]
+                pd=PDController(cfg),
+                dualsense=_FakeDualSense(),  # type: ignore[arg-type]
+                health=HealthGuard(cfg),
+                blackbox=BlackBoxRecorder(cfg),
+                rth=RTHController(cfg),
+                frame_source=src,
+                demo_source=_FakeDemoSource(),  # type: ignore[arg-type]
+                capture_worker=_FakeCaptureWorker(),  # type: ignore[arg-type]
+                inference_worker=iw,  # type: ignore[arg-type]
+                health_worker=hw,  # type: ignore[arg-type]
+                load_models_async=False,
+                start_workers=False,
+            )
+            try:
+                # Calibrate left + right joysticks, select target (step 4), and start FOLLOW tracking
+                eng.step_tick()
+                eng.status_tick()
+                eng.enqueue_command(Command(1, "calibrate_side", {"side": "LEFT"}))
+                eng.enqueue_command(Command(2, "canvas_click", {"fx": 280.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(3, "calibrate_side", {"side": "RIGHT"}))
+                eng.enqueue_command(Command(4, "canvas_click", {"fx": 1000.0, "fy": 520.0, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(40, "canvas_click", {"fx": det.cx, "fy": det.cy, "fw": 1280, "fh": 720}))
+                eng.enqueue_command(Command(5, "toggle_tracking", {}))
+
+                # Run real run_loop() briefly on a worker thread
+                def _stop_later():
+                    time.sleep(0.18)
+                    eng._stop_event.set()
+
+                stopper = threading.Thread(target=_stop_later, daemon=True)
+                stopper.start()
+                eng.run_loop()
+                stopper.join(timeout=1.0)
+                eng._stop_event.clear()
+
+                self.assertEqual(eng._loop_error_count, 0)
+                self.assertTrue(eng._is_tracking)
+                self.assertEqual(len(adb.release_calls), 0)
+                self.assertGreater(len(adb.dual_calls), 0)  # type: ignore[attr-defined]
+                # Deadzone compensation: non-zero right touch deflection >= 0.24 * right_radius_px
+                last_l, last_r, _fw, _fh = adb.dual_calls[-1]  # type: ignore[attr-defined]
+                self.assertGreaterEqual(abs(last_r[0] - 1000), int(0.24 * eng._right_radius_px))
+
+                # Switch to CIRCLE Right (+1) and advance ramp
+                eng.enqueue_command(Command(6, "set_flight_mode", {"mode": "CIRCLE"}))
+                eng.enqueue_command(Command(7, "set_orbit_params", {"direction": 1, "speed_pct": 0.25}))
+                eng.enqueue_command(Command(8, "toggle_tracking", {}))
+                for seq_i in range(2, 15):
+                    iw.next_res = TrackResult(
+                        detections=[det],
+                        locked_target=det,
+                        track_state="LOCKED",
+                        target_lost=False,
+                        missing_duration_sec=0.0,
+                        smooth_cx=640.0,
+                        smooth_cy=360.0,
+                        smooth_area=det.area,
+                        smooth_height=det.height,
+                        frame_ts=time.monotonic(),
+                        seq=seq_i,
+                    )
+                    time.sleep(0.012)
+                    eng.step_tick()
+                self.assertEqual(eng._loop_error_count, 0)
+                l_r, r_r, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
+                self.assertGreater(r_r[0], 1030)
+                self.assertLess(l_r[0], 250)
+
+                # Switch to CIRCLE Left (-1)
+                eng.enqueue_command(Command(9, "set_orbit_params", {"direction": -1, "speed_pct": 0.25}))
+                for seq_i in range(15, 40):
+                    iw.next_res = TrackResult(
+                        detections=[det],
+                        locked_target=det,
+                        track_state="LOCKED",
+                        target_lost=False,
+                        missing_duration_sec=0.0,
+                        smooth_cx=640.0,
+                        smooth_cy=360.0,
+                        smooth_area=det.area,
+                        smooth_height=det.height,
+                        frame_ts=time.monotonic(),
+                        seq=seq_i,
+                    )
+                    time.sleep(0.02)
+                    eng.step_tick()
+                self.assertEqual(eng._loop_error_count, 0)
+                l_l, r_l, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
+                self.assertLess(r_l[0], 970)
+                self.assertGreater(l_l[0], 310)
+
+                # MANUAL mode stops tracking cleanly
+                eng.enqueue_command(Command(10, "set_flight_mode", {"mode": "MANUAL"}))
+                eng.step_tick()
+                self.assertFalse(eng._is_tracking)
+
+                # RTH lifecycle with real RTHController
+                eng.enqueue_command(Command(11, "set_rth_enabled", {"enabled": True}))
+                eng.enqueue_command(Command(12, "toggle_rth", {}))
+                eng.step_tick()
+                self.assertTrue(eng.get_state_snapshot()["rth"]["active"])
+                eng.enqueue_command(Command(13, "toggle_rth", {}))
+                eng.step_tick()
+                self.assertFalse(eng.get_state_snapshot()["rth"]["active"])
+                self.assertEqual(eng._loop_error_count, 0)
             finally:
                 eng.shutdown()
 
