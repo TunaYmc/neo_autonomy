@@ -86,7 +86,7 @@ class FlightEngine:
     ) -> None:
         self.config = config or AppConfig()
 
-        self.adb = adb or ADBBridge(self.config)
+        self.adb = adb or ADBBridge(device_serial=self.config.adb_device_serial)
         self.scrcpy = scrcpy or ScrcpyManager(
             window_title=self.config.scrcpy_window_title,
             max_size=self.config.scrcpy_max_size,
@@ -95,9 +95,18 @@ class FlightEngine:
             bounds_cache_sec=self.config.scrcpy_bounds_cache_sec,
             device_serial=self.config.adb_device_serial,
         )
-        self.tracker = tracker or VisionTracker(self.config)
+        self.tracker = tracker or VisionTracker(self.config, load_model=False)
         self.pd = pd or PDController(self.config)
-        self.dualsense = dualsense or DualSenseGuard(self.config)
+        self.dualsense = dualsense or DualSenseGuard(
+            deadzone=self.config.dualsense_deadzone,
+            poll_hz=self.config.dualsense_poll_hz,
+            triangle_button_index=self.config.dualsense_triangle_button,
+            bookmark_debounce_sec=self.config.dualsense_bookmark_debounce_sec,
+            estop_button_index=self.config.dualsense_estop_button,
+            pilot_save_button_index=self.config.dualsense_pilot_save_button,
+            rth_button_index=self.config.dualsense_rth_button,
+            rth_hold_sec=self.config.dualsense_rth_hold_sec,
+        )
         self.health = health or HealthGuard(self.config)
         self.blackbox = blackbox or BlackBoxRecorder(self.config)
 
@@ -201,7 +210,7 @@ class FlightEngine:
         self._closed = False
 
         # Manual sticks callback (PORT: MainWindow.__init__)
-        self.dualsense.set_manual_callback(self._on_dualsense_manual_sticks)
+        self.dualsense.set_manual_sticks_callback(self._on_dualsense_manual_sticks)
         self._load_calibration_profile()
 
         if start_workers:

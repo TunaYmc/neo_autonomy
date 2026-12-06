@@ -100,7 +100,7 @@ class _FakeDualSense:
         self._connected = True
         self.auto_active = False
 
-    def set_manual_callback(self, _cb) -> None:
+    def set_manual_sticks_callback(self, _cb) -> None:
         pass
 
     def is_connected(self) -> bool:
@@ -664,6 +664,18 @@ class TestFlightEngine(unittest.TestCase):
         self.assertTrue(auto.using_fallback)
         self.assertTrue(win_fb.is_running)
         self.assertEqual(len(fallback_msgs), 1)
+
+    def test_default_constructors_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig()
+            cfg.calibration_profile_path = str(Path(tmp) / "calibration_profile.json")
+            eng = FlightEngine(cfg, load_models_async=False, start_workers=False)
+            try:
+                snap = eng.get_state_snapshot()
+                self.assertEqual(snap["schema_version"], 1)
+                self.assertEqual(snap["step"], 1)
+            finally:
+                eng.shutdown()
 
 
 if __name__ == "__main__":
