@@ -245,9 +245,9 @@ class FlightEngine:
 
         def _load_and_warmup() -> None:
             try:
-                self.tracker.load_models()
-                dummy = np.zeros((320, 480, 3), dtype=np.uint8)
-                self.tracker.warmup(dummy)
+                self.tracker.load_model()
+                self._model_load_error = None
+                self.tracker.warmup_models_async()
             except Exception as exc:
                 self._model_load_error = str(exc)
                 self._emit_event(

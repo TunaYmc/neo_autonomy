@@ -48,7 +48,7 @@ from config import AppConfig
 from core.desktop_workers import InferenceWorker
 from core.health_guard import Alert, HealthGuard
 from core.pd_controller import PDController
-from core.vision_tracker import Detection, TrackResult
+from core.vision_tracker import Detection, TrackResult, VisionTracker
 from engine.commands import Command
 from engine.flight_engine import FlightEngine
 from engine.frame_source import AutoFallbackFrameSource, DirectStreamSource
@@ -220,11 +220,12 @@ class _SpyTracker:
         self.ego_px = 0.0
         self.raise_on_update = False
 
-    def load_models(self) -> None:
+    def load_model(self) -> None:
         self.models_ready = True
+        self.load_model_called = getattr(self, "load_model_called", 0) + 1
 
-    def warmup(self, _frame) -> None:
-        pass
+    def warmup_models_async(self) -> None:
+        self.warmup_called = getattr(self, "warmup_called", 0) + 1
 
     def set_ema_alphas(self, a_pos: float, a_area: float) -> None:
         self.alpha_pos = a_pos
@@ -676,6 +677,70 @@ class TestFlightEngine(unittest.TestCase):
                 self.assertEqual(snap["step"], 1)
             finally:
                 eng.shutdown()
+
+    def test_async_model_loader_calls_load_model_and_warmup(self) -> None:
+        self.assertTrue(hasattr(VisionTracker, "load_model"))
+        self.assertTrue(hasattr(VisionTracker, "warmup_models_async"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig()
+            cfg.calibration_profile_path = str(Path(tmp) / "calibration_profile.json")
+            adb = _SpyADB()
+            tr = _SpyTracker()
+            tr.models_ready = False
+            eng = FlightEngine(
+                cfg,
+                adb=adb,  # type: ignore[arg-type]
+                tracker=tr,  # type: ignore[arg-type]
+                dualsense=_FakeDualSense(),  # type: ignore[arg-type]
+                health=HealthGuard(cfg),
+                blackbox=_FakeBlackBox(),  # type: ignore[arg-type]
+                frame_source=_FakeFrameSource(),
+                demo_source=_FakeDemoSource(),  # type: ignore[arg-type]
+                capture_worker=_FakeCaptureWorker(),  # type: ignore[arg-type]
+                inference_worker=_FakeInferenceWorker(tr),
+                health_worker=_FakeHealthWorker(),  # type: ignore[arg-type]
+                load_models_async=True,
+                start_workers=False,
+            )
+            try:
+                if eng._model_thread is not None:
+                    eng._model_thread.join(timeout=2.0)
+                self.assertEqual(getattr(tr, "load_model_called", 0), 1)
+                self.assertEqual(getattr(tr, "warmup_called", 0), 1)
+                self.assertIsNone(eng._model_load_error)
+                self.assertTrue(tr.models_ready)
+            finally:
+                eng.shutdown()
+
+    def test_loop_exception_resilience_and_queue_memory_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, _tr, _src, _iw, _hw = _make_engine(tmp)
+            eng._is_tracking = True
+            calls = {"n": 0}
+            orig_step = eng.step_tick
+
+            def _flaky_step() -> None:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("transient tick boom")
+                if calls["n"] >= 5:
+                    eng._stop_event.set()
+                orig_step()
+
+            eng.step_tick = _flaky_step  # type: ignore[method-assign]
+            eng.run_loop()
+            self.assertGreaterEqual(calls["n"], 5)
+            self.assertEqual(eng._loop_error_count, 1)
+            self.assertFalse(eng._is_tracking)
+            self.assertIn(True, adb.release_calls)
+
+            # Queue & dt sample bounds over 1500 iterations
+            for i in range(1500):
+                eng._dt_samples_ms.append(16.0)
+                eng.enqueue_command(Command(1000 + i, "recalibrate", {}))
+            self.assertLessEqual(len(eng._dt_samples_ms), 512)
+            self.assertLessEqual(len(eng._cmd_queue._recent_order), 1024)
+            eng.shutdown()
 
 
 if __name__ == "__main__":
