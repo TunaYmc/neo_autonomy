@@ -231,8 +231,10 @@ class FlightEngine:
         # Web / Engine flight authority defaults (overridable by calibration_profile.json)
         if float(self.config.min_effective_stick) <= 0.0:
             self.config.min_effective_stick = 0.15
-        if abs(float(self.config.circle_feedforward_yaw_gain) - 0.65) < 1e-6:
-            self.config.circle_feedforward_yaw_gain = 0.32
+        if abs(float(self.config.circle_feedforward_yaw_gain) - 0.65) < 1e-6 or abs(
+            float(self.config.circle_feedforward_yaw_gain) - 1.15
+        ) < 1e-6:
+            self.config.circle_feedforward_yaw_gain = 0.22
         self.pd.set_min_effective_stick(float(self.config.min_effective_stick))
 
         # Manual sticks callback (PORT: MainWindow.__init__)
@@ -1916,8 +1918,8 @@ class FlightEngine:
     def _on_flight_profile_changed(self, profile: str, save: bool = True) -> None:
         """PORT: MainWindow._on_flight_profile_changed"""
         presets = {
-            "CINEMATIC": (0.95, 0.90, 0.70, 1.15, 180.0, 0.20, 0.10, 0.65, 0.70),
-            "BALANCED": (1.40, 1.35, 0.45, 1.08, 220.0, 0.30, 0.14, 0.90, 1.10),
+            "CINEMATIC": (0.95, 0.90, 0.70, 1.15, 180.0, 0.20, 0.10, 0.95, 1.15),
+            "BALANCED": (1.40, 1.35, 0.45, 1.08, 220.0, 0.30, 0.14, 1.10, 1.25),
             "DYNAMIC": (1.60, 1.55, 0.25, 0.85, 270.0, 0.45, 0.25, 1.40, 1.60),
         }
         kp_r, kp_y, expo, kd_s, kp_p, a_pos, a_area, slew, jerk_s = presets.get(

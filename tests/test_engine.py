@@ -1605,6 +1605,78 @@ class CenterLockTests(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_cinematic_slew_zero_crossing_fast_and_circle_pitch_deadzone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _adb, _tr, _src, _iw, _hw = _make_engine(tmp)
+            try:
+                eng.enqueue_command(Command(1, "set_flight_profile", {"profile": "CINEMATIC"}))
+                eng.step_tick()
+                pd = eng.pd
+                pd.set_mode("FOLLOW")
+                pd.set_joystick_radii(105, 105)
+
+                # 1. Build positive Yaw (target on right), then flip target to left:
+                # post_slew_yaw must cross <= 0 within 5 frames (100 ms)
+                for _ in range(20):
+                    pd.compute(
+                        target_cx=1150.0,
+                        current_area=10000.0,
+                        target_area=10000.0,
+                        frame_width=1280,
+                        joy_cx=1000.0,
+                        joy_cy=428.0,
+                        dt=0.02,
+                        left_joy_cx=280.0,
+                        left_joy_cy=428.0,
+                    )
+                self.assertGreater(pd._prev_yaw_offset, 10.0)
+
+                crossed = False
+                for _ in range(5):
+                    out_rev = pd.compute(
+                        target_cx=420.0,
+                        current_area=10000.0,
+                        target_area=10000.0,
+                        frame_width=1280,
+                        joy_cx=1000.0,
+                        joy_cy=428.0,
+                        dt=0.02,
+                        left_joy_cx=280.0,
+                        left_joy_cy=428.0,
+                    )
+                    if out_rev.post_slew_yaw <= 0.0:
+                        crossed = True
+                        break
+                self.assertTrue(crossed, f"post_slew_yaw lagged: {pd._prev_yaw_offset}")
+
+                # 2. CIRCLE mode with orbit_speed=0.15, err_x=0.0, err_dist=-0.058:
+                # Feedforward stays <= 8% of left_max_radius and Pitch stays at exact neutral 428
+                pd.set_mode("CIRCLE")
+                pd.set_orbit_direction(1)
+                pd.set_orbit_speed(0.15)
+                out_c = None
+                for _ in range(30):
+                    out_c = pd.compute(
+                        target_cx=640.0,
+                        current_area=10000.0,
+                        target_area=10000.0,
+                        frame_width=1280,
+                        joy_cx=1000.0,
+                        joy_cy=428.0,
+                        dt=0.05,
+                        left_joy_cx=280.0,
+                        left_joy_cy=428.0,
+                        current_height=211.6,
+                        target_height=200.0,
+                        target_cy=360.0,
+                        frame_height=720,
+                    )
+                assert out_c is not None
+                self.assertLessEqual(abs(out_c.pre_expo_yaw), 0.08 * pd.left_max_radius + 1e-6)
+                self.assertEqual(out_c.touch_y, 428)
+            finally:
+                eng.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

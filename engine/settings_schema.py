@@ -105,7 +105,7 @@ SETTINGS_SCHEMA: List[Dict[str, Any]] = [
         "tab": "Uçuş & Kontrol",
         "type": "double",
         "title": "Circle Yaw İleri Besleme Kazancı",
-        "desc": "Yörünge dönüşünde roll hızına bağlı yaw ileri besleme çarpanı (varsayılan: 0.32).",
+        "desc": "Yörünge dönüşünde roll hızına bağlı yaw ileri besleme çarpanı (varsayılan: 0.22).",
         "min": 0.1,
         "max": 2.0,
         "step": 0.02,

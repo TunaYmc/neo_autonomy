@@ -252,7 +252,7 @@ class PDController:
         max_speed = eff_radius * self.max_stick_speed_pct_per_sec
         is_braking_or_reversing = (abs(target) < abs(prev)) or ((target * prev) < 0.0)
         if is_braking_or_reversing:
-            max_speed *= 3.5
+            max_speed *= 6.0
 
         if axis is None:
             max_delta = max_speed * dt
@@ -264,6 +264,9 @@ class PDController:
         vel_attr = f"_vel_{axis}"
         prev_vel = getattr(self, vel_attr, 0.0)
         desired_vel = max(-max_speed, min(max_speed, (target - prev) / max(1e-4, dt)))
+        # Eliminate S-curve coasting lag when reversing or returning toward neutral
+        if is_braking_or_reversing and (prev_vel * desired_vel) < 0.0:
+            prev_vel = 0.0
         max_dv = (
             eff_radius
             * self.max_stick_jerk_pct_per_sec2
@@ -271,7 +274,7 @@ class PDController:
             * dt
         )
         if is_braking_or_reversing:
-            max_dv *= 3.5
+            max_dv *= 25.0
         dv = desired_vel - prev_vel
         if abs(dv) <= max_dv:
             new_vel = desired_vel
@@ -421,7 +424,12 @@ class PDController:
         else:
             raw_dist_err = 0.0 if self.mode == "CIRCLE" else raw_area_err
 
-        norm_area_err = self._soft_deadzone(raw_dist_err, self.deadzone_area_ratio)
+        eff_dist_dz = (
+            max(self.deadzone_area_ratio, 0.08)
+            if (self.mode == "CIRCLE" and self.min_effective_stick > 1e-6)
+            else self.deadzone_area_ratio
+        )
+        norm_area_err = self._soft_deadzone(raw_dist_err, eff_dist_dz)
         raw_d_area = (
             0.0
             if self._prev_norm_area_err is None
@@ -458,6 +466,8 @@ class PDController:
             if target_height is not None and target_height > 0.0 and frame_width > 0:
                 ref_h = max(40.0, float(frame_width) * 0.18)
                 omega_scale = max(0.65, min(1.50, float(target_height) / ref_h))
+                if self.min_effective_stick > 1e-6:
+                    omega_scale = min(1.15, omega_scale)
             ff_atten = max(0.0, 1.0 - max(0.0, abs(err_x) - 0.08) / 0.22)
             yaw_ff = (
                 -self.config.circle_feedforward_yaw_gain
@@ -466,6 +476,9 @@ class PDController:
                 * (roll_clamped / max(1.0, float(self.right_max_radius)))
                 * float(self.left_max_radius)
             )
+            if self.min_effective_stick > 1e-6:
+                ff_cap = min(0.08, 0.55 * self.orbit_speed_pct) * float(self.left_max_radius)
+                yaw_ff = self._clamp(yaw_ff, ff_cap)
             p_yaw = self.kp_yaw * err_x * left_max_offset
             d_yaw = self.kd_yaw * d_err_x * left_max_offset
             pre_expo_yaw = yaw_ff + p_yaw + d_yaw
