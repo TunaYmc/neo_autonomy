@@ -392,6 +392,155 @@ class TestWebServer(unittest.TestCase):
             self.assertEqual(data["left"]["cx"], 256.0)
             self.assertEqual(data["right"]["cx"], 1024.0)
 
+    def test_primary_ws_disconnect_grace_reconnect_vs_shutdown_and_broadcast(self) -> None:
+        import uvicorn
+        import websockets
+        from server.app import create_app
+
+        shutdown_calls = 0
+
+        def _on_shutdown() -> None:
+            nonlocal shutdown_calls
+            shutdown_calls += 1
+
+        eng2 = _StubEngine()
+        port2 = _free_port()
+        tok2 = "test_token_lifecycle_9876543210"
+        app2 = create_app(
+            eng2,  # type: ignore[arg-type]
+            port=port2,
+            session_token=tok2,
+            disconnect_timeout_sec=5.0,
+            controller_shutdown_grace_sec=0.35,
+            on_server_shutdown_requested=_on_shutdown,
+        )
+        srv2 = uvicorn.Server(uvicorn.Config(app2, host="127.0.0.1", port=port2, log_level="error"))
+        th2 = threading.Thread(target=srv2.run, daemon=True)
+        th2.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port2}/health", timeout=0.5) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            opener = urllib.request.build_opener(_NoRedirect())
+            cookie2 = None
+            try:
+                opener.open(f"http://127.0.0.1:{port2}/?token={tok2}")
+            except urllib.error.HTTPError as e:
+                cookie2 = e.headers.get("Set-Cookie", "").split(";", 1)[0]
+            assert cookie2
+
+            ws_url = f"ws://127.0.0.1:{port2}/ws"
+            origin_ok = f"http://127.0.0.1:{port2}"
+
+            async def _run():
+                # 1. Primary connects, secondary connects & closes -> no HOVER, no shutdown
+                ws1 = await websockets.connect(ws_url, additional_headers={"Cookie": cookie2}, origin=origin_ok)
+                ws2 = await websockets.connect(ws_url, additional_headers={"Cookie": cookie2}, origin=origin_ok)
+                await ws2.close()
+                await asyncio.sleep(0.45)
+                self.assertEqual(eng2.disconnect_calls, 0)
+                self.assertEqual(shutdown_calls, 0)
+
+                # 2. Primary disconnects -> immediate HOVER, reconnects within grace -> stays alive
+                await ws1.close()
+                await asyncio.sleep(0.10)
+                self.assertEqual(eng2.disconnect_calls, 1)
+                ws1b = await websockets.connect(ws_url, additional_headers={"Cookie": cookie2}, origin=origin_ok)
+                await asyncio.sleep(0.45)
+                self.assertEqual(shutdown_calls, 0)
+
+                # 3. POST /api/shutdown broadcasts {"type": "server_shutdown"} to connected client
+                req_sd = urllib.request.Request(
+                    f"http://127.0.0.1:{port2}/api/shutdown",
+                    data=b"{}",
+                    method="POST",
+                    headers={"Cookie": cookie2},
+                )
+                await asyncio.to_thread(urllib.request.urlopen, req_sd)
+                got_shutdown_msg = False
+                for _ in range(10):
+                    raw = await asyncio.wait_for(ws1b.recv(), timeout=1.0)
+                    msg = json.loads(raw)
+                    if msg.get("type") == "server_shutdown":
+                        got_shutdown_msg = True
+                        break
+                self.assertTrue(got_shutdown_msg)
+                await ws1b.close()
+
+            asyncio.run(_run())
+        finally:
+            srv2.should_exit = True
+            th2.join(timeout=2.0)
+
+        # 4. Separate grace-expiry check without /api/shutdown
+        shutdown_calls2 = 0
+
+        def _on_shutdown2() -> None:
+            nonlocal shutdown_calls2
+            shutdown_calls2 += 1
+
+        eng3 = _StubEngine()
+        port3 = _free_port()
+        tok3 = "test_token_grace_expiry_123456"
+        app3 = create_app(
+            eng3,  # type: ignore[arg-type]
+            port=port3,
+            session_token=tok3,
+            disconnect_timeout_sec=5.0,
+            controller_shutdown_grace_sec=0.30,
+            on_server_shutdown_requested=_on_shutdown2,
+        )
+        srv3 = uvicorn.Server(uvicorn.Config(app3, host="127.0.0.1", port=port3, log_level="error"))
+        th3 = threading.Thread(target=srv3.run, daemon=True)
+        th3.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port3}/health", timeout=0.5) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            class _NoRedirect3(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            opener3 = urllib.request.build_opener(_NoRedirect3())
+            cookie3 = None
+            try:
+                opener3.open(f"http://127.0.0.1:{port3}/?token={tok3}")
+            except urllib.error.HTTPError as e:
+                cookie3 = e.headers.get("Set-Cookie", "").split(";", 1)[0]
+            assert cookie3
+
+            async def _run3():
+                ws = await websockets.connect(
+                    f"ws://127.0.0.1:{port3}/ws",
+                    additional_headers={"Cookie": cookie3},
+                    origin=f"http://127.0.0.1:{port3}",
+                )
+                await ws.close()
+                await asyncio.sleep(0.45)
+
+            asyncio.run(_run3())
+            self.assertEqual(eng3.disconnect_calls, 1)
+            self.assertEqual(shutdown_calls2, 1)
+        finally:
+            srv3.should_exit = True
+            th3.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

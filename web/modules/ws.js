@@ -3,12 +3,13 @@
 const EXPECTED_SCHEMA_VERSION = 1;
 
 export class WSClient {
-  constructor({ onState, onEvent, onAck, onStatus, onVersionMismatch }) {
+  constructor({ onState, onEvent, onAck, onStatus, onVersionMismatch, onServerShutdown }) {
     this._onState = onState;
     this._onEvent = onEvent;
     this._onAck = onAck;
     this._onStatus = onStatus;
     this._onVersionMismatch = onVersionMismatch;
+    this._onServerShutdown = onServerShutdown;
 
     this._ws = null;
     this._closed = false;
@@ -59,6 +60,14 @@ export class WSClient {
       }
       if (msg.schema_version && msg.schema_version !== EXPECTED_SCHEMA_VERSION) {
         this._onVersionMismatch(msg.schema_version);
+        return;
+      }
+      if (msg.type === "server_shutdown" || msg.t === "server_shutdown") {
+        this._closed = true;
+        clearInterval(this._pingTimer);
+        clearTimeout(this._reconnectTimer);
+        if (this._onServerShutdown) this._onServerShutdown();
+        try { ws.close(); } catch (_e) {}
         return;
       }
       if (msg.t === "pong") {

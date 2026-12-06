@@ -226,7 +226,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         engine = FlightEngine(cfg, load_models_async=True, start_workers=True)
     _ACTIVE_ENGINE = engine
 
-    app = create_app(engine, port=port, session_token=token)
+    def _request_engine_shutdown() -> None:
+        print("[WEB] Birincil tarayıcı sekmesi kapandı (2.5 sn içinde yeniden bağlanılmadı); güvenli kapanış başlatılıyor.")
+        try:
+            engine.adb.release_touch(emergency=True)
+        except Exception:
+            pass
+        engine._shutdown_requested = True
+        engine._stop_event.set()
+
+    app = create_app(
+        engine,
+        port=port,
+        session_token=token,
+        controller_shutdown_grace_sec=2.5,
+        on_server_shutdown_requested=_request_engine_shutdown,
+    )
     uv_config = uvicorn.Config(
         app, host="127.0.0.1", port=port, log_level="warning", access_log=False
     )
@@ -256,6 +271,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         engine.run_loop()
         return 0
     finally:
+        notify_shutdown = getattr(app.state, "notify_server_shutdown", None)
+        if callable(notify_shutdown):
+            notify_shutdown()
+            time.sleep(0.15)
         server.should_exit = True
         engine.shutdown()
         srv_thread.join(timeout=2.0)

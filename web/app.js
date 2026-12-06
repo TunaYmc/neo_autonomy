@@ -43,6 +43,11 @@ const ws = new WSClient({
   },
   onStatus: (status, rttMs) => store.setConnStatus(status, rttMs),
   onVersionMismatch: () => store.setVersionMismatch(),
+  onServerShutdown: () => {
+    const ov = document.getElementById("shutdownOverlay");
+    if (ov) ov.hidden = false;
+    try { window.close(); } catch (_e) {}
+  },
 });
 
 const settingsModal = new SettingsModal(store, ws);

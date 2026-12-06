@@ -60,6 +60,8 @@ def create_app(
     web_dir: Optional[Path] = None,
     upload_dir: Optional[Path] = None,
     disconnect_timeout_sec: float = CONTROLLER_DISCONNECT_TIMEOUT_SEC,
+    controller_shutdown_grace_sec: float = 2.5,
+    on_server_shutdown_requested: Optional[Callable[[], None]] = None,
 ) -> FastAPI:
     root_dir = Path(__file__).resolve().parent.parent
     static_root = (web_dir or (root_dir / "web")).resolve()
@@ -73,6 +75,8 @@ def create_app(
         try:
             yield
         finally:
+            if shutdown_grace_task is not None and not shutdown_grace_task.done():
+                shutdown_grace_task.cancel()
             preview.stop()
 
     app = FastAPI(
@@ -91,6 +95,30 @@ def create_app(
     event_seq: int = 0
     ws_loop: Optional[asyncio.AbstractEventLoop] = None
     disconnect_triggered: bool = False
+    shutdown_grace_task: Optional[asyncio.Task[Any]] = None
+    shutdown_notified: bool = False
+
+    async def _broadcast_server_shutdown() -> None:
+        nonlocal shutdown_notified
+        if shutdown_notified:
+            return
+        shutdown_notified = True
+        payload = json.dumps({"type": "server_shutdown"})
+        for s in list(clients):
+            try:
+                await s.ws.send_text(payload)
+            except Exception:
+                pass
+
+    def _notify_server_shutdown_sync() -> None:
+        if ws_loop is not None and ws_loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(_broadcast_server_shutdown(), ws_loop)
+            try:
+                fut.result(timeout=0.25)
+            except Exception:
+                pass
+
+    app.state.notify_server_shutdown = _notify_server_shutdown_sync
 
     def _require_cookie(request: Request) -> None:
         cookie = request.cookies.get(SESSION_COOKIE_NAME)
@@ -235,6 +263,8 @@ def create_app(
     @app.post("/api/shutdown")
     async def post_shutdown(request: Request) -> JSONResponse:
         _require_cookie(request)
+        await _broadcast_server_shutdown()
+        await asyncio.sleep(0.15)
         engine.enqueue_command(Command(int(time.time() * 1000), "shutdown", {}))
         return JSONResponse({"ok": True})
 
@@ -282,7 +312,7 @@ def create_app(
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
-        nonlocal controller_slot, had_controller, disconnect_triggered
+        nonlocal controller_slot, had_controller, disconnect_triggered, shutdown_grace_task
         cookie = ws.cookies.get(SESSION_COOKIE_NAME)
         origin = ws.headers.get("origin")
         host = ws.headers.get("host")
@@ -301,6 +331,9 @@ def create_app(
         if controller_slot is None and not had_controller:
             is_ctrl = True
             had_controller = True
+            if shutdown_grace_task is not None and not shutdown_grace_task.done():
+                shutdown_grace_task.cancel()
+                shutdown_grace_task = None
             slot = _WSClientSlot(ws, is_controller=True)
             controller_slot = slot
             disconnect_triggered = False
@@ -308,6 +341,9 @@ def create_app(
         elif controller_slot is None and had_controller:
             # Reconnecting controller (or read-only? Reconnecting original controller regains control safely with tracking OFF)
             is_ctrl = True
+            if shutdown_grace_task is not None and not shutdown_grace_task.done():
+                shutdown_grace_task.cancel()
+                shutdown_grace_task = None
             slot = _WSClientSlot(ws, is_controller=True)
             controller_slot = slot
             disconnect_triggered = False
@@ -479,5 +515,22 @@ def create_app(
                 if not disconnect_triggered:
                     disconnect_triggered = True
                     engine.on_controller_disconnected()
+                if (
+                    on_server_shutdown_requested is not None
+                    and controller_shutdown_grace_sec > 0.0
+                    and not shutdown_notified
+                ):
+                    if shutdown_grace_task is not None and not shutdown_grace_task.done():
+                        shutdown_grace_task.cancel()
+
+                    async def _grace_shutdown() -> None:
+                        try:
+                            await asyncio.sleep(controller_shutdown_grace_sec)
+                            if controller_slot is None and not shutdown_notified:
+                                on_server_shutdown_requested()
+                        except asyncio.CancelledError:
+                            return
+
+                    shutdown_grace_task = asyncio.create_task(_grace_shutdown())
 
     return app
