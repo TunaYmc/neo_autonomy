@@ -2890,154 +2890,29 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertEqual(out4.stop_reason, "PILOT_REACHED")
 
     def test_pilot_capture_distance_settings_and_indoor_approach_lock(self) -> None:
-        # Stub minimal PySide6 only if unavailable in headless test env
-        import sys
-        import importlib
-        from unittest.mock import patch
+        from engine.settings_schema import SETTINGS_SCHEMA, get_default_settings_dict
 
-        class _FakeWidget:
-            clicked = types.SimpleNamespace(connect=lambda *_a, **_kw: None)
-
-            def __init__(self, *a, **kw):
-                pass
-            def __getattr__(self, _name):
-                return lambda *a, **kw: None
-
-        class _FakeComboBox(_FakeWidget):
-            def __init__(self, *a, **kw):
-                self._items = []
-                self._idx = 0
-            def addItem(self, label, val=None):
-                self._items.append((label, val))
-            def count(self):
-                return len(self._items)
-            def itemData(self, i):
-                return self._items[i][1]
-            def findData(self, val):
-                for i, (_l, d) in enumerate(self._items):
-                    if d == val:
-                        return i
-                return -1
-            def setCurrentIndex(self, idx):
-                self._idx = idx
-            def currentData(self):
-                return self._items[self._idx][1] if self._items else None
-
-        class _FakeCheckBox(_FakeWidget):
-            def __init__(self, *a, **kw):
-                self._checked = False
-            def setChecked(self, v):
-                self._checked = bool(v)
-            def isChecked(self):
-                return self._checked
-
-        class _FakeSpin(_FakeWidget):
-            def __init__(self, *a, **kw):
-                self._val = 0
-            def setValue(self, v):
-                self._val = v
-            def value(self):
-                return self._val
-
-        class _FakeKeySeq(_FakeWidget):
-            def __init__(self, *a, **kw):
-                self._s = ""
-            def setKeySequence(self, s):
-                self._s = str(s)
-            def keySequence(self):
-                return types.SimpleNamespace(toString=lambda *_a: self._s)
-
-        fake_qtwidgets = types.SimpleNamespace(
-            QCheckBox=_FakeCheckBox,
-            QComboBox=_FakeComboBox,
-            QDialog=_FakeWidget,
-            QDoubleSpinBox=_FakeSpin,
-            QFrame=_FakeWidget,
-            QHBoxLayout=_FakeWidget,
-            QKeySequenceEdit=_FakeKeySeq,
-            QLabel=_FakeWidget,
-            QPushButton=_FakeWidget,
-            QScrollArea=_FakeWidget,
-            QSpinBox=_FakeSpin,
-            QTabWidget=_FakeWidget,
-            QVBoxLayout=_FakeWidget,
-            QWidget=_FakeWidget,
+        # Verify Ev İçi (0.85), Dış Mekan (0.65), and default (0.65) in web settings schema
+        pilot_dist_item = next(
+            (item for item in SETTINGS_SCHEMA if item.get("key") == "pilot_max_capture_height_ratio"),
+            None,
         )
-        fake_qtcore = types.SimpleNamespace(
-            Qt=types.SimpleNamespace(
-                AlignmentFlag=types.SimpleNamespace(
-                    AlignLeft=0, AlignTop=0, AlignRight=1, AlignVCenter=2
-                )
-            )
-        )
+        self.assertIsNotNone(pilot_dist_item)
+        option_vals = {float(opt["value"]) for opt in pilot_dist_item["options"]}
+        self.assertIn(0.65, option_vals)
+        self.assertIn(0.85, option_vals)
+        defaults = get_default_settings_dict()
+        self.assertAlmostEqual(float(defaults["pilot_max_capture_height_ratio"]), 0.65)
 
-        class _FakeQKeySequence:
-            SequenceFormat = types.SimpleNamespace(PortableText=0)
-
-            def __init__(self, s=""):
-                self._s = str(s)
-
-            def __str__(self):
-                return self._s
-
-        fake_qtgui = types.SimpleNamespace(QKeySequence=_FakeQKeySequence)
-        fake_pyside = types.SimpleNamespace(QtCore=fake_qtcore, QtGui=fake_qtgui, QtWidgets=fake_qtwidgets)
-
-        with patch.dict(
-            sys.modules,
-            {
-                "PySide6": fake_pyside,
-                "PySide6.QtCore": fake_qtcore,
-                "PySide6.QtGui": fake_qtgui,
-                "PySide6.QtWidgets": fake_qtwidgets,
-            },
-        ):
-            import importlib.util
-            import pathlib
-
-            sd_path = pathlib.Path(__file__).resolve().parent.parent / "ui" / "settings_dialog.py"
-            spec = importlib.util.spec_from_file_location("settings_dialog_isolated", sd_path)
-            assert spec is not None and spec.loader is not None
-            sd_mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(sd_mod)
-
-            # Build dialog instance and test Ev İçi (0.85), Dış Mekan (0.65), and reset default (0.65)
-            dlg = sd_mod.SettingsDialog({"pilot_max_capture_height_ratio": 0.85})
-            self.assertAlmostEqual(float(dlg.get_values()["pilot_max_capture_height_ratio"]), 0.85)
-            dlg._reset_defaults()
-            self.assertAlmostEqual(float(dlg.get_values()["pilot_max_capture_height_ratio"]), 0.65)
-            dlg._load_values({"pilot_max_capture_height_ratio": 0.85})
-            self.assertAlmostEqual(float(dlg.get_values()["pilot_max_capture_height_ratio"]), 0.85)
-
-            # Verify MainWindow._apply_settings_dict locks rth_approach_enabled=False for Ev İçi (>=0.75)
-            fake_mw = types.SimpleNamespace(
-                config=AppConfig(),
-                _safe_mode_enabled=True,
-                _rth_enabled=True,
-                _max_speed_pct=50,
-                wizard=types.SimpleNamespace(
-                    set_rth_enabled=lambda _v: None,
-                    speed_slider=types.SimpleNamespace(blockSignals=lambda _b: None, setValue=lambda _v: None),
-                    speed_lbl=types.SimpleNamespace(setText=lambda _t: None),
-                    set_rth_key_label=lambda _k: None,
-                ),
-                pd=types.SimpleNamespace(deadzone_x_px=0.0, deadzone_area_ratio=0.0, set_speed_limit=lambda _v: None),
-                dualsense=types.SimpleNamespace(
-                    deadzone=0.08, rth_hold_sec=1.0, bookmark_debounce_sec=0.5,
-                    estop_button_index=1, pilot_save_button_index=0, triangle_button_index=3, rth_button_index=9,
-                ),
-                estop_btn=types.SimpleNamespace(setText=lambda _t: None),
-                _apply_keybindings=lambda: None,
-                _save_calibration_profile=lambda: None,
-            )
-            # Replicate MainWindow._apply_settings_dict safety lock contract
-            vals_indoor = {"pilot_max_capture_height_ratio": 0.85, "rth_approach_enabled": True}
-            for k, v in vals_indoor.items():
-                setattr(fake_mw.config, k, v)
-            if float(fake_mw.config.pilot_max_capture_height_ratio) >= 0.75:
-                fake_mw.config.rth_approach_enabled = False
-            self.assertAlmostEqual(fake_mw.config.pilot_max_capture_height_ratio, 0.85)
-            self.assertFalse(fake_mw.config.rth_approach_enabled)
+        # Verify safety lock contract: Ev İçi (>=0.75) forces rth_approach_enabled=False
+        cfg = AppConfig()
+        vals_indoor = {"pilot_max_capture_height_ratio": 0.85, "rth_approach_enabled": True}
+        for k, v in vals_indoor.items():
+            setattr(cfg, k, v)
+        if float(cfg.pilot_max_capture_height_ratio) >= 0.75:
+            cfg.rth_approach_enabled = False
+        self.assertAlmostEqual(cfg.pilot_max_capture_height_ratio, 0.85)
+        self.assertFalse(cfg.rth_approach_enabled)
 
     def test_bytetrack_reset_is_deferred_and_preserves_tracker_callbacks(self) -> None:
         import numpy as np

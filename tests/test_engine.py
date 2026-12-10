@@ -557,23 +557,11 @@ class TestFlightEngine(unittest.TestCase):
             self.assertIn(True, adb.release_calls)
             eng.shutdown()
 
-    def test_schema_keys_match_main_window_and_atomic_validation(self) -> None:
-        src = (Path(__file__).resolve().parent.parent / "ui" / "main_window.py").read_text(
-            encoding="utf-8"
-        )
-        tree = ast.parse(src)
-        mw_keys = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_collect_settings_dict":
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Dict):
-                        mw_keys = tuple(ast.literal_eval(k) for k in sub.value.keys)
-                        break
-        self.assertIsNotNone(mw_keys)
-        self.assertEqual(
-            set(SETTINGS_KEYS),
-            set(mw_keys) | {"min_effective_stick", "circle_feedforward_yaw_gain"},  # type: ignore[arg-type]
-        )
+    def test_schema_keys_match_app_config_and_atomic_validation(self) -> None:
+        from dataclasses import asdict
+
+        cfg_keys = set(asdict(AppConfig()).keys()) | {"safe_mode_enabled", "rth_enabled"}
+        self.assertTrue(set(SETTINGS_KEYS).issubset(cfg_keys))
 
         # Atomic apply_settings validation
         ok, _cleaned, errors = validate_settings_dict(

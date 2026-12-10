@@ -191,10 +191,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     cli_args = parser.parse_args(argv)
 
-    print(
-        "[WEB] DİKKAT: ESKİ MASAÜSTÜ ARAYÜZÜNÜ (main.py) VE WEB ARAYÜZÜNÜ (web_main.py) "
-        "AYNI ANDA ÇALIŞTIRMAYIN!"
-    )
+    print("[WEB] Neo Autonomy Ground Control & 60 FPS Simulator başlatılıyor...")
     root_dir = Path(__file__).resolve().parent
     try:
         _LOCK_PATH = acquire_process_lock(root_dir)
