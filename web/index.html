@@ -1,242 +1,731 @@
 <!doctype html>
 <html lang="tr">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DJI Neo Autonomy</title>
-  <link rel="stylesheet" href="/static/app.css" />
-</head>
-<body>
-  <div id="versionBanner" class="banner-crit" hidden>
-    Arayüz ile sunucu protokol sürümü uyuşmuyor — lütfen sayfayı yenileyin.
-  </div>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>DJI Neo Autonomy — Liquid Glass Ground Control</title>
+    <meta
+      name="description"
+      content="Apple Liquid Glass tasarım dilinde saf HTML5/CSS/JS otonom İHA yer kontrol istasyonu ve 60 FPS uçuş simülatörü."
+    />
+    <meta property="og:title" content="DJI Neo Autonomy — Liquid Glass Ground Control" />
+    <meta
+      property="og:description"
+      content="Apple Liquid Glass tasarım dilinde saf HTML5/CSS/JS otonom İHA yer kontrol istasyonu ve 60 FPS uçuş simülatörü."
+    />
+    <meta property="og:type" content="website" />
+    <link rel="stylesheet" href="/static/css/styles.css" />
+  </head>
+  <body data-track-state="IDLE" data-operating-mode="live_ws">
+    <div class="hud-stage" id="hud-stage">
+      <!-- Full-bleed Edge-to-Edge Live Video & 2D Canvas Stage -->
+      <canvas
+        id="drone-hud-canvas"
+        data-testid="drone-hud-canvas"
+        aria-label="Canlı İHA Kamera ve 2D Takip Sahnesi"
+      ></canvas>
 
-  <header class="topbar">
-    <div class="topbar-left">
-      <span class="brand">DJI Neo Autonomy</span>
-      <span id="connBadge" class="badge badge-warn">Yeniden bağlanıyor</span>
-      <span id="staleBadge" class="badge badge-warn" hidden>Kare Bayat</span>
-    </div>
-    <div class="topbar-metrics mono tabular-nums">
-      <span id="topFps">0.0 FPS</span>
-      <span class="sep">•</span>
-      <span>Algılama: <strong id="topInfMs">0 ms</strong></span>
-      <span class="sep">•</span>
-      <span>Kare Yaşı: <strong id="topFrameAge">0 ms</strong></span>
-      <span class="sep">•</span>
-      <span>WS: <strong id="topRtt">0 ms</strong></span>
-    </div>
-    <div class="topbar-actions">
-      <input id="demoFileInput" type="file" accept=".mp4,.mov,.avi,.png,.jpg,.jpeg,.webp,.bmp" hidden />
-      <button id="btnDemo" type="button" class="btn btn-icon">
-        <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="3" width="9.5" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M11 6.5L14.5 4.5V11.5L11 9.5V6.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
-        <span>Demo Video / Görsel</span>
-      </button>
-      <button id="btnSettings" type="button" class="btn btn-icon">
-        <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8V3.2M8 12.8V14.2M1.8 8H3.2M12.8 8H14.2M3.6 3.6L4.6 4.6M11.4 11.4L12.4 12.4M12.4 3.6L11.4 4.6M4.6 11.4L3.6 12.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-        <span>Ayarlar</span>
-      </button>
-      <button id="btnDiag" type="button" class="btn btn-icon">
-        <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 8.5H4.8L6.5 4.2L9.2 11.8L11.1 7.5H14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span>Tanılama</span>
-      </button>
-      <button id="btnShutdown" type="button" class="btn btn-danger-outline btn-icon">
-        <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2V7.6M4.6 4.2A5.2 5.2 0 1 0 11.4 4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-        <span>Kapat</span>
-      </button>
-    </div>
-  </header>
+      <!-- Hidden MJPEG stream source image (same-origin /video) -->
+      <img id="mjpeg-stream-img" alt="" hidden />
 
-  <main class="workspace">
-    <section id="videoPane" class="video-pane">
-      <div id="videoStage" class="video-stage">
-        <img id="liveFeed" src="/video" alt="Canlı Kamera Görüntüsü" draggable="false" />
-        <canvas id="hudCanvas"></canvas>
-      </div>
-    </section>
-
-    <aside class="side-pane">
-      <div class="side-scroll">
-        <!-- 1. Durum & Telemetri Kartı -->
-        <section class="card">
-          <div class="dots-row">
-            <span class="dot-item"><span id="dotPhone" class="dot dot-err"></span><span>Telefon</span></span>
-            <span class="dot-item"><span id="dotDs" class="dot dot-muted"></span><span>DualSense</span></span>
-            <span class="dot-item"><span id="dotLand" class="dot dot-warn"></span><span>Yatay</span></span>
-            <span class="dot-item"><span id="dotGpu" class="dot dot-warn"></span><span id="lblGpu">CPU</span></span>
-            <span class="dot-item"><span id="dotDual" class="dot dot-muted"></span><span id="lblDual">Tek Joy.</span></span>
-          </div>
-          <div id="alertBox" class="alert-box alert-warning">
-            <strong id="alertTitle">Görüntü Bekleniyor</strong>
-            <span id="alertMsg">Akış henüz başlamadı.</span>
-          </div>
-          <div id="dsTelemetry" class="mono muted-line">DS4/DS5: L(+0.00, +0.00) R(+0.00, +0.00)</div>
-          <div id="estopLatchNote" class="latch-note" hidden>Acil durdurma kilidi aktif</div>
-        </section>
-
-        <!-- 2. Adımlayıcı & Takip Kartı -->
-        <section class="card">
-          <div class="stepper-row">
-            <span id="stepPill1" class="step-pill step-active">1 Bağlantı</span>
-            <span id="stepPill2" class="step-pill">2 Kalibre</span>
-            <span id="stepPill3" class="step-pill">3 Hedef</span>
-            <span id="stepPill4" class="step-pill">4 Uçuş</span>
-          </div>
-          <p id="stepText" class="step-desc">Nothing Phone 3'ü bağlayın (DualSense opsiyonel).</p>
-          <div class="btn-row">
-            <button id="btnRecalib" type="button" class="btn">Kalibrasyonu Sıfırla</button>
-            <button id="btnTrack" type="button" class="btn btn-primary" disabled>Takibi Başlat</button>
-          </div>
-        </section>
-
-        <!-- 3. Uçuş Modu, Profil, Mesafe & Hız Kartı -->
-        <section class="card">
-          <div class="card-label">Uçuş Modu</div>
-          <div class="seg-group">
-            <button type="button" class="seg-btn seg-active" data-mode="FOLLOW" aria-pressed="true">Follow</button>
-            <button type="button" class="seg-btn" data-mode="CIRCLE" aria-pressed="false">Circle</button>
-            <button type="button" class="seg-btn" data-mode="MANUAL" aria-pressed="false">Manual</button>
+      <!-- Top Floating Liquid Glass Status Bar -->
+      <header class="top-floating-bar liquid-glass" id="top-floating-bar">
+        <!-- Left Zone: Connection Status + Minimal Telemetry Pills -->
+        <div class="top-zone-left">
+          <div class="conn-pill" id="conn-pill" data-status="sim">
+            <span class="conn-dot" aria-hidden="true"></span>
+            <span class="conn-label" id="conn-label">Simülasyon</span>
           </div>
 
-          <div id="orbitBox" class="sub-box" hidden>
-            <div class="card-label">Yörünge Yönü</div>
-            <div class="seg-group">
-              <button id="btnOrbitLeft" type="button" class="seg-btn" aria-pressed="false">↺ Sola</button>
-              <button id="btnOrbitRight" type="button" class="seg-btn seg-active" aria-pressed="true">Sağa ↻</button>
+          <div class="telemetry-pills" aria-label="Uçuş Telemetrisi">
+            <div class="tele-pill" title="Batarya Yüzdesi">
+              <svg class="sf-icon" viewBox="0 0 20 14" fill="none" aria-hidden="true">
+                <rect x="1" y="2" width="15" height="10" rx="2.5" stroke="currentColor" stroke-width="1.4" />
+                <rect x="3" y="4" width="10" height="6" rx="1" fill="currentColor" />
+                <path d="M17.5 5v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+              <span class="tabular-val" id="hud-battery">%88</span>
             </div>
-            <div class="slider-hdr">
-              <span>Yörünge Hızı</span>
-              <span id="lblOrbitSpeed" class="mono">%25</span>
+
+            <div class="tele-pill" title="İrtifa">
+              <span class="tele-k">İrtifa</span>
+              <span class="tabular-val" id="hud-altitude">12.4 m</span>
             </div>
-            <input id="rngOrbitSpeed" type="range" min="0.15" max="0.60" step="0.05" value="0.25" />
-          </div>
 
-          <div class="card-label">Uçuş Karakteri</div>
-          <div class="seg-group">
-            <button type="button" class="seg-btn" data-profile="CINEMATIC">Sinematik</button>
-            <button type="button" class="seg-btn seg-active" data-profile="BALANCED">Dengeli</button>
-            <button type="button" class="seg-btn" data-profile="DYNAMIC">Dinamik</button>
-          </div>
-          <div id="profileDesc" class="muted-line">Günlük takip ve sabit hızlı araçlar için dengeli tepki.</div>
+            <div class="tele-pill" title="Yer Hızı">
+              <span class="tele-k">Hız</span>
+              <span class="tabular-val" id="hud-speed">0.0 m/s</span>
+            </div>
 
-          <div class="slider-hdr">
-            <span>Takip Mesafesi</span>
-            <span id="lblDist" class="mono">Sabit (X)</span>
-          </div>
-          <input id="rngDist" type="range" min="-50" max="50" step="2" value="0" />
+            <div class="tele-pill" title="Kare Hızı ve Gecikme">
+              <span class="tabular-val" id="hud-fps">60 FPS</span>
+              <span class="tele-sep" aria-hidden="true">·</span>
+              <span class="tabular-val" id="hud-latency">11 ms</span>
+            </div>
 
-          <div class="slider-hdr">
-            <span>Maksimum Hız</span>
-            <span id="lblSpeed" class="mono">%50</span>
-          </div>
-          <input id="rngSpeed" type="range" min="20" max="100" step="5" value="50" />
-          <div id="speedClampNote" class="warn-line" hidden>Safe Mode tavanına (%50) çekildi.</div>
-        </section>
-
-        <!-- 4. Joystick Kalibrasyonu Kartı -->
-        <section class="card">
-          <div class="card-head">
-            <span class="card-label">Joystick Kalibrasyonu</span>
-            <button id="btnAutoCal" type="button" class="btn btn-sm btn-accent">Otomatik Algıla</button>
-          </div>
-          <div id="autoCalNote" class="muted-line" hidden></div>
-          <div class="btn-row">
-            <button id="btnCalLeft" type="button" class="btn">Sol Joystick Merkezi Seç</button>
-            <button id="btnCalRight" type="button" class="btn">Sağ Joystick Merkezi Seç</button>
-          </div>
-          <div id="leftCalHint" class="muted-line" hidden>Sol joystick için çift dokunuş (scrcpy/Demo) gereklidir.</div>
-
-          <div class="rad-row">
-            <span>Sol Çap</span>
-            <div class="rad-ctrls">
-              <button id="btnLeftMinus" type="button" class="btn btn-sm">-</button>
-              <input id="numRadLeft" type="number" min="10" max="500" value="140" class="mono rad-input" />
-              <button id="btnLeftPlus" type="button" class="btn btn-sm">+</button>
+            <div class="state-pill" id="track-state-badge" data-testid="track-state-badge" data-state="IDLE">
+              IDLE
             </div>
           </div>
-          <div id="leftRingWarn" class="warn-line" hidden>Sol halka kare sınırının dışına taşıyor!</div>
+        </div>
 
-          <div class="rad-row">
-            <span>Sağ Çap</span>
-            <div class="rad-ctrls">
-              <button id="btnRightMinus" type="button" class="btn btn-sm">-</button>
-              <input id="numRadRight" type="number" min="10" max="500" value="140" class="mono rad-input" />
-              <button id="btnRightPlus" type="button" class="btn btn-sm">+</button>
+        <!-- Center Zone: Apple Sliding-Pill Segmented Control (Flight Modes) -->
+        <div class="top-zone-center">
+          <div class="segmented-control" id="flight-mode-segment" role="group" aria-label="Uçuş Modu">
+            <div class="segmented-slider" id="flight-mode-slider" aria-hidden="true"></div>
+            <button type="button" class="seg-btn is-active" data-mode="Follow" aria-pressed="true">
+              Follow
+            </button>
+            <button type="button" class="seg-btn" data-mode="Circle" aria-pressed="false">
+              Circle
+            </button>
+            <button type="button" class="seg-btn" data-mode="Manual" aria-pressed="false">
+              Manual
+            </button>
+          </div>
+        </div>
+
+        <!-- Right Zone: Inspector Toggle + Blackbox + Emergency Hover / Stop -->
+        <div class="top-zone-right">
+          <button
+            type="button"
+            class="glass-icon-btn"
+            id="btn-open-blackbox"
+            title="Kara Kutu Raporu"
+            aria-label="Kara Kutu Raporu"
+          >
+            <svg class="sf-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path
+                d="M3.5 14.5V5.5A2 2 0 015.5 3.5h9a2 2 0 012 2v9a2 2 0 01-2 2h-9a2 2 0 01-2-2z"
+                stroke="currentColor"
+                stroke-width="1.5"
+              />
+              <path
+                d="M6.5 12l2.4-2.8 2.2 1.8 2.4-3.5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="btn-text-desktop">Kara Kutu</span>
+          </button>
+
+          <button
+            type="button"
+            class="glass-icon-btn is-active"
+            id="btn-toggle-inspector"
+            aria-expanded="true"
+            aria-controls="inspector-drawer"
+            title="Sağ Inspector Panelini Aç / Kapat"
+            aria-label="Inspector Panelini Aç veya Kapat"
+          >
+            <svg class="sf-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" stroke="currentColor" stroke-width="1.5" />
+              <path d="M12.5 3.5v13" stroke="currentColor" stroke-width="1.5" />
+            </svg>
+            <span class="btn-text-desktop">Panel</span>
+          </button>
+
+          <button
+            type="button"
+            class="emergency-pill-btn"
+            id="btn-emergency-stop"
+            title="Acil Durdur / Hover (Escape)"
+          >
+            <svg class="sf-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="5.5" y="5.5" width="9" height="9" rx="2" fill="currentColor" />
+            </svg>
+            <span>Acil Hover / Stop</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Floating Calibration / Reconnect / Status Banner -->
+      <div class="floating-banner-stack" id="banner-stack">
+        <div class="floating-banner is-warning" id="ws-drop-banner" role="alert" hidden>
+          <svg class="sf-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path
+              d="M10 3L2.5 16.5h15L10 3z"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linejoin="round"
+            />
+            <path d="M10 8.2v3.8M10 14.3h.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <span>Bağlantı takipteyken koptu — Otomatik HOVER güvenliği devrede</span>
+        </div>
+
+        <div class="floating-banner is-info" id="calibration-pick-banner" role="status" hidden>
+          <span id="calibration-pick-text">Yeni joystick merkezi için sahneye tıklayın.</span>
+        </div>
+
+        <div class="floating-banner is-toast" id="status-toast" role="status" hidden>
+          <span id="status-toast-text"></span>
+        </div>
+      </div>
+
+      <!-- Bottom-Center Floating Simulator Quick Pill -->
+      <div class="bottom-floating-dock liquid-glass" id="sim-quick-dock">
+        <button type="button" class="dock-btn" id="btn-auto-walk" aria-pressed="false">
+          <svg class="sf-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="10" cy="4.2" r="1.7" stroke="currentColor" stroke-width="1.4" />
+            <path
+              d="M7 16.5l2-4.8 1.8 2.2 2.2 2.6M6.5 9.2l3.3-1.4 3.4 1.6"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span id="label-auto-walk">Otomatik Yürüyüş: Kapalı</span>
+        </button>
+
+        <button type="button" class="dock-btn is-amber" id="btn-occlusion-test">
+          <svg class="sf-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="7.5" y="3" width="5" height="14" rx="1.2" stroke="currentColor" stroke-width="1.4" />
+            <path d="M3 10h3M14 10h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span id="label-occlusion-test">Engel Arkası Testi</span>
+        </button>
+
+        <div class="dock-metrics" aria-label="Hata Vektörü">
+          <span>err_x <strong class="tabular-val" id="dock-err-x">+0.000</strong></span>
+          <span>err_dist <strong class="tabular-val" id="dock-err-dist">+0.000</strong></span>
+        </div>
+      </div>
+
+      <!-- Collapsed Inspector Floating Re-open Button -->
+      <button
+        type="button"
+        class="inspector-reopen-tab liquid-glass"
+        id="btn-reopen-inspector"
+        aria-label="Sağ Paneli Aç"
+        hidden
+      >
+        <svg class="sf-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M12.5 5l-5 5 5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
+
+      <!-- Collapsible Right Liquid Glass Inspector Panel -->
+      <aside
+        class="inspector-drawer liquid-glass"
+        id="inspector-drawer"
+        aria-label="Uçuş ve Otonomi Kontrol Paneli"
+      >
+        <div class="inspector-header">
+          <div class="inspector-title-group">
+            <h1 class="inspector-title">DJI Neo Autonomy</h1>
+            <span class="inspector-subtitle" id="inspector-mode-subtitle">Simülatör · 60 Hz Kontrol</span>
+          </div>
+          <button
+            type="button"
+            class="icon-circle-btn"
+            id="btn-collapse-inspector"
+            title="Paneli Gizle"
+            aria-label="Paneli Gizle"
+          >
+            <svg class="sf-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M7.5 5l5 5-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="inspector-scroll">
+          <!-- Primary Tracking CTA + Operating Mode Switch -->
+          <section class="glass-card">
+            <div class="segmented-control is-full" id="op-mode-segment" role="group" aria-label="Çalışma Modu">
+              <div class="segmented-slider" id="op-mode-slider" aria-hidden="true"></div>
+              <button type="button" class="seg-btn is-active" data-opmode="live_ws" aria-pressed="true">
+                Canlı Bağlantı (WS)
+              </button>
+              <button type="button" class="seg-btn" data-opmode="simulator" aria-pressed="false">
+                Simülatör Modu
+              </button>
+            </div>
+
+            <div class="btn-row-2">
+              <button type="button" class="secondary-btn" id="btn-reset-calibration">
+                Kalibrasyonu Sıfırla
+              </button>
+              <button type="button" class="primary-btn" id="btn-toggle-tracking">
+                Takibi Başlat
+              </button>
+            </div>
+          </section>
+
+          <!-- Live WebSocket & MJPEG Connection Card (Shown in Live WS Mode) -->
+          <section class="glass-card" id="ws-config-card">
+            <div class="card-head">
+              <h2 class="card-title">WebSocket & Video Akışı</h2>
+              <span class="card-meta tabular-val" id="ws-latency-badge">WS: 0 ms</span>
+            </div>
+
+            <div class="field-group">
+              <label for="ws-url-input">WebSocket Adresi (30 Hz)</label>
+              <input
+                id="ws-url-input"
+                type="text"
+                class="glass-input"
+                value="/ws"
+                placeholder="/ws"
+              />
+            </div>
+
+            <div class="field-group">
+              <label for="ws-token-input">Erişim Tokenı (Opsiyonel / Çerez Otomatik)</label>
+              <input
+                id="ws-token-input"
+                type="password"
+                class="glass-input"
+                placeholder="HttpOnly oturum çerezi aktif"
+                autocomplete="off"
+              />
+            </div>
+
+            <div class="field-group">
+              <label for="mjpeg-url-input">MJPEG Akış URL</label>
+              <input
+                id="mjpeg-url-input"
+                type="text"
+                class="glass-input"
+                value="/video"
+                placeholder="/video"
+              />
+            </div>
+
+            <input id="demoFileInput" type="file" accept=".mp4,.mov,.avi,.png,.jpg,.jpeg,.webp,.bmp" hidden />
+            <div class="btn-row-2">
+              <button type="button" class="secondary-btn" id="btn-demo-upload">
+                Demo Video / Görsel
+              </button>
+              <button type="button" class="primary-btn" id="btn-ws-connect">
+                Yeniden Bağlan
+              </button>
+            </div>
+          </section>
+
+          <!-- Autonomy & Circle Parameters -->
+          <section class="glass-card">
+            <div class="card-head">
+              <h2 class="card-title">Uçuş Karakteri & Mesafe</h2>
+              <span class="card-meta tabular-val" id="hud-cmd-jerk">jerk 0.00</span>
+            </div>
+
+            <div class="segmented-control is-full" id="profile-segment" role="group" aria-label="Uçuş Karakteri">
+              <div class="segmented-slider" id="profile-slider" aria-hidden="true"></div>
+              <button type="button" class="seg-btn" data-profile="Sinematek" aria-pressed="false">
+                Sinematek
+              </button>
+              <button type="button" class="seg-btn is-active" data-profile="Dengeli" aria-pressed="true">
+                Dengeli
+              </button>
+              <button type="button" class="seg-btn" data-profile="Dinamik" aria-pressed="false">
+                Dinamik
+              </button>
+            </div>
+            <p class="card-desc" id="profile-description">
+              Günlük takip ve yörünge çekimleri için optimize edilmiş denge.
+            </p>
+
+            <!-- Circle Mode Controls -->
+            <div class="sub-panel" id="circle-params-box" hidden>
+              <div class="inline-row">
+                <span class="field-label">Yörünge Yönü</span>
+                <div class="mini-seg" role="group" aria-label="Yörünge Yönü">
+                  <button type="button" class="mini-seg-btn" data-orbit="-1" aria-pressed="false">
+                    Sol (-1)
+                  </button>
+                  <button type="button" class="mini-seg-btn is-active" data-orbit="1" aria-pressed="true">
+                    Sağ (+1)
+                  </button>
+                </div>
+              </div>
+
+              <div class="slider-block">
+                <div class="slider-head">
+                  <label for="orbit-speed-slider">Yörünge Hızı</label>
+                  <span class="tabular-val accent-blue" id="val-orbit-speed">%20</span>
+                </div>
+                <input
+                  id="orbit-speed-slider"
+                  type="range"
+                  class="apple-slider"
+                  min="5"
+                  max="50"
+                  step="1"
+                  value="20"
+                />
+              </div>
+            </div>
+
+            <div class="slider-block">
+              <div class="slider-head">
+                <label for="follow-dist-slider">Takip Mesafesi</label>
+                <span class="tabular-val accent-green" id="val-follow-dist">Sabit (1.00x)</span>
+              </div>
+              <input
+                id="follow-dist-slider"
+                type="range"
+                class="apple-slider"
+                min="0.5"
+                max="2.0"
+                step="0.05"
+                value="1.0"
+              />
+              <div class="slider-ticks">
+                <span>0.5x Yakın</span>
+                <span>1.0x Sabit</span>
+                <span>2.0x Uzak</span>
+              </div>
+            </div>
+
+            <div class="slider-block">
+              <div class="slider-head">
+                <label for="max-speed-slider">Maksimum Hız</label>
+                <span class="tabular-val accent-blue" id="val-max-speed">%55</span>
+              </div>
+              <input
+                id="max-speed-slider"
+                type="range"
+                class="apple-slider"
+                min="10"
+                max="100"
+                step="5"
+                value="55"
+              />
+            </div>
+          </section>
+
+          <!-- Target Class Filters -->
+          <section class="glass-card">
+            <div class="card-head">
+              <h2 class="card-title">Hedef Sınıf Filtreleri</h2>
+              <span class="card-meta" id="active-classes-count">4 aktif</span>
+            </div>
+            <div class="chip-grid" id="class-filter-group" role="group" aria-label="Hedef Sınıfları">
+              <button type="button" class="filter-chip is-active" data-class="person" aria-pressed="true">
+                İnsan
+              </button>
+              <button type="button" class="filter-chip is-active" data-class="bicycle" aria-pressed="true">
+                Bisiklet
+              </button>
+              <button type="button" class="filter-chip is-active" data-class="car" aria-pressed="true">
+                Araç
+              </button>
+              <button type="button" class="filter-chip is-active" data-class="dog" aria-pressed="true">
+                Evcil
+              </button>
+            </div>
+          </section>
+
+          <!-- Controller Status & Joystick Calibration -->
+          <section class="glass-card">
+            <div class="card-head">
+              <h2 class="card-title">Kontrolcü & Kalibrasyon</h2>
+              <button type="button" class="text-action-btn" id="btn-auto-calibrate">
+                Otomatik Algıla
+              </button>
+            </div>
+
+            <div class="stick-readout-grid">
+              <div class="stick-readout">
+                <span class="stick-name">Sol (Yaw/Gaz)</span>
+                <span class="tabular-val" id="readout-left-stick">dx +0 · dy +0</span>
+              </div>
+              <div class="stick-readout">
+                <span class="stick-name">Sağ (Roll/Pitch)</span>
+                <span class="tabular-val" id="readout-right-stick">dx +0 · dy +0</span>
+              </div>
+            </div>
+
+            <div class="btn-row-2">
+              <button type="button" class="secondary-btn" id="btn-pick-left">
+                Sol Merkez Seç
+              </button>
+              <button type="button" class="secondary-btn" id="btn-pick-right">
+                Sağ Merkez Seç
+              </button>
+            </div>
+
+            <div class="btn-row-2">
+              <div class="stepper-box">
+                <span class="stepper-label">Sol Çap</span>
+                <div class="stepper-controls">
+                  <button type="button" class="stepper-btn" id="btn-left-rad-minus" aria-label="Sol Çap Azalt">
+                    −
+                  </button>
+                  <span class="tabular-val" id="val-left-radius">104</span>
+                  <button type="button" class="stepper-btn" id="btn-left-rad-plus" aria-label="Sol Çap Artır">
+                    +
+                  </button>
+                </div>
+              </div>
+
+              <div class="stepper-box">
+                <span class="stepper-label">Sağ Çap</span>
+                <div class="stepper-controls">
+                  <button type="button" class="stepper-btn" id="btn-right-rad-minus" aria-label="Sağ Çap Azalt">
+                    −
+                  </button>
+                  <span class="tabular-val" id="val-right-radius">104</span>
+                  <button type="button" class="stepper-btn" id="btn-right-rad-plus" aria-label="Sağ Çap Artır">
+                    +
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <button type="button" class="secondary-btn is-full between-btn" id="btn-bookmark">
+              <span>Kara Kutu İşareti (G)</span>
+              <span class="tabular-val accent-blue" id="val-bookmark-count">0 işaret</span>
+            </button>
+          </section>
+
+          <!-- Hibrit RTH & Pilot Profili -->
+          <section class="glass-card" id="rth-card">
+            <div class="card-head">
+              <h2 class="card-title">Hibrit RTH &amp; Pilot Profili</h2>
+              <span class="card-meta tabular-val" id="pilot-lock-badge">HAZIR DEĞİL</span>
+            </div>
+            <button type="button" class="secondary-btn is-full" id="btn-rth-toggle">
+              Hibrit RTH Aktif: KAPALI
+            </button>
+            <div class="btn-row-2">
+              <button type="button" class="secondary-btn" id="btn-pilot-capture">Pilot Kayıt Modu</button>
+              <button type="button" class="secondary-btn" id="btn-pilot-save">Pilotu Kaydet</button>
+            </div>
+            <div class="btn-row-2">
+              <button type="button" class="secondary-btn" id="btn-pilot-reset">Profili Sıfırla</button>
+              <button type="button" class="primary-btn" id="btn-rth-start" disabled>RTH Başlat (R)</button>
+            </div>
+            <p class="card-desc" id="rth-live-line">Pilot profili kaydedilmedi</p>
+          </section>
+
+          <!-- Utilities & Safe Shutdown -->
+          <section class="glass-card">
+            <div class="btn-row-2">
+              <button type="button" class="secondary-btn" id="btn-open-settings">
+                Gelişmiş Ayarlar
+              </button>
+              <button type="button" class="secondary-btn" id="btn-open-diag">
+                Sistem Tanılama
+              </button>
+            </div>
+            <div class="btn-row-2">
+              <button type="button" class="secondary-btn" id="btn-open-guide">
+                Kontrol Rehberi
+              </button>
+              <button type="button" class="secondary-btn is-danger-subtle" id="btn-reset-all">
+                Sistemi Kapat
+              </button>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- Blackbox Forensic Report Modal -->
+      <div
+        class="modal-backdrop"
+        id="blackbox-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="blackbox-modal-title"
+        hidden
+      >
+        <div class="modal-sheet liquid-glass">
+          <div class="modal-header">
+            <div>
+              <h2 id="blackbox-modal-title" class="modal-title">Kara Kutu Raporu & Adli Analiz</h2>
+              <p class="modal-subtitle tabular-val" id="blackbox-subtitle">0 kare · 0.0 sn</p>
+            </div>
+            <div class="modal-header-actions">
+              <button type="button" class="secondary-btn" id="btn-close-blackbox">Kapat</button>
             </div>
           </div>
-          <div id="rightRingWarn" class="warn-line" hidden>Sağ halka kare sınırının dışına taşıyor!</div>
-          <div id="radClampNote" class="warn-line" hidden></div>
 
-          <div class="btn-row">
-            <button id="btnBookmark" type="button" class="btn" disabled>Kara Kutu İşareti (G)</button>
+          <div class="modal-body">
+            <!-- Tab 1: Forensic Summary & Pure SVG Chart -->
+            <div id="tab-panel-forensic" class="tab-panel">
+              <div class="kpi-grid">
+                <div class="kpi-card">
+                  <span class="kpi-label">Toplam Süre</span>
+                  <strong class="kpi-val tabular-val" id="kpi-duration">0.00 sn</strong>
+                  <span class="kpi-sub tabular-val" id="kpi-frames">0 kare</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">Ortalama cmd_jerk</span>
+                  <strong class="kpi-val tabular-val accent-green" id="kpi-jerk">0.0000</strong>
+                  <span class="kpi-sub tabular-val" id="kpi-max-jerk">Maks: 0.000</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">Merkezleme Sapması</span>
+                  <strong class="kpi-val tabular-val accent-blue" id="kpi-dev">%0.00</strong>
+                  <span class="kpi-sub">Aktif takip ortalaması</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">KALMAN_COAST / LOST</span>
+                  <strong class="kpi-val tabular-val accent-yellow" id="kpi-coast-lost">0 / 0</strong>
+                  <span class="kpi-sub">Kestirim / Kayıp kare</span>
+                </div>
+              </div>
+
+              <div class="chart-card">
+                <div class="chart-header">
+                  <span class="card-title">Zaman Serisi Telemetri (err_x · Yaw · Roll · Pitch)</span>
+                  <div class="chart-legend tabular-val">
+                    <span><i class="dot-cyan"></i> err_x</span>
+                    <span><i class="dot-green"></i> Yaw</span>
+                    <span><i class="dot-blue"></i> Roll</span>
+                    <span><i class="dot-yellow"></i> Pitch</span>
+                  </div>
+                </div>
+                <div id="svg-chart-container" class="svg-chart-container"></div>
+                <div id="chart-hover-readout" class="chart-hover-readout tabular-val"></div>
+              </div>
+
+              <div class="bookmarks-card">
+                <h3 class="card-title" id="bookmarks-title">İşaretli Zaman Damgaları (0)</h3>
+                <div id="bookmarks-list" class="bookmarks-list"></div>
+              </div>
+            </div>
           </div>
-        </section>
 
-        <!-- 5. Hibrit RTH & Pilot Profili Kartı -->
-        <section id="rthCard" class="card">
-          <div class="card-head">
-            <span class="card-label">Hibrit RTH &amp; Pilot Profili</span>
-            <span id="pilotLockBadge" class="badge badge-muted" hidden>HOME LOCKED</span>
+          <div class="modal-footer">
+            <span class="card-desc">Tüm veriler yerel diskinize çevrimdışı indirilir.</span>
+            <div class="modal-footer-btns">
+              <button type="button" class="secondary-btn" id="btn-download-csv">
+                telemetry.csv İndir
+              </button>
+              <button type="button" class="primary-btn" id="btn-download-md">
+                flight_report.md İndir
+              </button>
+            </div>
           </div>
-          <button id="btnRthToggle" type="button" class="btn">Hibrit RTH Aktif: KAPALI</button>
-          <div class="btn-row">
-            <button id="btnPilotCapture" type="button" class="btn">Pilot Kayıt Modu</button>
-            <button id="btnPilotSave" type="button" class="btn">Pilotu Kaydet</button>
-            <button id="btnPilotReset" type="button" class="btn btn-sm" title="Pilot Profilini Sıfırla">Sıfırla</button>
+        </div>
+      </div>
+
+      <!-- Control Guide Modal -->
+      <div
+        class="modal-backdrop"
+        id="guide-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="guide-modal-title"
+        hidden
+      >
+        <div class="modal-sheet is-compact liquid-glass">
+          <div class="modal-header">
+            <h2 id="guide-modal-title" class="modal-title">Kontrol Rehberi ve Kısayollar</h2>
+            <button type="button" class="secondary-btn" id="btn-close-guide">Kapat</button>
           </div>
-          <div id="pilotColorsRow" class="pilot-colors muted-line">Pilot profili kaydedilmedi</div>
-          <div id="rthLiveStatus" class="rth-status-line mono tabular-nums" hidden></div>
-          <button id="btnRthStart" type="button" class="btn btn-rth" disabled>RTH Başlat (R)</button>
-        </section>
+          <div class="modal-body">
+            <div class="guide-section">
+              <h3 class="card-title">Klavye Kısayolları (Focus-Trap Korumalı)</h3>
+              <div class="shortcut-grid">
+                <div class="shortcut-row">
+                  <span>Acil Durdur / Hover</span>
+                  <kbd class="kbd is-red">Escape</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span>Kara Kutu İşareti</span>
+                  <kbd class="kbd is-blue">G</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span>Manual Gaz / Yaw</span>
+                  <kbd class="kbd">W A S D</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span>Manual Pitch / Roll</span>
+                  <kbd class="kbd">Ok Tuşları</kbd>
+                </div>
+              </div>
+            </div>
+            <div class="guide-section">
+              <h3 class="card-title">Sahne Etkileşimi</h3>
+              <ul class="guide-list">
+                <li><strong>Odak Kilitleme:</strong> Hedef odak çerçevesinin içine tıklayın (LOCKED). Boş alana tıklayarak bırakın (IDLE).</li>
+                <li><strong>Hedefi Taşıma:</strong> Simülatör modunda hedef kişiyi sürükleyerek takip tepkisini test edin.</li>
+                <li><strong>Ön Yaklaşım:</strong> Hedef kilitliyken Takip Mesafesi sürgüsünü oynatmak yalnızca Pitch eksenini ayarlar ve ardından Hover'a döner.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- Advanced Settings Modal (/api/settings/schema) -->
+      <div
+        class="modal-backdrop"
+        id="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        hidden
+      >
+        <div class="modal-sheet liquid-glass">
+          <div class="modal-header">
+            <div>
+              <h2 id="settings-modal-title" class="modal-title">Gelişmiş Uçuş Ayarları</h2>
+              <p class="modal-subtitle">Atomik doğrulama ile kalibrasyon profiline kaydedilir</p>
+            </div>
+            <button type="button" class="secondary-btn" id="btn-close-settings">Kapat</button>
+          </div>
+          <div class="segmented-control" id="settings-tabs" role="tablist" aria-label="Ayar Sekmeleri"></div>
+          <div id="settings-errors" class="ai-error" role="alert" hidden></div>
+          <div class="modal-body" id="settings-body"></div>
+          <div class="modal-footer">
+            <button type="button" class="secondary-btn" id="btn-reset-settings">Varsayılanlara Dön</button>
+            <button type="button" class="primary-btn" id="btn-apply-settings">Uygula</button>
+          </div>
+        </div>
       </div>
 
-      <!-- Sabit Alt Acil Durdurma Alanı -->
-      <div class="side-footer">
-        <button id="btnEstop" type="button" class="btn btn-estop">Acil Durdur / Hover (Escape)</button>
-        <div class="hw-note">Gerçek acil durdurma: DualSense Daire tuşu</div>
+      <!-- System Diagnostics Modal (/api/diag) -->
+      <div
+        class="modal-backdrop"
+        id="diag-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="diag-modal-title"
+        hidden
+      >
+        <div class="modal-sheet liquid-glass">
+          <div class="modal-header">
+            <div>
+              <h2 id="diag-modal-title" class="modal-title">Sistem Tanılama (/api/diag)</h2>
+              <p class="modal-subtitle">1 Hz canlı süreç CPU / RAM ve motor zamanlama metrikleri</p>
+            </div>
+            <button type="button" class="secondary-btn" id="btn-close-diag">Kapat</button>
+          </div>
+          <div class="modal-body">
+            <div class="kpi-grid">
+              <div class="kpi-card">
+                <span class="kpi-label">Süreç CPU</span>
+                <strong class="kpi-val tabular-val" id="diag-proc-cpu">0.0%</strong>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Süreç RAM</span>
+                <strong class="kpi-val tabular-val" id="diag-proc-ram">0.0 MB</strong>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Sistem RAM</span>
+                <strong class="kpi-val tabular-val" id="diag-sys-ram">0.0%</strong>
+              </div>
+            </div>
+            <pre id="diag-json-pre" class="ai-output">{}</pre>
+          </div>
+        </div>
       </div>
-    </aside>
-  </main>
 
-  <!-- Ayarlar Penceresi -->
-  <div id="settingsModal" class="modal-backdrop" hidden>
-    <div class="modal-card">
-      <div class="modal-header">
-        <strong>Gelişmiş Uçuş Ayarları</strong>
-        <button id="btnSettingsClose" type="button" class="btn btn-sm">✕</button>
-      </div>
-      <div id="settingsTabs" class="seg-group"></div>
-      <div id="settingsErrors" class="alert-box alert-critical" hidden></div>
-      <div id="settingsBody" class="settings-body"></div>
-      <div class="modal-footer">
-        <button id="btnSettingsReset" type="button" class="btn">Varsayılanlara Dön</button>
-        <button id="btnSettingsApply" type="button" class="btn btn-primary">Uygula</button>
+      <!-- Server Shutdown Overlay -->
+      <div class="modal-backdrop" id="shutdown-overlay" role="alertdialog" aria-modal="true" hidden>
+        <div class="modal-sheet liquid-glass shutdown-sheet">
+          <h2 class="modal-title">Oturum Sonlandırıldı</h2>
+          <p class="card-desc">Sunucu kapatıldı, bu sekmeyi güvenle kapatabilirsiniz.</p>
+        </div>
       </div>
     </div>
-  </div>
 
-  <!-- Gizli Tanılama Çekmecesi -->
-  <div id="diagDrawer" class="diag-drawer" hidden>
-    <div class="modal-header">
-      <strong>Sistem Tanılama (/api/diag)</strong>
-      <button id="btnDiagClose" type="button" class="btn btn-sm">✕</button>
-    </div>
-    <div class="diag-sys-grid mono tabular-nums">
-      <div class="diag-sys-pill"><span>CPU</span><strong id="diagProcCpu">0.0%</strong></div>
-      <div class="diag-sys-pill"><span>Süreç RAM</span><strong id="diagProcRam">0.0 MB</strong></div>
-      <div class="diag-sys-pill"><span>Sistem RAM</span><strong id="diagSysRam">0.0%</strong></div>
-    </div>
-    <pre id="diagJson" class="mono diag-pre">{}</pre>
-  </div>
-
-  <!-- Sunucu Kapanma Kaplaması -->
-  <div id="shutdownOverlay" class="shutdown-overlay" hidden>
-    <div class="shutdown-card">
-      <strong>Oturum Sonlandırıldı</strong>
-      <p>Sunucu kapatıldı, bu sekmeyi kapatabilirsiniz.</p>
-    </div>
-  </div>
-
-  <script type="module" src="/static/app.js"></script>
-</body>
+    <script type="module" src="/static/js/main.js"></script>
+  </body>
 </html>

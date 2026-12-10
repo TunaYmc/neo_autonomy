@@ -1,0 +1,1807 @@
+// ============================================================================
+// DJI Neo Autonomy — Main Controller (Native ES Module, Zero Bundler)
+// ============================================================================
+
+import {
+  clamp,
+  createInitialSimState,
+  DEFAULT_CALIBRATION,
+  isPointInBBox,
+  PROFILE_PRESETS,
+  stepSimulator,
+  stickToPixelOffset,
+  triggerEmergencyStop,
+  VIEWPORT_HEIGHT,
+  VIEWPORT_WIDTH,
+} from './flightEngine.js';
+import {
+  BlackboxBuffer,
+  generateFlightReportMarkdown,
+  generateTelemetryCsv,
+  renderTelemetrySvgChart,
+  summarizeBlackbox,
+} from './blackbox.js';
+import { GcsWsClient } from './wsClient.js';
+import { clientToLogical, renderHudCanvas } from './canvasHud.js';
+
+// ============================================================================
+// Application State
+// ============================================================================
+
+const state = {
+  operatingMode: 'live_ws', // 'live_ws' | 'simulator'
+  wsStatus: 'disconnected', // 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
+  inspectorOpen: true,
+  isTracking: false,
+  flightMode: 'Follow',
+  profile: 'Dengeli',
+  maxSpeedPct: PROFILE_PRESETS.Dengeli.maxSpeedPct,
+  followDistanceMultiplier: 1.0,
+  orbitDirection: 1,
+  orbitSpeedPct: 25,
+  preApproachActive: false,
+  autoWalk: false,
+  allowedClasses: new Set(['person', 'bicycle', 'car', 'dog']),
+  calibration: {
+    left: { ...DEFAULT_CALIBRATION.left },
+    right: { ...DEFAULT_CALIBRATION.right },
+  },
+  calibrationPickMode: null, // 'left' | 'right' | null
+  simState: createInitialSimState(),
+  // Live WS state
+  liveImg: new Image(),
+  mjpegImg: document.getElementById('mjpeg-stream-img'),
+  mjpegReady: false,
+  liveFrameW: VIEWPORT_WIDTH,
+  liveFrameH: VIEWPORT_HEIGHT,
+  liveDetections: [],
+  liveLockedId: null,
+  livePilotCandidateBbox: null,
+  liveBbox: null,
+  liveEmaBbox: null,
+  liveKalmanPred: null,
+  liveTrackState: 'IDLE',
+  liveFps: 0.0,
+  liveYoloMs: 0.0,
+  liveAgeMs: 0.0,
+  liveWsMs: 0,
+  liveBatteryPct: 88,
+  liveAltitudeM: 12.4,
+  liveSpeedMs: 0.0,
+  liveErrX: 0,
+  liveErrDist: 0,
+  liveCmdJerk: 0,
+  liveLeftStick: { x: 0, y: 0, dx: 0, dy: 0 },
+  liveRightStick: { x: 0, y: 0, dx: 0, dy: 0 },
+  liveRth: {},
+  bookmarkCount: 0,
+  sliderDragging: false,
+  sliderLockUntil: 0,
+  targetDragging: false,
+  fpsSmooth: 60.0,
+  keys: {
+    w: false,
+    a: false,
+    s: false,
+    d: false,
+    arrowUp: false,
+    arrowDown: false,
+    arrowLeft: false,
+    arrowRight: false,
+  },
+};
+
+const blackbox = new BlackboxBuffer();
+let toastTimer = null;
+let lastFocusedBeforeModal = null;
+let diagPollTimer = null;
+
+const MODE_TO_UI = { FOLLOW: 'Follow', CIRCLE: 'Circle', MANUAL: 'Manual' };
+const UI_TO_MODE = { Follow: 'FOLLOW', Circle: 'CIRCLE', Manual: 'MANUAL' };
+const PROFILE_TO_UI = { CINEMATIC: 'Sinematek', BALANCED: 'Dengeli', DYNAMIC: 'Dinamik' };
+const UI_TO_PROFILE = { Sinematek: 'CINEMATIC', Dengeli: 'BALANCED', Dinamik: 'DYNAMIC' };
+
+// ============================================================================
+// DOM References
+// ============================================================================
+
+const hudStage = document.getElementById('hud-stage');
+const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById('drone-hud-canvas'));
+const ctx = canvas.getContext('2d');
+
+const connPill = document.getElementById('conn-pill');
+const connLabel = document.getElementById('conn-label');
+const hudBattery = document.getElementById('hud-battery');
+const hudAltitude = document.getElementById('hud-altitude');
+const hudSpeed = document.getElementById('hud-speed');
+const hudFps = document.getElementById('hud-fps');
+const hudLatency = document.getElementById('hud-latency');
+const trackStateBadge = document.getElementById('track-state-badge');
+
+const flightModeSegment = document.getElementById('flight-mode-segment');
+const flightModeSlider = document.getElementById('flight-mode-slider');
+const opModeSegment = document.getElementById('op-mode-segment');
+const opModeSlider = document.getElementById('op-mode-slider');
+const profileSegment = document.getElementById('profile-segment');
+const profileSlider = document.getElementById('profile-slider');
+const reportTabSegment = document.getElementById('report-tab-segment');
+const reportTabSlider = document.getElementById('report-tab-slider');
+
+const inspectorDrawer = document.getElementById('inspector-drawer');
+const inspectorSubtitle = document.getElementById('inspector-mode-subtitle');
+const btnToggleInspector = document.getElementById('btn-toggle-inspector');
+const btnCollapseInspector = document.getElementById('btn-collapse-inspector');
+const btnReopenInspector = document.getElementById('btn-reopen-inspector');
+
+const wsConfigCard = document.getElementById('ws-config-card');
+const wsUrlInput = /** @type {HTMLInputElement} */ (document.getElementById('ws-url-input'));
+const wsTokenInput = /** @type {HTMLInputElement} */ (document.getElementById('ws-token-input'));
+const mjpegUrlInput = /** @type {HTMLInputElement} */ (document.getElementById('mjpeg-url-input'));
+const wsLatencyBadge = document.getElementById('ws-latency-badge');
+const btnWsConnect = document.getElementById('btn-ws-connect');
+const wsDropBanner = document.getElementById('ws-drop-banner');
+const calibrationPickBanner = document.getElementById('calibration-pick-banner');
+const calibrationPickText = document.getElementById('calibration-pick-text');
+const statusToast = document.getElementById('status-toast');
+const statusToastText = document.getElementById('status-toast-text');
+
+const simQuickDock = document.getElementById('sim-quick-dock');
+const btnAutoWalk = document.getElementById('btn-auto-walk');
+const labelAutoWalk = document.getElementById('label-auto-walk');
+const btnOcclusionTest = document.getElementById('btn-occlusion-test');
+const labelOcclusionTest = document.getElementById('label-occlusion-test');
+const dockErrX = document.getElementById('dock-err-x');
+const dockErrDist = document.getElementById('dock-err-dist');
+
+const btnToggleTracking = document.getElementById('btn-toggle-tracking');
+const btnResetCalibration = document.getElementById('btn-reset-calibration');
+const btnEmergencyStop = document.getElementById('btn-emergency-stop');
+const circleParamsBox = document.getElementById('circle-params-box');
+const profileDescription = document.getElementById('profile-description');
+const hudCmdJerk = document.getElementById('hud-cmd-jerk');
+
+const orbitSpeedSlider = /** @type {HTMLInputElement} */ (document.getElementById('orbit-speed-slider'));
+const valOrbitSpeed = document.getElementById('val-orbit-speed');
+const followDistSlider = /** @type {HTMLInputElement} */ (document.getElementById('follow-dist-slider'));
+const valFollowDist = document.getElementById('val-follow-dist');
+const maxSpeedSlider = /** @type {HTMLInputElement} */ (document.getElementById('max-speed-slider'));
+const valMaxSpeed = document.getElementById('val-max-speed');
+
+const classFilterGroup = document.getElementById('class-filter-group');
+const activeClassesCount = document.getElementById('active-classes-count');
+const readoutLeftStick = document.getElementById('readout-left-stick');
+const readoutRightStick = document.getElementById('readout-right-stick');
+const btnPickLeft = document.getElementById('btn-pick-left');
+const btnPickRight = document.getElementById('btn-pick-right');
+const valLeftRadius = document.getElementById('val-left-radius');
+const valRightRadius = document.getElementById('val-right-radius');
+const valBookmarkCount = document.getElementById('val-bookmark-count');
+
+const blackboxModal = document.getElementById('blackbox-modal');
+const guideModal = document.getElementById('guide-modal');
+
+// ============================================================================
+// WebSocket Client Setup (20 Hz Telemetry, Token Auth, Auto-Hover & Shutdown Sync)
+// ============================================================================
+
+function scaleBboxToLogical(bbox, fw, fh, extra = {}) {
+  if (!Array.isArray(bbox) || bbox.length < 4 || fw <= 0 || fh <= 0) return null;
+  const sx = VIEWPORT_WIDTH / fw;
+  const sy = VIEWPORT_HEIGHT / fh;
+  const x = bbox[0] * sx;
+  const y = bbox[1] * sy;
+  const w = Math.max(4, (bbox[2] - bbox[0]) * sx);
+  const h = Math.max(4, (bbox[3] - bbox[1]) * sy);
+  return { x, y, w, h, ...extra };
+}
+
+const wsClient = new GcsWsClient({
+  onStatusChange(status) {
+    state.wsStatus = status;
+    syncConnectionUi();
+  },
+  onRtt(rttMs) {
+    state.liveWsMs = rttMs;
+  },
+  onEvent(_kind, d) {
+    if (d && (d.title || d.instruction)) {
+      showToast(`${d.title ? `${d.title}: ` : ''}${d.instruction || ''}`);
+    }
+  },
+  onAck(ack) {
+    if (ack && !ack.ok && ack.reason && ack.reason !== 'duplicate_id') {
+      if (ack.reason === 'read_only') showToast('Salt okunur sekme: kontrol başka sekmede.');
+      else if (ack.reason === 'no_locked_target') showToast('Önce sahneden bir hedef seçin.');
+      else if (ack.reason === 'invalid_step') showToast('Önce joystick kalibrasyonu ve hedef seçimini tamamlayın.');
+    }
+  },
+  onTelemetry(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    const fw = snap.frame_w > 0 ? snap.frame_w : VIEWPORT_WIDTH;
+    const fh = snap.frame_h > 0 ? snap.frame_h : VIEWPORT_HEIGHT;
+    state.liveFrameW = fw;
+    state.liveFrameH = fh;
+
+    if (snap.fps !== undefined) state.liveFps = snap.fps;
+    if (snap.inference_ms !== undefined) state.liveYoloMs = snap.inference_ms;
+    if (snap.frame_age_ms !== undefined) state.liveAgeMs = snap.frame_age_ms;
+    if (snap.tracking_active !== undefined && state.operatingMode === 'live_ws') {
+      state.isTracking = Boolean(snap.tracking_active);
+      syncTrackingButtonUi();
+    }
+
+    const rawState = snap.track_state || 'STANDBY';
+    state.liveLockedId = snap.locked_target_id ?? null;
+    state.liveTrackState =
+      rawState === 'STANDBY' && state.liveLockedId === null ? 'IDLE' : rawState;
+
+    const sx = VIEWPORT_WIDTH / fw;
+    const sy = VIEWPORT_HEIGHT / fh;
+    const dets = Array.isArray(snap.detections) ? snap.detections : [];
+    state.liveDetections = dets
+      .map((d) => ({
+        track_id: d.track_id,
+        label: d.label,
+        conf: d.conf,
+        box: scaleBboxToLogical(d.bbox, fw, fh, { label: d.label, conf: d.conf }),
+      }))
+      .filter((d) => d.box !== null);
+
+    const lockedEntry = state.liveDetections.find((d) => d.track_id === state.liveLockedId) || null;
+    state.liveBbox = lockedEntry ? lockedEntry.box : null;
+    state.liveEmaBbox = lockedEntry ? lockedEntry.box : null;
+    if (Array.isArray(snap.coasting_point) && snap.coasting_point.length === 2) {
+      const cx = snap.coasting_point[0] * sx;
+      const cy = snap.coasting_point[1] * sy;
+      state.liveKalmanPred = { x: cx - 35, y: cy - 60, w: 70, h: 120 };
+    } else {
+      state.liveKalmanPred = null;
+    }
+
+    const rth = snap.rth || {};
+    state.liveRth = rth;
+    state.livePilotCandidateBbox = rth.pilot_capture_mode
+      ? scaleBboxToLogical(rth.pilot_candidate_bbox, fw, fh)
+      : null;
+    syncRthUi(rth);
+
+    if (snap.flight_mode && MODE_TO_UI[snap.flight_mode]) {
+      setFlightModeUi(MODE_TO_UI[snap.flight_mode], false);
+    }
+    if (snap.flight_profile && PROFILE_TO_UI[snap.flight_profile]) {
+      if (!state.sliderDragging && performance.now() >= state.sliderLockUntil) {
+        setProfileUi(PROFILE_TO_UI[snap.flight_profile], false);
+      }
+    }
+
+    const canSyncSliders = !state.sliderDragging && performance.now() >= state.sliderLockUntil;
+    if (canSyncSliders) {
+      if (snap.follow_distance !== undefined) {
+        const mult = 1.0 + Number(snap.follow_distance) / 100.0;
+        state.followDistanceMultiplier = mult;
+        followDistSlider.value = mult.toFixed(2);
+        valFollowDist.textContent =
+          Math.abs(mult - 1.0) < 0.01 ? 'Sabit (1.00x)' : `${mult.toFixed(2)}x`;
+      }
+      if (snap.max_speed !== undefined) {
+        state.maxSpeedPct = Number(snap.max_speed);
+        maxSpeedSlider.value = String(state.maxSpeedPct);
+        valMaxSpeed.textContent = `%${state.maxSpeedPct}`;
+      }
+      if (snap.orbit) {
+        state.orbitDirection = snap.orbit.direction === -1 ? -1 : 1;
+        state.orbitSpeedPct = Math.round(Number(snap.orbit.speed_pct || 0.2) * 100);
+        orbitSpeedSlider.value = String(state.orbitSpeedPct);
+        valOrbitSpeed.textContent = `%${state.orbitSpeedPct}`;
+      }
+    }
+
+    if (snap.joystick && !state.calibrationPickMode) {
+      const jl = snap.joystick.left;
+      const jr = snap.joystick.right;
+      if (jl && Array.isArray(jl.center)) {
+        state.calibration.left = {
+          centerX: Math.round(jl.center[0] * sx),
+          centerY: Math.round(jl.center[1] * sy),
+          radius: Math.round((jl.radius_px || 120) * sy),
+        };
+        valLeftRadius.textContent = String(state.calibration.left.radius);
+      }
+      if (jr && Array.isArray(jr.center)) {
+        state.calibration.right = {
+          centerX: Math.round(jr.center[0] * sx),
+          centerY: Math.round(jr.center[1] * sy),
+          radius: Math.round((jr.radius_px || 120) * sy),
+        };
+        valRightRadius.textContent = String(state.calibration.right.radius);
+      }
+    }
+
+    if (snap.blackbox && snap.blackbox.bookmark_count !== undefined) {
+      state.bookmarkCount = Number(snap.blackbox.bookmark_count);
+      valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
+    }
+
+    const pd = snap.pd || {};
+    state.liveErrX = pd.err_x ?? 0;
+    state.liveErrDist = pd.norm_area_err ?? 0;
+    state.liveCmdJerk = pd.cmd_jerk ?? 0;
+
+    const adb = snap.adb || {};
+    const lCenter = snap.joystick?.left?.center;
+    const rCenter = snap.joystick?.right?.center;
+    const ldx =
+      Array.isArray(adb.left_xy) && Array.isArray(lCenter)
+        ? Math.round((adb.left_xy[0] - lCenter[0]) * sx)
+        : 0;
+    const ldy =
+      Array.isArray(adb.left_xy) && Array.isArray(lCenter)
+        ? Math.round((adb.left_xy[1] - lCenter[1]) * sy)
+        : 0;
+    const rdx =
+      Array.isArray(adb.right_xy) && Array.isArray(rCenter)
+        ? Math.round((adb.right_xy[0] - rCenter[0]) * sx)
+        : 0;
+    const rdy =
+      Array.isArray(adb.right_xy) && Array.isArray(rCenter)
+        ? Math.round((adb.right_xy[1] - rCenter[1]) * sy)
+        : 0;
+
+    state.liveLeftStick = {
+      x: clamp(ldx / Math.max(1, state.calibration.left.radius), -1, 1),
+      y: clamp(-ldy / Math.max(1, state.calibration.left.radius), -1, 1),
+      dx: ldx,
+      dy: ldy,
+    };
+    state.liveRightStick = {
+      x: clamp(rdx / Math.max(1, state.calibration.right.radius), -1, 1),
+      y: clamp(-rdy / Math.max(1, state.calibration.right.radius), -1, 1),
+      dx: rdx,
+      dy: rdy,
+    };
+
+    if (state.operatingMode === 'live_ws') {
+      blackbox.push({
+        timestamp_ms: Date.now(),
+        dt_ms: snap.fps ? 1000 / Math.max(1, snap.fps) : 16.6,
+        flight_mode: state.flightMode,
+        track_state: state.liveTrackState,
+        err_x: state.liveErrX,
+        err_dist: state.liveErrDist,
+        post_slew_yaw: state.liveLeftStick.x,
+        post_slew_pitch: state.liveRightStick.y,
+        post_slew_roll: state.liveRightStick.x,
+        post_slew_throttle: state.liveLeftStick.y,
+        cmd_jerk: state.liveCmdJerk,
+        adb_left_x: ldx,
+        adb_left_y: ldy,
+        adb_right_x: rdx,
+        adb_right_y: rdy,
+        bookmark: false,
+      });
+    }
+  },
+  onUnexpectedDrop() {
+    if (state.isTracking) {
+      state.isTracking = false;
+      wsDropBanner.hidden = false;
+    }
+    state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
+    state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
+    syncTrackingButtonUi();
+  },
+  onRemoteShutdown(_reason) {
+    state.isTracking = false;
+    state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
+    state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
+    syncTrackingButtonUi();
+    const ov = document.getElementById('shutdown-overlay');
+    if (ov) ov.hidden = false;
+    try {
+      window.close();
+    } catch {}
+  },
+});
+
+function sendWs(cmd, payload = {}, cb = null) {
+  wsClient.sendCommand(cmd, payload, cb);
+}
+
+let lastManualSendTs = 0;
+let lastManualNonZeroSent = false;
+let lastLiveStickActive = false;
+
+function computeManualControlAxes() {
+  const speedScale = clamp(state.maxSpeedPct / 100, 0.1, 1.0);
+  const kbYaw = (state.keys.d ? 1 : 0) - (state.keys.a ? 1 : 0);
+  const kbThrottle = (state.keys.w ? 1 : 0) - (state.keys.s ? 1 : 0);
+  const kbRoll = (state.keys.arrowRight ? 1 : 0) - (state.keys.arrowLeft ? 1 : 0);
+  const kbPitch = (state.keys.arrowUp ? 1 : 0) - (state.keys.arrowDown ? 1 : 0);
+
+  const ov = state.simState.manualStickOverride;
+  const left_x = Number(clamp(ov?.leftX ?? kbYaw * speedScale, -1, 1).toFixed(4));
+  const left_y = Number(clamp(ov?.leftY ?? kbThrottle * speedScale, -1, 1).toFixed(4));
+  const right_x = Number(clamp(ov?.rightX ?? kbRoll * speedScale, -1, 1).toFixed(4));
+  const right_y = Number(clamp(ov?.rightY ?? kbPitch * speedScale, -1, 1).toFixed(4));
+
+  return { left_x, left_y, right_x, right_y };
+}
+
+function dispatchLiveManualControl(now, forceImmediate = false) {
+  if (state.operatingMode !== 'live_ws' || state.flightMode !== 'Manual') {
+    if (lastManualNonZeroSent) {
+      wsClient.sendCommand('manual_control', { left_x: 0, left_y: 0, right_x: 0, right_y: 0 });
+      lastManualNonZeroSent = false;
+    }
+    if (lastLiveStickActive) {
+      state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
+      state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
+      lastLiveStickActive = false;
+    }
+    return;
+  }
+
+  const axes = computeManualControlAxes();
+  const isActive =
+    axes.left_x !== 0 || axes.left_y !== 0 || axes.right_x !== 0 || axes.right_y !== 0;
+
+  if (isActive) {
+    state.liveLeftStick = stickToPixelOffset(axes.left_x, axes.left_y, state.calibration.left);
+    state.liveRightStick = stickToPixelOffset(axes.right_x, axes.right_y, state.calibration.right);
+    lastLiveStickActive = true;
+
+    if (forceImmediate || now - lastManualSendTs >= 50) {
+      lastManualSendTs = now;
+      sendWs('manual_control', axes);
+      lastManualNonZeroSent = true;
+    }
+  } else {
+    if (lastManualNonZeroSent) {
+      lastManualSendTs = now;
+      sendWs('manual_control', { left_x: 0, left_y: 0, right_x: 0, right_y: 0 });
+      lastManualNonZeroSent = false;
+    }
+    if (lastLiveStickActive) {
+      state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
+      state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
+      lastLiveStickActive = false;
+    }
+  }
+}
+
+// ============================================================================
+// UI Helpers & Sliding-Pill Segmented Controls
+// ============================================================================
+
+function positionSegmentedSlider(container, sliderEl) {
+  if (!container || !sliderEl) return;
+  const activeBtn = container.querySelector('.seg-btn.is-active');
+  if (!activeBtn) return;
+  const x = activeBtn.offsetLeft - 3;
+  const w = activeBtn.offsetWidth;
+  sliderEl.style.width = `${w}px`;
+  sliderEl.style.transform = `translateX(${x}px)`;
+}
+
+function updateAllSegmentedSliders() {
+  positionSegmentedSlider(flightModeSegment, flightModeSlider);
+  positionSegmentedSlider(opModeSegment, opModeSlider);
+  positionSegmentedSlider(profileSegment, profileSlider);
+  if (!blackboxModal.hidden) {
+    positionSegmentedSlider(reportTabSegment, reportTabSlider);
+  }
+}
+
+function showToast(msg) {
+  statusToastText.textContent = msg;
+  statusToast.hidden = false;
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    statusToast.hidden = true;
+  }, 2600);
+}
+
+function syncConnectionUi() {
+  const isSim = state.operatingMode === 'simulator';
+  document.body.dataset.operatingMode = state.operatingMode;
+
+  wsConfigCard.hidden = isSim;
+  simQuickDock.hidden = !isSim;
+  inspectorSubtitle.textContent = isSim
+    ? 'Simülatör · 60 Hz Kontrol'
+    : 'Canlı WebSocket · 30 Hz Telemetri';
+
+  if (isSim) {
+    connPill.dataset.status = 'sim';
+    connLabel.textContent = 'Simülasyon';
+  } else {
+    connPill.dataset.status = state.wsStatus;
+    if (state.wsStatus === 'connected') {
+      connLabel.textContent = 'Bağlı';
+      wsDropBanner.hidden = true;
+      btnWsConnect.textContent = 'Kes';
+      btnWsConnect.classList.add('is-danger');
+    } else if (state.wsStatus === 'connecting' || state.wsStatus === 'reconnecting') {
+      connLabel.textContent = state.wsStatus === 'reconnecting' ? 'Yeniden Bağlanıyor' : 'Bağlanıyor';
+      btnWsConnect.textContent = 'İptal Et';
+      btnWsConnect.classList.add('is-danger');
+    } else {
+      connLabel.textContent = 'Bağlantı Kesildi';
+      btnWsConnect.textContent = 'Bağlan';
+      btnWsConnect.classList.remove('is-danger');
+    }
+  }
+}
+
+function syncTrackingButtonUi() {
+  if (state.isTracking) {
+    btnToggleTracking.textContent = 'Takibi Durdur';
+    btnToggleTracking.classList.add('is-tracking');
+  } else {
+    btnToggleTracking.textContent = 'Takibi Başlat';
+    btnToggleTracking.classList.remove('is-tracking');
+  }
+}
+
+function syncRthUi(rth) {
+  const btnRthToggle = document.getElementById('btn-rth-toggle');
+  const btnPilotCap = document.getElementById('btn-pilot-capture');
+  const btnPilotSave = document.getElementById('btn-pilot-save');
+  const btnPilotReset = document.getElementById('btn-pilot-reset');
+  const btnRthStart = document.getElementById('btn-rth-start');
+  const lockBadge = document.getElementById('pilot-lock-badge');
+  const liveLine = document.getElementById('rth-live-line');
+  if (!btnRthToggle) return;
+
+  const enabled = Boolean(rth.enabled);
+  const active = Boolean(rth.active);
+  const ready = Boolean(rth.ready);
+  const cap = Boolean(rth.pilot_capture_mode);
+  const locked = Boolean(rth.pilot_locked);
+
+  btnRthToggle.textContent = `Hibrit RTH Aktif: ${enabled ? 'AÇIK' : 'KAPALI'}`;
+  btnRthToggle.classList.toggle('is-active', enabled);
+  btnPilotCap.classList.toggle('is-picking', cap);
+  btnPilotReset.disabled = !locked;
+  lockBadge.textContent = locked ? 'HOME LOCKED' : active ? (rth.state || 'RTH') : 'HAZIR DEĞİL';
+  btnRthStart.disabled = !active && !ready;
+  btnRthStart.textContent = active ? 'RTH İptal Et (R)' : 'RTH Başlat (R)';
+  btnRthStart.classList.toggle('is-tracking', active);
+
+  if (active) {
+    const corr = rth.matched_corr > 0 ? ` · Eşleşme %${Math.round(rth.matched_corr * 100)}` : '';
+    const step = rth.state === 'STEP_SCAN' ? ` (${rth.scan_step}/${rth.total_steps})` : '';
+    liveLine.textContent = `Durum: ${rth.state || 'ACTIVE'}${step}${corr}`;
+  } else if (locked) {
+    const colors = Array.isArray(rth.pilot_colors)
+      ? rth.pilot_colors.map(([n, p]) => `${n} %${Math.round(p)}`).join(' · ')
+      : '';
+    liveLine.textContent = colors || 'Pilot profili belleğe kaydedildi';
+  } else if (rth.stop_reason) {
+    liveLine.textContent = `Son RTH: ${rth.stop_reason}`;
+  } else {
+    liveLine.textContent = 'Pilot profili kaydedilmedi';
+  }
+}
+
+function setFlightModeUi(mode, emitCommand = true) {
+  const prevMode = state.flightMode;
+  state.flightMode = mode;
+  if (prevMode === 'Manual' && mode !== 'Manual') {
+    dispatchLiveManualControl(performance.now(), true);
+  }
+  flightModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
+    const active = btn.dataset.mode === mode;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  positionSegmentedSlider(flightModeSegment, flightModeSlider);
+  circleParamsBox.hidden = mode !== 'Circle';
+  if (emitCommand && state.operatingMode === 'live_ws') {
+    sendWs('set_flight_mode', { mode: UI_TO_MODE[mode] || 'FOLLOW' });
+  }
+}
+
+function setProfileUi(profileName, emitCommand = true) {
+  state.profile = profileName;
+  const preset = PROFILE_PRESETS[profileName] || PROFILE_PRESETS.Dengeli;
+  if (emitCommand || state.operatingMode === 'simulator') {
+    state.maxSpeedPct = preset.maxSpeedPct;
+    maxSpeedSlider.value = String(preset.maxSpeedPct);
+    valMaxSpeed.textContent = `%${preset.maxSpeedPct}`;
+  }
+  profileDescription.textContent = preset.description;
+
+  profileSegment.querySelectorAll('.seg-btn').forEach((btn) => {
+    const active = btn.dataset.profile === profileName;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  positionSegmentedSlider(profileSegment, profileSlider);
+  if (emitCommand && state.operatingMode === 'live_ws') {
+    state.sliderLockUntil = 0;
+    sendWs('set_flight_profile', { profile: UI_TO_PROFILE[profileName] || 'BALANCED' });
+  }
+}
+
+function setInspectorOpen(open) {
+  state.inspectorOpen = open;
+  document.body.classList.toggle('is-inspector-open', open);
+  inspectorDrawer.classList.toggle('is-collapsed', !open);
+  btnToggleInspector.classList.toggle('is-active', open);
+  btnToggleInspector.setAttribute('aria-expanded', String(open));
+  btnReopenInspector.hidden = open;
+}
+
+function setCalibrationPickMode(side) {
+  state.calibrationPickMode = state.calibrationPickMode === side ? null : side;
+  const active = state.calibrationPickMode !== null;
+  hudStage.classList.toggle('is-picking-center', active);
+  calibrationPickBanner.hidden = !active;
+  btnPickLeft.classList.toggle('is-picking', state.calibrationPickMode === 'left');
+  btnPickRight.classList.toggle('is-picking', state.calibrationPickMode === 'right');
+
+  if (state.calibrationPickMode === 'left') {
+    calibrationPickText.textContent = 'Sol Joystick (Yaw / Gaz) merkezi için kamera sahnesine tıklayın.';
+  } else if (state.calibrationPickMode === 'right') {
+    calibrationPickText.textContent = 'Sağ Joystick (Roll / Pitch) merkezi için kamera sahnesine tıklayın.';
+  }
+}
+
+// ============================================================================
+// Actions & Emergency Stop
+// ============================================================================
+
+function handleEmergencyStop() {
+  state.isTracking = false;
+  state.preApproachActive = false;
+  Object.keys(state.keys).forEach((k) => {
+    state.keys[k] = false;
+  });
+  state.simState.manualStickOverride = null;
+  lastManualNonZeroSent = false;
+  lastLiveStickActive = false;
+  setCalibrationPickMode(null);
+  syncTrackingButtonUi();
+
+  if (state.operatingMode === 'simulator') {
+    state.simState = triggerEmergencyStop(state.simState, Date.now());
+  } else {
+    state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
+    state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
+    sendWs('emergency_stop');
+  }
+
+  blackbox.addBookmarkToLatest('ACİL DURDURMA / HOVER');
+  state.bookmarkCount++;
+  valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
+  showToast('ACİL DURDURMA — Tüm eksenler sıfırlandı (HOVER)');
+}
+
+function handleBookmark() {
+  const added = blackbox.addBookmarkToLatest('Kullanıcı İşareti');
+  if (added) {
+    state.bookmarkCount++;
+    valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
+  }
+  if (state.operatingMode === 'live_ws') {
+    sendWs('blackbox_bookmark', {});
+  }
+  showToast('Kara kutu işareti kaydedildi');
+}
+
+async function handleResetAll() {
+  if (state.operatingMode === 'live_ws') {
+    try {
+      await fetch('/api/shutdown', { method: 'POST' });
+    } catch {}
+    showToast('Sistem kapatma isteği gönderildi');
+    return;
+  }
+  state.isTracking = false;
+  state.preApproachActive = false;
+  state.autoWalk = false;
+  setCalibrationPickMode(null);
+  syncTrackingButtonUi();
+  setFlightModeUi('Follow', false);
+  setProfileUi('Dengeli', false);
+
+  state.followDistanceMultiplier = 1.0;
+  followDistSlider.value = '1.0';
+  valFollowDist.textContent = 'Sabit (1.00x)';
+
+  state.orbitDirection = 1;
+  state.orbitSpeedPct = 20;
+  orbitSpeedSlider.value = '20';
+  valOrbitSpeed.textContent = '%20';
+
+  state.calibration = {
+    left: { ...DEFAULT_CALIBRATION.left },
+    right: { ...DEFAULT_CALIBRATION.right },
+  };
+  valLeftRadius.textContent = String(state.calibration.left.radius);
+  valRightRadius.textContent = String(state.calibration.right.radius);
+
+  state.simState = createInitialSimState();
+  btnAutoWalk.setAttribute('aria-pressed', 'false');
+  labelAutoWalk.textContent = 'Otomatik Yürüyüş: Kapalı';
+
+  blackbox.clear();
+  state.bookmarkCount = 0;
+  valBookmarkCount.textContent = '0 işaret';
+  showToast('Simülatör ve kara kutu sıfırlandı');
+}
+
+// ============================================================================
+// Event Listeners (Focus-Trap & Flight Key Protection)
+// ============================================================================
+
+// Blur HUD/Inspector buttons after click so Space/Enter/Arrows never accidentally re-fire them
+document.addEventListener('click', (e) => {
+  const target = /** @type {HTMLElement | null} */ (e.target);
+  const btn = target?.closest('button');
+  if (btn && !btn.closest('.modal-sheet')) {
+    btn.blur();
+  }
+});
+
+// Top Floating Bar Controls
+flightModeSegment.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.seg-btn'));
+  if (!btn || !btn.dataset.mode) return;
+  setFlightModeUi(btn.dataset.mode, true);
+});
+
+btnEmergencyStop.addEventListener('click', handleEmergencyStop);
+btnToggleInspector.addEventListener('click', () => setInspectorOpen(!state.inspectorOpen));
+btnCollapseInspector.addEventListener('click', () => setInspectorOpen(false));
+btnReopenInspector.addEventListener('click', () => setInspectorOpen(true));
+
+// Operating Mode Switcher
+opModeSegment.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.seg-btn'));
+  if (!btn || !btn.dataset.opmode) return;
+  const nextMode = btn.dataset.opmode;
+  if (nextMode === state.operatingMode) return;
+
+  state.isTracking = false;
+  state.preApproachActive = false;
+  setCalibrationPickMode(null);
+  syncTrackingButtonUi();
+
+  opModeSegment.querySelectorAll('.seg-btn').forEach((b) => {
+    const active = b.dataset.opmode === nextMode;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
+  positionSegmentedSlider(opModeSegment, opModeSlider);
+
+  if (nextMode === 'simulator') {
+    dispatchLiveManualControl(performance.now(), true);
+    if (state.isTracking) sendWs('toggle_tracking', {});
+    state.mjpegReady = false;
+    state.mjpegImg.removeAttribute('src');
+    state.operatingMode = 'simulator';
+  } else {
+    state.operatingMode = 'live_ws';
+    wsDropBanner.hidden = true;
+    connectLiveWsAndVideo();
+  }
+  syncConnectionUi();
+});
+
+function connectLiveWsAndVideo() {
+  const mjpegUrl = (mjpegUrlInput.value || '/video').trim();
+  if (mjpegUrl) {
+    state.mjpegReady = false;
+    state.mjpegImg.onload = () => {
+      state.mjpegReady = true;
+    };
+    state.mjpegImg.onerror = () => {
+      state.mjpegReady = false;
+    };
+    state.mjpegImg.src = mjpegUrl;
+  } else {
+    state.mjpegReady = false;
+    state.mjpegImg.removeAttribute('src');
+  }
+  if (
+    state.wsStatus !== 'connected' &&
+    state.wsStatus !== 'connecting' &&
+    state.wsStatus !== 'reconnecting'
+  ) {
+    wsClient.connect(wsUrlInput.value.trim() || '/ws');
+  }
+}
+
+// WebSocket Connect / Disconnect + MJPEG Setup
+btnWsConnect.addEventListener('click', () => {
+  if (
+    state.wsStatus === 'connected' ||
+    state.wsStatus === 'connecting' ||
+    state.wsStatus === 'reconnecting'
+  ) {
+    wsClient.disconnect(true);
+    state.mjpegReady = false;
+    state.mjpegImg.removeAttribute('src');
+    return;
+  }
+  connectLiveWsAndVideo();
+});
+
+// Primary Start/Stop Tracking
+btnToggleTracking.addEventListener('click', () => {
+  if (state.operatingMode === 'live_ws') {
+    sendWs('toggle_tracking', {});
+    return;
+  }
+  const next = !state.isTracking;
+  state.isTracking = next;
+  state.preApproachActive = false;
+  syncTrackingButtonUi();
+  if (next && state.simState.trackState === 'IDLE') {
+    state.simState.trackState = 'LOCKED';
+    state.simState.emaBbox = state.simState.rawBbox ? { ...state.simState.rawBbox } : null;
+  }
+});
+
+// Profile Segment
+profileSegment.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.seg-btn'));
+  if (!btn || !btn.dataset.profile) return;
+  setProfileUi(btn.dataset.profile, true);
+});
+
+// Circle Orbit Direction & Speed
+circleParamsBox.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.mini-seg-btn'));
+  if (!btn || !btn.dataset.orbit) return;
+  const dir = Number(btn.dataset.orbit);
+  state.orbitDirection = dir;
+  circleParamsBox.querySelectorAll('.mini-seg-btn').forEach((b) => {
+    const active = Number(b.dataset.orbit) === dir;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
+  if (state.operatingMode === 'live_ws') {
+    sendWs('set_orbit_params', { direction: dir, speed_pct: clamp(state.orbitSpeedPct / 100, 0.15, 0.6) });
+  }
+});
+
+// Drag-lock protection on sliders (plus 400ms post-release guard)
+[orbitSpeedSlider, followDistSlider, maxSpeedSlider].forEach((slider) => {
+  const start = () => {
+    state.sliderDragging = true;
+    state.sliderLockUntil = performance.now() + 800;
+  };
+  const end = () => {
+    state.sliderDragging = false;
+    state.sliderLockUntil = performance.now() + 400;
+  };
+  slider.addEventListener('pointerdown', start);
+  slider.addEventListener('mousedown', start);
+  slider.addEventListener('touchstart', start, { passive: true });
+  slider.addEventListener('pointerup', end);
+  slider.addEventListener('mouseup', end);
+  slider.addEventListener('touchend', end);
+  slider.addEventListener('pointercancel', end);
+});
+
+orbitSpeedSlider.addEventListener('input', () => {
+  state.sliderLockUntil = performance.now() + 800;
+  const val = Number(orbitSpeedSlider.value);
+  state.orbitSpeedPct = val;
+  valOrbitSpeed.textContent = `%${val}`;
+  if (state.operatingMode === 'live_ws') {
+    sendWs('set_orbit_params', {
+      direction: state.orbitDirection,
+      speed_pct: clamp(val / 100, 0.15, 0.6),
+    });
+  }
+});
+
+followDistSlider.addEventListener('input', () => {
+  state.sliderLockUntil = performance.now() + 800;
+  const dist = Number(followDistSlider.value);
+  state.followDistanceMultiplier = dist;
+  valFollowDist.textContent =
+    Math.abs(dist - 1.0) < 0.01 ? 'Sabit (1.00x)' : `${dist.toFixed(2)}x`;
+  if (!state.isTracking && state.simState.trackState === 'LOCKED') {
+    state.preApproachActive = true;
+  }
+  if (state.operatingMode === 'live_ws') {
+    const offset = clamp(Math.round((dist - 1.0) * 100), -50, 50);
+    sendWs('set_follow_distance', { offset });
+  }
+});
+
+maxSpeedSlider.addEventListener('input', () => {
+  state.sliderLockUntil = performance.now() + 800;
+  const spd = Number(maxSpeedSlider.value);
+  state.maxSpeedPct = spd;
+  valMaxSpeed.textContent = `%${spd}`;
+  if (state.operatingMode === 'live_ws') {
+    sendWs('set_max_speed', { pct: spd }, (ack) => {
+      if (ack && ack.d && ack.d.clamped) {
+        state.maxSpeedPct = ack.d.pct;
+        maxSpeedSlider.value = String(ack.d.pct);
+        valMaxSpeed.textContent = `%${ack.d.pct}`;
+        showToast(`Safe Mode tavanına (%${ack.d.pct}) çekildi.`);
+      }
+    });
+  }
+});
+
+// Target Class Filters
+classFilterGroup.addEventListener('click', (e) => {
+  const chip = /** @type {HTMLButtonElement | null} */ (e.target.closest('.filter-chip'));
+  if (!chip || !chip.dataset.class) return;
+  const cls = chip.dataset.class;
+  if (state.allowedClasses.has(cls)) {
+    if (state.allowedClasses.size === 1) {
+      showToast('En az bir hedef sınıfı aktif olmalıdır');
+      return;
+    }
+    state.allowedClasses.delete(cls);
+    chip.classList.remove('is-active');
+    chip.setAttribute('aria-pressed', 'false');
+  } else {
+    state.allowedClasses.add(cls);
+    chip.classList.add('is-active');
+    chip.setAttribute('aria-pressed', 'true');
+  }
+  activeClassesCount.textContent = `${state.allowedClasses.size} aktif`;
+  sendWs('set_target_classes', { classes: Array.from(state.allowedClasses) });
+});
+
+// Calibration Controls
+btnResetCalibration.addEventListener('click', () => {
+  if (state.operatingMode === 'live_ws') {
+    setCalibrationPickMode(null);
+    sendWs('recalibrate', {});
+    showToast('Kalibrasyon sıfırlandı');
+    return;
+  }
+  state.calibration = {
+    left: { ...DEFAULT_CALIBRATION.left },
+    right: { ...DEFAULT_CALIBRATION.right },
+  };
+  valLeftRadius.textContent = String(state.calibration.left.radius);
+  valRightRadius.textContent = String(state.calibration.right.radius);
+  setCalibrationPickMode(null);
+  showToast('Joystick kalibrasyonu varsayılana sıfırlandı');
+});
+
+document.getElementById('btn-auto-calibrate').addEventListener('click', async () => {
+  if (state.operatingMode === 'live_ws') {
+    try {
+      const res = await fetch('/api/calibrate/auto', { method: 'POST' });
+      const data = await res.json();
+      showToast(data.message || (data.ok ? 'Otomatik kalibrasyon tamamlandı' : 'Algılanamadı'));
+    } catch {
+      showToast('Otomatik kalibrasyon isteği başarısız oldu');
+    }
+    return;
+  }
+  state.calibration = {
+    left: { ...DEFAULT_CALIBRATION.left },
+    right: { ...DEFAULT_CALIBRATION.right },
+  };
+  valLeftRadius.textContent = String(state.calibration.left.radius);
+  valRightRadius.textContent = String(state.calibration.right.radius);
+  setCalibrationPickMode(null);
+  showToast('Joystick merkezleri otomatik algılandı');
+});
+
+btnPickLeft.addEventListener('click', () => {
+  setCalibrationPickMode('left');
+  if (state.operatingMode === 'live_ws') {
+    sendWs('calibrate_side', { side: state.calibrationPickMode === 'left' ? 'LEFT' : '' });
+  }
+});
+btnPickRight.addEventListener('click', () => {
+  setCalibrationPickMode('right');
+  if (state.operatingMode === 'live_ws') {
+    sendWs('calibrate_side', { side: state.calibrationPickMode === 'right' ? 'RIGHT' : '' });
+  }
+});
+
+function adjustRadius(side, delta) {
+  const next = clamp(state.calibration[side].radius + delta, 10, 400);
+  state.calibration[side].radius = next;
+  if (side === 'left') valLeftRadius.textContent = String(next);
+  else valRightRadius.textContent = String(next);
+  if (state.operatingMode === 'live_ws') {
+    const sy = state.liveFrameH / VIEWPORT_HEIGHT;
+    sendWs('set_joystick_radius', { side: side.toUpperCase(), radius_px: Math.round(next * sy) });
+  }
+}
+
+document.getElementById('btn-left-rad-minus').addEventListener('click', () => adjustRadius('left', -4));
+document.getElementById('btn-left-rad-plus').addEventListener('click', () => adjustRadius('left', 4));
+document.getElementById('btn-right-rad-minus').addEventListener('click', () => adjustRadius('right', -4));
+document.getElementById('btn-right-rad-plus').addEventListener('click', () => adjustRadius('right', 4));
+
+document.getElementById('btn-bookmark').addEventListener('click', handleBookmark);
+document.getElementById('btn-reset-all').addEventListener('click', handleResetAll);
+
+// RTH & Pilot Profile Controls
+document.getElementById('btn-rth-toggle')?.addEventListener('click', () => {
+  sendWs('set_rth_enabled', { enabled: !state.liveRth?.enabled });
+});
+document.getElementById('btn-pilot-capture')?.addEventListener('click', () => {
+  sendWs('set_pilot_capture_mode', { active: !state.liveRth?.pilot_capture_mode });
+});
+document.getElementById('btn-pilot-save')?.addEventListener('click', () => {
+  sendWs('pilot_save', {});
+});
+document.getElementById('btn-pilot-reset')?.addEventListener('click', () => {
+  sendWs('pilot_reset', {});
+});
+document.getElementById('btn-rth-start')?.addEventListener('click', () => {
+  sendWs('toggle_rth', {});
+});
+
+// Demo Video / Image Upload
+const demoInput = document.getElementById('demoFileInput');
+document.getElementById('btn-demo-upload')?.addEventListener('click', () => demoInput?.click());
+demoInput?.addEventListener('change', async () => {
+  const file = demoInput.files?.[0];
+  if (!file) return;
+  try {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/demo/upload', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (res.ok && data.filename) {
+      sendWs('demo_start', { filename: data.filename });
+      showToast(`Demo yüklendi: ${data.filename}`);
+    } else {
+      showToast(data.detail || 'Demo yüklenemedi');
+    }
+  } catch {
+    showToast('Demo yükleme hatası');
+  } finally {
+    demoInput.value = '';
+  }
+});
+
+// Simulator Quick Dock
+btnAutoWalk.addEventListener('click', () => {
+  state.autoWalk = !state.autoWalk;
+  state.simState.autoWalk = state.autoWalk;
+  btnAutoWalk.setAttribute('aria-pressed', String(state.autoWalk));
+  labelAutoWalk.textContent = `Otomatik Yürüyüş: ${state.autoWalk ? 'Açık' : 'Kapalı'}`;
+});
+
+btnOcclusionTest.addEventListener('click', () => {
+  if (state.simState.occlusionRemainingSec > 0) return;
+  if (state.simState.trackState === 'IDLE') {
+    state.simState.trackState = 'LOCKED';
+    state.simState.emaBbox = state.simState.rawBbox ? { ...state.simState.rawBbox } : null;
+  }
+  state.simState.occlusionRemainingSec = 1.5;
+  state.simState.occlusionObstacleX = state.simState.targetX - 110;
+  if (Math.abs(state.simState.kalmanVx) < 5) {
+    state.simState.kalmanVx = 45;
+  }
+});
+
+// ============================================================================
+// Canvas Pointer Interactions (Click-to-Lock, Target Drag, Calibration, Manual Sticks)
+// ============================================================================
+
+const dragCtx = {
+  type: null, // 'target' | 'left_stick' | 'right_stick' | null
+  startX: 0,
+  startY: 0,
+  moved: false,
+};
+
+canvas.addEventListener('pointerdown', (e) => {
+  const { x, y } = clientToLogical(canvas, e.clientX, e.clientY, state.inspectorOpen);
+
+  if (state.calibrationPickMode) {
+    const side = state.calibrationPickMode;
+    const lx = Math.round(clamp(x, 40, VIEWPORT_WIDTH - 40));
+    const ly = Math.round(clamp(y, 40, VIEWPORT_HEIGHT - 40));
+    state.calibration[side].centerX = lx;
+    state.calibration[side].centerY = ly;
+    if (state.operatingMode === 'live_ws') {
+      const fx = (lx / VIEWPORT_WIDTH) * state.liveFrameW;
+      const fy = (ly / VIEWPORT_HEIGHT) * state.liveFrameH;
+      sendWs('canvas_click', { fx, fy, fw: state.liveFrameW, fh: state.liveFrameH });
+    }
+    showToast(`${side === 'left' ? 'Sol' : 'Sağ'} joystick merkezi (${lx}, ${ly})`);
+    setCalibrationPickMode(null);
+    return;
+  }
+
+  if (state.flightMode === 'Manual') {
+    const dl = Math.hypot(x - state.calibration.left.centerX, y - state.calibration.left.centerY);
+    if (dl <= state.calibration.left.radius + 18) {
+      dragCtx.type = 'left_stick';
+      dragCtx.startX = x;
+      dragCtx.startY = y;
+      dragCtx.moved = false;
+      canvas.setPointerCapture(e.pointerId);
+      const xN = clamp((x - state.calibration.left.centerX) / state.calibration.left.radius, -1, 1);
+      const yN = clamp(-(y - state.calibration.left.centerY) / state.calibration.left.radius, -1, 1);
+      state.simState.manualStickOverride = {
+        ...(state.simState.manualStickOverride || {}),
+        leftX: xN,
+        leftY: yN,
+      };
+      dispatchLiveManualControl(performance.now(), true);
+      return;
+    }
+
+    const dr = Math.hypot(x - state.calibration.right.centerX, y - state.calibration.right.centerY);
+    if (dr <= state.calibration.right.radius + 18) {
+      dragCtx.type = 'right_stick';
+      dragCtx.startX = x;
+      dragCtx.startY = y;
+      dragCtx.moved = false;
+      canvas.setPointerCapture(e.pointerId);
+      const xN = clamp((x - state.calibration.right.centerX) / state.calibration.right.radius, -1, 1);
+      const yN = clamp(-(y - state.calibration.right.centerY) / state.calibration.right.radius, -1, 1);
+      state.simState.manualStickOverride = {
+        ...(state.simState.manualStickOverride || {}),
+        rightX: xN,
+        rightY: yN,
+      };
+      dispatchLiveManualControl(performance.now(), true);
+      return;
+    }
+  }
+
+  if (state.operatingMode === 'simulator') {
+    const activeTarget = state.simState.emaBbox || state.simState.rawBbox;
+    if (activeTarget && isPointInBBox(x, y, activeTarget, 18)) {
+      dragCtx.type = 'target';
+      dragCtx.startX = x;
+      dragCtx.startY = y;
+      dragCtx.moved = false;
+      canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+    // Clear selection on background click
+    state.preApproachActive = false;
+    state.simState.trackState = 'IDLE';
+    state.simState.emaBbox = null;
+    state.simState.kalmanPredBbox = null;
+  } else {
+    const fx = (x / VIEWPORT_WIDTH) * state.liveFrameW;
+    const fy = (y / VIEWPORT_HEIGHT) * state.liveFrameH;
+    sendWs('canvas_click', { fx, fy, fw: state.liveFrameW, fh: state.liveFrameH });
+  }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragCtx.type) return;
+  const { x, y } = clientToLogical(canvas, e.clientX, e.clientY, state.inspectorOpen);
+  if (Math.hypot(x - dragCtx.startX, y - dragCtx.startY) > 5) {
+    dragCtx.moved = true;
+  }
+
+  if (dragCtx.type === 'target') {
+    state.targetDragging = true;
+    state.simState.targetX = clamp(x, 60, VIEWPORT_WIDTH - 60);
+    state.simState.targetY = clamp(y, 90, VIEWPORT_HEIGHT - 90);
+  } else if (dragCtx.type === 'left_stick') {
+    const xN = clamp((x - state.calibration.left.centerX) / state.calibration.left.radius, -1, 1);
+    const yN = clamp(-(y - state.calibration.left.centerY) / state.calibration.left.radius, -1, 1);
+    state.simState.manualStickOverride = {
+      ...(state.simState.manualStickOverride || {}),
+      leftX: xN,
+      leftY: yN,
+    };
+    dispatchLiveManualControl(performance.now(), false);
+  } else if (dragCtx.type === 'right_stick') {
+    const xN = clamp((x - state.calibration.right.centerX) / state.calibration.right.radius, -1, 1);
+    const yN = clamp(-(y - state.calibration.right.centerY) / state.calibration.right.radius, -1, 1);
+    state.simState.manualStickOverride = {
+      ...(state.simState.manualStickOverride || {}),
+      rightX: xN,
+      rightY: yN,
+    };
+    dispatchLiveManualControl(performance.now(), false);
+  }
+});
+
+function handleCanvasPointerUp(e) {
+  if (!dragCtx.type) return;
+  if (dragCtx.type === 'target') {
+    if (!dragCtx.moved) {
+      state.simState.trackState = 'LOCKED';
+      state.simState.emaBbox = state.simState.rawBbox ? { ...state.simState.rawBbox } : null;
+    }
+    state.targetDragging = false;
+  } else if (dragCtx.type === 'left_stick' && state.simState.manualStickOverride) {
+    delete state.simState.manualStickOverride.leftX;
+    delete state.simState.manualStickOverride.leftY;
+    if (!Object.keys(state.simState.manualStickOverride).length) {
+      state.simState.manualStickOverride = null;
+    }
+    dispatchLiveManualControl(performance.now(), true);
+  } else if (dragCtx.type === 'right_stick' && state.simState.manualStickOverride) {
+    delete state.simState.manualStickOverride.rightX;
+    delete state.simState.manualStickOverride.rightY;
+    if (!Object.keys(state.simState.manualStickOverride).length) {
+      state.simState.manualStickOverride = null;
+    }
+    dispatchLiveManualControl(performance.now(), true);
+  }
+
+  dragCtx.type = null;
+  try {
+    canvas.releasePointerCapture(e.pointerId);
+  } catch {
+    // ignore
+  }
+}
+
+canvas.addEventListener('pointerup', handleCanvasPointerUp);
+canvas.addEventListener('pointercancel', handleCanvasPointerUp);
+
+// ============================================================================
+// Keyboard & Modal Focus-Trap Logic
+// ============================================================================
+
+function getActiveModal() {
+  if (!blackboxModal.hidden) return blackboxModal;
+  if (!guideModal.hidden) return guideModal;
+  return null;
+}
+
+function openModal(modalEl) {
+  lastFocusedBeforeModal = /** @type {HTMLElement | null} */ (document.activeElement);
+  modalEl.hidden = false;
+  const focusables = modalEl.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
+  );
+  if (focusables.length > 0) {
+    /** @type {HTMLElement} */ (focusables[0]).focus();
+  }
+}
+
+function closeModal(modalEl) {
+  modalEl.hidden = true;
+  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
+    lastFocusedBeforeModal.focus();
+  }
+  lastFocusedBeforeModal = null;
+}
+
+window.addEventListener('keydown', (e) => {
+  const activeModal = getActiveModal();
+
+  // Modal Focus Trap (Tab / Shift+Tab stays inside dialog)
+  if (activeModal) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal(activeModal);
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = Array.from(
+        activeModal.querySelectorAll(
+          'button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
+        ),
+      );
+      if (focusables.length === 0) return;
+      const first = /** @type {HTMLElement} */ (focusables[0]);
+      const last = /** @type {HTMLElement} */ (focusables[focusables.length - 1]);
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+    return;
+  }
+
+  // Global Flight Controls (Ignore only when typing in text inputs)
+  const tag = /** @type {HTMLElement | null} */ (e.target)?.tagName;
+  const isTextInput = tag === 'INPUT' && /** @type {HTMLInputElement} */ (e.target).type !== 'range';
+  if (isTextInput || tag === 'TEXTAREA') {
+    return;
+  }
+
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    handleEmergencyStop();
+    return;
+  }
+
+  if (e.key === 'g' || e.key === 'G') {
+    e.preventDefault();
+    handleBookmark();
+    return;
+  }
+
+  if ((e.key === 'r' || e.key === 'R') && !e.repeat && state.operatingMode === 'live_ws') {
+    e.preventDefault();
+    sendWs('toggle_rth', {});
+    return;
+  }
+
+  if (e.key === ' ' && !e.repeat && state.operatingMode === 'live_ws') {
+    e.preventDefault();
+    sendWs('toggle_tracking', {});
+    return;
+  }
+
+  // Prevent Space / Arrow keys from activating focused HUD buttons or scrolling sliders
+  if (
+    e.key === ' ' ||
+    e.key === 'ArrowUp' ||
+    e.key === 'ArrowDown' ||
+    e.key === 'ArrowLeft' ||
+    e.key === 'ArrowRight'
+  ) {
+    e.preventDefault();
+  }
+
+  switch (e.key.toLowerCase()) {
+    case 'w':
+      state.keys.w = true;
+      break;
+    case 'a':
+      state.keys.a = true;
+      break;
+    case 's':
+      state.keys.s = true;
+      break;
+    case 'd':
+      state.keys.d = true;
+      break;
+  }
+  if (e.key === 'ArrowUp') state.keys.arrowUp = true;
+  if (e.key === 'ArrowDown') state.keys.arrowDown = true;
+  if (e.key === 'ArrowLeft') state.keys.arrowLeft = true;
+  if (e.key === 'ArrowRight') state.keys.arrowRight = true;
+
+  if (!e.repeat) {
+    dispatchLiveManualControl(performance.now(), true);
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  switch (e.key.toLowerCase()) {
+    case 'w':
+      state.keys.w = false;
+      break;
+    case 'a':
+      state.keys.a = false;
+      break;
+    case 's':
+      state.keys.s = false;
+      break;
+    case 'd':
+      state.keys.d = false;
+      break;
+  }
+  if (e.key === 'ArrowUp') state.keys.arrowUp = false;
+  if (e.key === 'ArrowDown') state.keys.arrowDown = false;
+  if (e.key === 'ArrowLeft') state.keys.arrowLeft = false;
+  if (e.key === 'ArrowRight') state.keys.arrowRight = false;
+
+  dispatchLiveManualControl(performance.now(), true);
+});
+
+// Clear stuck Manual flight keys and joystick overrides when window loses focus
+window.addEventListener('blur', () => {
+  Object.keys(state.keys).forEach((k) => {
+    state.keys[k] = false;
+  });
+  state.simState.manualStickOverride = null;
+  if (dragCtx.type === 'left_stick' || dragCtx.type === 'right_stick') {
+    dragCtx.type = null;
+  }
+  dispatchLiveManualControl(performance.now(), true);
+});
+
+// ============================================================================
+// Blackbox Forensic Modal, Advanced Settings (/api/settings/schema), Diag (/api/diag)
+// ============================================================================
+
+let reportSnapshot = [];
+
+function refreshBlackboxModal() {
+  reportSnapshot = [...blackbox.getFrames()];
+  const summary = summarizeBlackbox(reportSnapshot);
+
+  document.getElementById('blackbox-subtitle').textContent =
+    `${summary.totalFrames} kayıtlı kare · ${summary.totalDurationSec.toFixed(1)} sn`;
+  document.getElementById('kpi-duration').textContent = `${summary.totalDurationSec.toFixed(2)} sn`;
+  document.getElementById('kpi-frames').textContent = `${summary.totalFrames} kare`;
+
+  const jerkEl = document.getElementById('kpi-jerk');
+  jerkEl.textContent = summary.avgCmdJerk.toFixed(4);
+  jerkEl.className = `kpi-val tabular-val ${
+    summary.avgCmdJerk < 0.25 ? 'accent-green' : 'accent-yellow'
+  }`;
+  document.getElementById('kpi-max-jerk').textContent = `Maks: ${summary.maxCmdJerk.toFixed(3)}`;
+  document.getElementById('kpi-dev').textContent = `%${summary.avgCenteringDevPct.toFixed(2)}`;
+  document.getElementById('kpi-coast-lost').textContent =
+    `${summary.kalmanCoastFrames} / ${summary.lostFrames}`;
+
+  renderTelemetrySvgChart(
+    document.getElementById('svg-chart-container'),
+    reportSnapshot,
+    document.getElementById('chart-hover-readout'),
+  );
+
+  const bmTitle = document.getElementById('bookmarks-title');
+  const bmList = document.getElementById('bookmarks-list');
+  bmTitle.textContent = `İşaretli Zaman Damgaları (${summary.bookmarks.length})`;
+  bmList.innerHTML = '';
+
+  if (summary.bookmarks.length === 0) {
+    bmList.innerHTML =
+      '<div class="empty-bookmark-hint">Henüz kara kutu işareti eklenmedi ("G" tuşuyla ekleyebilirsiniz).</div>';
+  } else {
+    summary.bookmarks.forEach((bm, idx) => {
+      const item = document.createElement('div');
+      item.className = 'bookmark-item';
+      item.innerHTML = `<span>#${idx + 1} · ${bm.note}</span><span class="tabular-val bookmark-meta">+${bm.relSec.toFixed(2)}s · ${bm.flight_mode}</span>`;
+      bmList.appendChild(item);
+    });
+  }
+}
+
+document.getElementById('btn-open-blackbox').addEventListener('click', () => {
+  refreshBlackboxModal();
+  openModal(blackboxModal);
+  positionSegmentedSlider(reportTabSegment, reportTabSlider);
+});
+
+document.getElementById('btn-close-blackbox').addEventListener('click', () => closeModal(blackboxModal));
+blackboxModal.addEventListener('click', (e) => {
+  if (e.target === blackboxModal) closeModal(blackboxModal);
+});
+
+document.getElementById('btn-open-guide').addEventListener('click', () => openModal(guideModal));
+document.getElementById('btn-close-guide').addEventListener('click', () => closeModal(guideModal));
+guideModal.addEventListener('click', (e) => {
+  if (e.target === guideModal) closeModal(guideModal);
+});
+
+reportTabSegment.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.seg-btn'));
+  if (!btn || !btn.dataset.tab) return;
+  const tab = btn.dataset.tab;
+  reportTabSegment.querySelectorAll('.seg-btn').forEach((b) => {
+    const active = b.dataset.tab === tab;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-selected', String(active));
+  });
+  positionSegmentedSlider(reportTabSegment, reportTabSlider);
+
+  document.getElementById('tab-panel-forensic').hidden = tab !== 'forensic';
+  document.getElementById('tab-panel-thinking').hidden = tab !== 'thinking';
+  document.getElementById('tab-panel-research').hidden = tab !== 'research';
+});
+
+function triggerDownload(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+document.getElementById('btn-download-csv').addEventListener('click', () => {
+  triggerDownload('telemetry.csv', generateTelemetryCsv(reportSnapshot), 'text/csv;charset=utf-8;');
+});
+
+document.getElementById('btn-download-md').addEventListener('click', () => {
+  triggerDownload(
+    'flight_report.md',
+    generateFlightReportMarkdown(reportSnapshot),
+    'text/markdown;charset=utf-8;',
+  );
+});
+
+// Advanced Settings Modal (/api/settings/schema)
+const settingsModal = document.getElementById('settings-modal');
+const settingsTabsEl = document.getElementById('settings-tabs');
+const settingsBodyEl = document.getElementById('settings-body');
+const settingsErrEl = document.getElementById('settings-errors');
+let settingsSchema = [];
+let settingsDraft = {};
+let activeSettingsTab = 'Uçuş & Kontrol';
+
+function renderSettingsModal() {
+  const tabs = [...new Set(settingsSchema.map((s) => s.tab))];
+  if (!tabs.includes(activeSettingsTab) && tabs.length) activeSettingsTab = tabs[0];
+  settingsTabsEl.innerHTML = '';
+  for (const tab of tabs) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = tab === activeSettingsTab ? 'seg-btn is-active' : 'seg-btn';
+    b.textContent = tab;
+    b.onclick = () => {
+      activeSettingsTab = tab;
+      renderSettingsModal();
+    };
+    settingsTabsEl.appendChild(b);
+  }
+  settingsBodyEl.innerHTML = '';
+  for (const item of settingsSchema.filter((s) => s.tab === activeSettingsTab)) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const info = document.createElement('div');
+    info.innerHTML = `<div class="setting-title"></div><div class="setting-desc"></div>`;
+    info.querySelector('.setting-title').textContent = item.title;
+    info.querySelector('.setting-desc').textContent = item.desc || '';
+    const ctrl = document.createElement('div');
+    ctrl.className = 'setting-ctrl';
+    if (item.type === 'bool') {
+      const inp = document.createElement('input');
+      inp.type = 'checkbox';
+      inp.checked = Boolean(settingsDraft[item.key]);
+      inp.onchange = () => { settingsDraft[item.key] = inp.checked; };
+      ctrl.appendChild(inp);
+    } else if (item.type === 'choice' && Array.isArray(item.choices)) {
+      const sel = document.createElement('select');
+      for (const ch of item.choices) {
+        const opt = document.createElement('option');
+        opt.value = ch;
+        opt.textContent = ch;
+        if (String(settingsDraft[item.key]) === String(ch)) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.onchange = () => { settingsDraft[item.key] = sel.value; };
+      ctrl.appendChild(sel);
+    } else if (item.type === 'int' || item.type === 'double') {
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      if (item.min !== undefined) inp.min = String(item.min);
+      if (item.max !== undefined) inp.max = String(item.max);
+      if (item.step !== undefined) inp.step = String(item.step);
+      inp.value = String(settingsDraft[item.key] ?? '');
+      inp.onchange = () => {
+        settingsDraft[item.key] = item.type === 'int' ? parseInt(inp.value, 10) : parseFloat(inp.value);
+      };
+      ctrl.appendChild(inp);
+    } else {
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.value = String(settingsDraft[item.key] ?? '');
+      inp.onchange = () => { settingsDraft[item.key] = inp.value; };
+      ctrl.appendChild(inp);
+    }
+    row.appendChild(info);
+    row.appendChild(ctrl);
+    settingsBodyEl.appendChild(row);
+  }
+}
+
+async function loadSettingsSchema() {
+  try {
+    const res = await fetch('/api/settings/schema');
+    if (!res.ok) return;
+    const data = await res.json();
+    settingsSchema = data.schema || [];
+    settingsDraft = { ...(data.values || {}) };
+    renderSettingsModal();
+  } catch {}
+}
+
+document.getElementById('btn-open-settings')?.addEventListener('click', async () => {
+  settingsErrEl.hidden = true;
+  await loadSettingsSchema();
+  openModal(settingsModal);
+});
+document.getElementById('btn-close-settings')?.addEventListener('click', () => closeModal(settingsModal));
+document.getElementById('btn-reset-settings')?.addEventListener('click', () => {
+  sendWs('reset_settings_defaults', {}, async (ack) => {
+    if (ack && ack.ok) await loadSettingsSchema();
+  });
+});
+document.getElementById('btn-apply-settings')?.addEventListener('click', () => {
+  settingsErrEl.hidden = true;
+  sendWs('apply_settings', { values: settingsDraft }, (ack) => {
+    if (ack && ack.ok) {
+      closeModal(settingsModal);
+      showToast('Gelişmiş ayarlar uygulandı');
+      return;
+    }
+    const errs = (ack && ack.d && ack.d.errors) || {};
+    settingsErrEl.textContent =
+      Object.entries(errs).map(([k, v]) => `${k}: ${v}`).join(' | ') ||
+      (ack && ack.reason) ||
+      'Doğrulama hatası.';
+    settingsErrEl.hidden = false;
+  });
+});
+
+// System Diagnostics Modal (/api/diag)
+const diagModal = document.getElementById('diag-modal');
+async function pollDiag() {
+  try {
+    const res = await fetch('/api/diag');
+    if (!res.ok) return;
+    const d = await res.json();
+    const sys = d.system || {};
+    document.getElementById('diag-proc-cpu').textContent = `${Number(sys.proc_cpu_pct || 0).toFixed(1)}%`;
+    document.getElementById('diag-proc-ram').textContent = `${Number(sys.proc_ram_mb || 0).toFixed(1)} MB`;
+    document.getElementById('diag-sys-ram').textContent = `${Number(sys.sys_ram_pct || 0).toFixed(1)}%`;
+    document.getElementById('diag-json-pre').textContent = JSON.stringify(d, null, 2);
+  } catch {}
+}
+document.getElementById('btn-open-diag')?.addEventListener('click', () => {
+  openModal(diagModal);
+  pollDiag();
+  clearInterval(diagPollTimer);
+  diagPollTimer = window.setInterval(pollDiag, 1000);
+});
+document.getElementById('btn-close-diag')?.addEventListener('click', () => {
+  clearInterval(diagPollTimer);
+  closeModal(diagModal);
+});
+
+// ============================================================================
+// 60 FPS Main Render & Telemetry Loop
+// ============================================================================
+
+let lastFrameTs = performance.now();
+let lastHudDomSyncTs = 0;
+
+function loop(now) {
+  const dtMs = Math.max(4, Math.min(50, now - lastFrameTs));
+  lastFrameTs = now;
+  const dtSec = dtMs / 1000;
+  state.fpsSmooth = state.fpsSmooth * 0.9 + (1000 / dtMs) * 0.1;
+
+  if (state.operatingMode === 'simulator') {
+    const params = {
+      flightMode: state.flightMode,
+      profile: state.profile,
+      maxSpeedPct: state.maxSpeedPct,
+      followDistanceMultiplier: state.followDistanceMultiplier,
+      orbitDirection: state.orbitDirection,
+      orbitSpeedPct: state.orbitSpeedPct,
+      isTracking: state.isTracking,
+      preApproachActive: state.preApproachActive,
+      allowedClasses: state.allowedClasses,
+    };
+
+    const { nextState, preApproachCompleted } = stepSimulator(
+      state.simState,
+      params,
+      state.keys,
+      dtSec,
+      state.targetDragging,
+    );
+    state.simState = nextState;
+    if (preApproachCompleted) state.preApproachActive = false;
+
+    const lOut = stickToPixelOffset(nextState.yaw, nextState.throttle, state.calibration.left);
+    const rOut = stickToPixelOffset(nextState.roll, nextState.pitch, state.calibration.right);
+
+    blackbox.push({
+      timestamp_ms: Date.now(),
+      dt_ms: dtMs,
+      flight_mode: state.flightMode,
+      track_state: nextState.trackState,
+      err_x: nextState.errX,
+      err_dist: nextState.errDist,
+      post_slew_yaw: nextState.yaw,
+      post_slew_pitch: nextState.pitch,
+      post_slew_roll: nextState.roll,
+      post_slew_throttle: nextState.throttle,
+      cmd_jerk: nextState.cmdJerk,
+      adb_left_x: lOut.dx,
+      adb_left_y: lOut.dy,
+      adb_right_x: rOut.dx,
+      adb_right_y: rOut.dy,
+      bookmark: false,
+    });
+  } else {
+    dispatchLiveManualControl(now, false);
+  }
+
+  const isSim = state.operatingMode === 'simulator';
+  const trackState = isSim ? state.simState.trackState : state.liveTrackState;
+  const errX = isSim ? state.simState.errX : state.liveErrX;
+  const errDist = isSim ? state.simState.errDist : state.liveErrDist;
+  const leftStick = isSim
+    ? stickToPixelOffset(state.simState.yaw, state.simState.throttle, state.calibration.left)
+    : state.liveLeftStick;
+  const rightStick = isSim
+    ? stickToPixelOffset(state.simState.roll, state.simState.pitch, state.calibration.right)
+    : state.liveRightStick;
+
+  renderHudCanvas(canvas, ctx, {
+    operatingMode: state.operatingMode,
+    inspectorOpen: state.inspectorOpen,
+    simState: state.simState,
+    allowedClasses: state.allowedClasses,
+    liveImg: state.liveImg,
+    mjpegImg: state.mjpegImg,
+    mjpegReady: state.mjpegReady,
+    liveDetections: state.liveDetections,
+    liveLockedId: state.liveLockedId,
+    livePilotCandidateBbox: state.livePilotCandidateBbox,
+    liveBbox: state.liveBbox,
+    liveEmaBbox: state.liveEmaBbox,
+    liveKalmanPred: state.liveKalmanPred,
+    trackState,
+    errX,
+    errDist,
+    leftStick,
+    rightStick,
+    calibration: state.calibration,
+    calibrationPickMode: state.calibrationPickMode,
+  });
+
+  // Update DOM tabular HUD metrics at ~20 Hz to eliminate layout thrashing
+  if (now - lastHudDomSyncTs >= 50) {
+    lastHudDomSyncTs = now;
+    document.body.dataset.trackState = trackState;
+    trackStateBadge.dataset.state = trackState;
+    trackStateBadge.textContent = trackState;
+
+    const bat = isSim ? state.simState.batteryPct : state.liveBatteryPct;
+    const alt = isSim ? state.simState.altitudeM : state.liveAltitudeM;
+    const spd = isSim ? state.simState.speedMs : state.liveSpeedMs;
+    const fps = isSim ? state.fpsSmooth : state.liveFps;
+    const lat = isSim ? state.simState.yoloInfMs : state.liveWsMs || state.liveYoloMs;
+    const jerk = isSim ? state.simState.cmdJerk : state.liveCmdJerk;
+
+    hudBattery.textContent = `%${Math.round(bat)}`;
+    hudAltitude.textContent = `${alt.toFixed(1)} m`;
+    hudSpeed.textContent = `${spd.toFixed(1)} m/s`;
+    hudFps.textContent = `${Math.round(fps)} FPS`;
+    hudLatency.textContent = `${Math.round(lat)} ms`;
+    hudCmdJerk.textContent = `jerk ${jerk.toFixed(2)}`;
+    wsLatencyBadge.textContent = `WS: ${Math.round(state.liveWsMs)} ms`;
+
+    dockErrX.textContent = errX >= 0 ? `+${errX.toFixed(3)}` : errX.toFixed(3);
+    dockErrDist.textContent = errDist >= 0 ? `+${errDist.toFixed(3)}` : errDist.toFixed(3);
+
+    readoutLeftStick.textContent = `dx ${leftStick.dx >= 0 ? `+${leftStick.dx}` : leftStick.dx} · dy ${leftStick.dy >= 0 ? `+${leftStick.dy}` : leftStick.dy}`;
+    readoutRightStick.textContent = `dx ${rightStick.dx >= 0 ? `+${rightStick.dx}` : rightStick.dx} · dy ${rightStick.dy >= 0 ? `+${rightStick.dy}` : rightStick.dy}`;
+
+    if (state.simState.occlusionRemainingSec > 0) {
+      labelOcclusionTest.textContent = `Engel Geçişi (${state.simState.occlusionRemainingSec.toFixed(1)}s)`;
+    } else {
+      labelOcclusionTest.textContent = 'Engel Arkası Testi';
+    }
+  }
+
+  window.requestAnimationFrame(loop);
+}
+
+// Boot Live WS + MJPEG stream on startup (same-origin /ws & /video)
+wsUrlInput.value = '/ws';
+mjpegUrlInput.value = '/video';
+
+// Initialize segmented slider pills & boot RAF loop
+let wasMobileViewport = window.innerWidth <= 640;
+setInspectorOpen(!wasMobileViewport);
+
+window.addEventListener('resize', () => {
+  const isMobileNow = window.innerWidth <= 640;
+  if (isMobileNow !== wasMobileViewport) {
+    wasMobileViewport = isMobileNow;
+    setInspectorOpen(!isMobileNow);
+  }
+  updateAllSegmentedSliders();
+});
+syncConnectionUi();
+syncTrackingButtonUi();
+connectLiveWsAndVideo();
+requestAnimationFrame(() => {
+  updateAllSegmentedSliders();
+  window.requestAnimationFrame(loop);
+});

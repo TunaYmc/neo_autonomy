@@ -1,8 +1,16 @@
-/** Browser self-tests for geom.js, keymap.js, and capture-phase keyboard handler. */
+/** Browser self-tests for Liquid Glass UI & Flight Simulator modules. */
 
-import { createKeyHandler } from "./modules/input.js";
-import { clampRadius, clientToFrame, frameToCanvas, isRingOutOfBounds } from "./modules/util/geom.js";
-import { eventToQtKeyName, qtKeyToCode } from "./modules/util/keymap.js";
+import { computeHudTransform, clientToLogical } from "./js/canvasHud.js";
+import {
+  VIEWPORT_WIDTH,
+  VIEWPORT_HEIGHT,
+  createInitialSimState,
+  stepSimulator,
+  triggerEmergencyStop,
+  PROFILE_PRESETS,
+} from "./js/flightEngine.js";
+import { GcsWsClient } from "./js/wsClient.js";
+import { BlackboxBuffer, generateTelemetryCsv } from "./js/blackbox.js";
 
 const results = [];
 
@@ -19,79 +27,68 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg || "Assertion failed");
 }
 
-function approx(a, b, eps = 0.01) {
+function approx(a, b, eps = 0.05) {
   assert(Math.abs(a - b) <= eps, `Expected ${a} ≈ ${b}`);
 }
 
-test("geom.clientToFrame maps CSS pixels to real frame_w x frame_h", () => {
-  const rect = { left: 100, top: 50, width: 640, height: 360 };
-  const pt = clientToFrame(420, 230, rect, 1280, 720);
-  approx(pt.fx, 640);
-  approx(pt.fy, 360);
+test("canvasHud.computeHudTransform & clientToLogical map logical 1280x576", () => {
+  const tf = computeHudTransform(1440, 900, false);
+  assert(tf.scale > 0, "scale > 0");
+  const mockCanvas = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1440, height: 900 }),
+  };
+  const centerClientX = tf.offsetX + (VIEWPORT_WIDTH / 2) * tf.scale;
+  const centerClientY = tf.offsetY + (VIEWPORT_HEIGHT / 2) * tf.scale;
+  const pt = clientToLogical(mockCanvas, centerClientX, centerClientY, false);
+  approx(pt.x, VIEWPORT_WIDTH / 2);
+  approx(pt.y, VIEWPORT_HEIGHT / 2);
 });
 
-test("geom.frameToCanvas round-trips accurately after resize", () => {
-  const c = frameToCanvas(960, 540, 800, 450, 1920, 1080);
-  approx(c.x, 400);
-  approx(c.y, 225);
+test("flightEngine.createInitialSimState & stepSimulator step cleanly", () => {
+  const s = createInitialSimState();
+  assert(s.active === false, "initial active=false");
+  s.active = true;
+  const params = {
+    mode: "FOLLOW",
+    profile: "BALANCED",
+    followDistanceScale: 1.0,
+    maxSpeedPct: PROFILE_PRESETS.BALANCED.maxSpeedPct,
+    orbitDir: 1,
+    orbitSpeed: 0.15,
+    noiseDeadband: 0.035,
+    circleDistDeadzone: 0.08,
+    minStick: 0.15,
+    circleYawFfGain: 0.32,
+  };
+  const keys = new Set();
+  stepSimulator(s, params, keys, 1 / 60, false);
+  assert(Number.isFinite(s.sticks.rightX) && Number.isFinite(s.sticks.leftY), "finite sticks");
 });
 
-test("geom.clampRadius and isRingOutOfBounds", () => {
-  assert(clampRadius(9, 10, 500) === 10, "min clamp");
-  assert(clampRadius(600, 10, 500) === 500, "max clamp");
-  assert(isRingOutOfBounds([20, 20], 50, 1280, 720) === true, "oob left/top");
-  assert(isRingOutOfBounds([200, 200], 50, 1280, 720) === false, "in bounds");
+test("flightEngine.triggerEmergencyStop zeros sticks and halts tracking", () => {
+  const s = createInitialSimState();
+  s.active = true;
+  s.sticks.leftX = 0.5;
+  s.sticks.rightY = -0.4;
+  triggerEmergencyStop(s, performance.now());
+  assert(s.active === false, "active=false after estop");
+  assert(s.emergencyUntilMs > 0, "emergencyUntilMs set");
+  approx(s.sticks.leftX, 0);
+  approx(s.sticks.rightY, 0);
 });
 
-test("keymap.qtKeyToCode and eventToQtKeyName", () => {
-  assert(qtKeyToCode("Space") === "Space", "Space");
-  assert(qtKeyToCode("Escape") === "Escape", "Escape");
-  assert(qtKeyToCode("G") === "KeyG", "G");
-  const ok = eventToQtKeyName({ code: "KeyK", ctrlKey: false, altKey: false, metaKey: false, shiftKey: false });
-  assert(ok.ok && ok.key === "K", "valid key K");
-  const bad = eventToQtKeyName({ code: "KeyW", ctrlKey: true, altKey: false, metaKey: false, shiftKey: false });
-  assert(!bad.ok && bad.reason.length > 0, "reject Ctrl+W");
+test("wsClient.GcsWsClient resolves relative /ws URL", () => {
+  const client = new GcsWsClient({});
+  const resolved = client._resolveWsUrl("/ws");
+  assert(resolved.endsWith("/ws"), `Expected /ws suffix, got ${resolved}`);
+  assert(resolved.startsWith("ws://") || resolved.startsWith("wss://"), "ws protocol");
 });
 
-test("keyboard handler: Escape always works; Space/G/R ignore repeat & text/number inputs", () => {
-  let estop = 0;
-  let toggle = 0;
-  let bm = 0;
-  let rth = 0;
-  const handler = createKeyHandler(
-    () => ({ emergency_stop: "Escape", toggle_tracking: "Space", blackbox_bookmark: "G", rth_toggle: "R", capturingKey: false }),
-    {
-      onEmergencyStop: () => { estop += 1; },
-      onToggleTracking: () => { toggle += 1; },
-      onBlackboxBookmark: () => { bm += 1; },
-      onToggleRth: () => { rth += 1; },
-    }
-  );
-  const numInp = document.getElementById("dummyNumInput");
-  const btn = document.getElementById("dummyBtn");
-
-  // Escape inside number input still triggers estop
-  handler({ code: "Escape", target: numInp, repeat: false, preventDefault() {}, stopPropagation() {} });
-  assert(estop === 1, "Escape in input");
-
-  // Space & R inside number input are ignored
-  handler({ code: "Space", target: numInp, repeat: false, preventDefault() {}, stopPropagation() {} });
-  handler({ code: "KeyR", target: numInp, repeat: false, preventDefault() {}, stopPropagation() {} });
-  assert(toggle === 0 && rth === 0, "Space/R ignored in number input");
-
-  // Space on button triggers toggle, repeat ignored
-  handler({ code: "Space", target: btn, repeat: false, preventDefault() {}, stopPropagation() {} });
-  handler({ code: "Space", target: btn, repeat: true, preventDefault() {}, stopPropagation() {} });
-  assert(toggle === 1, "Space once, repeat ignored");
-
-  // G on button triggers bookmark
-  handler({ code: "KeyG", target: btn, repeat: false, preventDefault() {}, stopPropagation() {} });
-  assert(bm === 1, "G bookmark");
-
-  // R on button triggers RTH toggle once, repeat ignored
-  handler({ code: "KeyR", target: btn, repeat: false, preventDefault() {}, stopPropagation() {} });
-  handler({ code: "KeyR", target: btn, repeat: true, preventDefault() {}, stopPropagation() {} });
-  assert(rth === 1, "R toggle RTH once, repeat ignored");
+test("blackbox.BlackboxBuffer & generateTelemetryCsv format rows", () => {
+  const buf = new BlackboxBuffer();
+  buf.push({ tMs: 100, mode: "FOLLOW", active: true, targetLocked: true, errX: 0.01, errY: 0.0, errDist: 0.0, leftX: 0, leftY: 0, rightX: 0, rightY: 0 });
+  const csv = generateTelemetryCsv(buf.getAll());
+  assert(csv.includes("FOLLOW") && csv.split("\n").length >= 2, "CSV has header and row");
 });
 
 const listEl = document.getElementById("selftestList");

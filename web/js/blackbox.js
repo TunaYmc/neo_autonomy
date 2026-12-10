@@ -1,0 +1,317 @@
+// ============================================================================
+// DJI Neo Autonomy — Blackbox Circular Telemetry Buffer & Forensic Reports
+// ============================================================================
+
+export const MAX_BLACKBOX_FRAMES = 7200;
+
+export class BlackboxBuffer {
+  constructor() {
+    /** @type {Array<Record<string, any>>} */
+    this.frames = [];
+  }
+
+  push(frame) {
+    if (this.frames.length >= MAX_BLACKBOX_FRAMES) {
+      this.frames.shift();
+    }
+    this.frames.push(frame);
+  }
+
+  getFrames() {
+    return this.frames;
+  }
+
+  clear() {
+    this.frames = [];
+  }
+
+  addBookmarkToLatest(note = 'Kullanıcı İşareti') {
+    if (this.frames.length === 0) return null;
+    const latest = this.frames[this.frames.length - 1];
+    latest.bookmark = true;
+    latest.bookmark_note = note;
+    return latest;
+  }
+}
+
+export function summarizeBlackbox(frames) {
+  if (!frames || frames.length === 0) {
+    return {
+      totalFrames: 0,
+      totalDurationSec: 0,
+      avgCmdJerk: 0,
+      maxCmdJerk: 0,
+      avgCenteringDevPct: 0,
+      kalmanCoastFrames: 0,
+      lostFrames: 0,
+      bookmarks: [],
+    };
+  }
+
+  const startMs = frames[0].timestamp_ms;
+  const endMs = frames[frames.length - 1].timestamp_ms;
+  const totalDurationSec = Math.max(0, (endMs - startMs) / 1000);
+
+  let sumJerk = 0;
+  let maxJerk = 0;
+  let sumAbsErrX = 0;
+  let activeTrackingFrames = 0;
+  let kalmanCoastFrames = 0;
+  let lostFrames = 0;
+  const bookmarks = [];
+
+  for (const f of frames) {
+    sumJerk += f.cmd_jerk;
+    if (f.cmd_jerk > maxJerk) maxJerk = f.cmd_jerk;
+
+    if (f.track_state === 'LOCKED' || f.track_state === 'KALMAN_COAST') {
+      sumAbsErrX += Math.abs(f.err_x);
+      activeTrackingFrames++;
+    }
+    if (f.track_state === 'KALMAN_COAST') kalmanCoastFrames++;
+    if (f.track_state === 'LOST') lostFrames++;
+
+    if (f.bookmark) {
+      bookmarks.push({
+        timestamp_ms: f.timestamp_ms,
+        relSec: Number(((f.timestamp_ms - startMs) / 1000).toFixed(2)),
+        note: f.bookmark_note || 'Kullanıcı İşareti',
+        track_state: f.track_state,
+        flight_mode: f.flight_mode,
+      });
+    }
+  }
+
+  return {
+    totalFrames: frames.length,
+    totalDurationSec,
+    avgCmdJerk: sumJerk / frames.length,
+    maxCmdJerk: maxJerk,
+    avgCenteringDevPct: activeTrackingFrames > 0 ? (sumAbsErrX / activeTrackingFrames) * 100 : 0,
+    kalmanCoastFrames,
+    lostFrames,
+    bookmarks,
+  };
+}
+
+export function generateTelemetryCsv(frames) {
+  const headers = [
+    'timestamp_ms',
+    'dt_ms',
+    'flight_mode',
+    'track_state',
+    'err_x',
+    'err_dist',
+    'post_slew_yaw',
+    'post_slew_pitch',
+    'post_slew_roll',
+    'cmd_jerk',
+    'adb_left_x',
+    'adb_left_y',
+    'adb_right_x',
+    'adb_right_y',
+    'bookmark',
+  ];
+
+  const rows = frames.map((f) =>
+    [
+      Math.round(f.timestamp_ms),
+      f.dt_ms.toFixed(2),
+      f.flight_mode,
+      f.track_state,
+      f.err_x.toFixed(5),
+      f.err_dist.toFixed(5),
+      f.post_slew_yaw.toFixed(4),
+      f.post_slew_pitch.toFixed(4),
+      f.post_slew_roll.toFixed(4),
+      f.cmd_jerk.toFixed(4),
+      Math.round(f.adb_left_x),
+      Math.round(f.adb_left_y),
+      Math.round(f.adb_right_x),
+      Math.round(f.adb_right_y),
+      f.bookmark ? 1 : 0,
+    ].join(','),
+  );
+
+  return [headers.join(','), ...rows].join('\n');
+}
+
+export function generateFlightReportMarkdown(frames) {
+  const summary = summarizeBlackbox(frames);
+  const nowIso = new Date().toISOString();
+
+  const jerkHealth =
+    summary.avgCmdJerk < 0.25
+      ? 'NOMİNAL (< 0.25 — Slew-rate limitleyici akıcı)'
+      : 'YÜKSEK (>= 0.25 — Agresif manevra veya ani yön değişimi)';
+
+  const centeringHealth =
+    summary.avgCenteringDevPct < 8
+      ? 'MÜKEMMEL (< %8 merkez sapma)'
+      : summary.avgCenteringDevPct < 16
+        ? 'KABUL EDİLEBİLİR (%8–%16 sapma)'
+        : 'SAPMA YÜKSEK (> %16 — PD kazancı veya hız profili gözden geçirilmeli)';
+
+  const bookmarkLines =
+    summary.bookmarks.length > 0
+      ? summary.bookmarks
+          .map(
+            (b, idx) =>
+              `- **#${idx + 1}** \`+${b.relSec.toFixed(2)}s\` | Mod: \`${b.flight_mode}\` | Durum: \`${b.track_state}\` — ${b.note}`,
+          )
+          .join('\n')
+      : '- Kayıtlı kullanıcı işareti bulunmuyor.';
+
+  return `# Uçuş Adli Raporu — DJI Neo Autonomy
+
+- **Rapor Oluşturma Zamanı:** ${nowIso}
+- **Toplam Kayıtlı Kare:** ${summary.totalFrames}
+- **Toplam Uçuş / Simülasyon Süresi:** ${summary.totalDurationSec.toFixed(2)} sn
+
+## 1. Yönetici Özeti
+
+| Metrik | Değer | Değerlendirme |
+| :--- | :--- | :--- |
+| Ortalama Komut Sarsıntısı (\`cmd_jerk\`) | \`${summary.avgCmdJerk.toFixed(4)}\` (Maks: \`${summary.maxCmdJerk.toFixed(4)}\`) | ${jerkHealth} |
+| Ortalama Merkezleme / Yörünge Sapması | \`%${summary.avgCenteringDevPct.toFixed(2)}\` | ${centeringHealth} |
+| \`KALMAN_COAST\` Kare Sayısı | \`${summary.kalmanCoastFrames}\` | Engel arkası kestirim süresi |
+| \`LOST\` Kare Sayısı | \`${summary.lostFrames}\` | Hedef kaybı yaşanan kareler |
+
+## 2. İşaretli Zaman Damgaları (Kara Kutu İşaretleri)
+
+${bookmarkLines}
+
+## 3. Kontrol Döngüsü ve Kararlılık Notları
+
+- Asimetrik slew-rate sınırlayıcı, sıfır geçişlerinde 3x hızlı sönümleme ile faz gecikmeli salınımı engeller.
+- \`0.035\` giriş gürültü ölü bandı ve \`0.15\` yumuşak ölü bölge telafisi ile Throttle/Pitch titremesi bastırılmıştır.
+`;
+}
+
+export function downsampleFrames(frames, maxPts = 240) {
+  if (!frames || frames.length <= maxPts) return frames || [];
+  const step = frames.length / maxPts;
+  const sampled = [];
+  for (let i = 0; i < maxPts; i++) {
+    sampled.push(frames[Math.min(frames.length - 1, Math.floor(i * step))]);
+  }
+  return sampled;
+}
+
+export function renderTelemetrySvgChart(container, frames, hoverReadoutEl) {
+  container.innerHTML = '';
+  if (frames.length < 2) {
+    container.innerHTML =
+      '<div class="empty-chart-hint">Grafik için yeterli telemetri karesi birikmesi bekleniyor...</div>';
+    if (hoverReadoutEl) hoverReadoutEl.textContent = '';
+    return;
+  }
+
+  const sampled = downsampleFrames(frames, 240);
+  const width = 860;
+  const height = 210;
+  const padL = 40;
+  const padR = 14;
+  const padT = 12;
+  const padB = 22;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const startMs = sampled[0].timestamp_ms;
+
+  const toX = (i) => padL + (i / Math.max(1, sampled.length - 1)) * plotW;
+  const toY = (v) => padT + ((1 - Math.max(-1, Math.min(1, v))) / 2) * plotH;
+
+  const pathFor = (fn) =>
+    sampled
+      .map((f, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(fn(f)).toFixed(1)}`)
+      .join(' ');
+
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.style.width = '100%';
+  svg.style.height = '210px';
+  svg.style.display = 'block';
+
+  [-1, -0.5, 0, 0.5, 1].forEach((tick) => {
+    const y = toY(tick);
+    const line = document.createElementNS(ns, 'line');
+    line.setAttribute('x1', String(padL));
+    line.setAttribute('y1', String(y));
+    line.setAttribute('x2', String(width - padR));
+    line.setAttribute('y2', String(y));
+    line.setAttribute('stroke', tick === 0 ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.08)');
+    if (tick !== 0) line.setAttribute('stroke-dasharray', '4 4');
+    svg.appendChild(line);
+
+    const text = document.createElementNS(ns, 'text');
+    text.setAttribute('x', String(padL - 6));
+    text.setAttribute('y', String(y + 4));
+    text.setAttribute('text-anchor', 'end');
+    text.setAttribute('fill', 'rgba(235,235,245,0.55)');
+    text.setAttribute('font-size', '10');
+    text.setAttribute('font-family', 'ui-monospace, monospace');
+    text.textContent = tick.toFixed(1);
+    svg.appendChild(text);
+  });
+
+  const series = [
+    { fn: (f) => f.err_x, color: '#5AC8FA' },
+    { fn: (f) => f.post_slew_yaw, color: '#30D158' },
+    { fn: (f) => f.post_slew_roll, color: '#0A84FF' },
+    { fn: (f) => f.post_slew_pitch, color: '#FFD60A' },
+  ];
+
+  for (const s of series) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', pathFor(s.fn));
+    p.setAttribute('fill', 'none');
+    p.setAttribute('stroke', s.color);
+    p.setAttribute('stroke-width', '1.8');
+    svg.appendChild(p);
+  }
+
+  sampled.forEach((f, i) => {
+    if (f.bookmark) {
+      const bmLine = document.createElementNS(ns, 'line');
+      bmLine.setAttribute('x1', String(toX(i)));
+      bmLine.setAttribute('y1', String(padT));
+      bmLine.setAttribute('x2', String(toX(i)));
+      bmLine.setAttribute('y2', String(height - padB));
+      bmLine.setAttribute('stroke', '#BF5AF2');
+      bmLine.setAttribute('stroke-width', '1.5');
+      bmLine.setAttribute('stroke-dasharray', '3 3');
+      svg.appendChild(bmLine);
+    }
+  });
+
+  const cursor = document.createElementNS(ns, 'line');
+  cursor.setAttribute('y1', String(padT));
+  cursor.setAttribute('y2', String(height - padB));
+  cursor.setAttribute('stroke', 'rgba(255,255,255,0.55)');
+  cursor.setAttribute('stroke-width', '1');
+  cursor.style.display = 'none';
+  svg.appendChild(cursor);
+
+  svg.addEventListener('mousemove', (e) => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / rect.width) * width - padL;
+    const norm = Math.max(0, Math.min(1, relX / plotW));
+    const idx = Math.round(norm * (sampled.length - 1));
+    const f = sampled[idx];
+    cursor.setAttribute('x1', String(toX(idx)));
+    cursor.setAttribute('x2', String(toX(idx)));
+    cursor.style.display = 'block';
+    if (hoverReadoutEl && f) {
+      const relSec = ((f.timestamp_ms - startMs) / 1000).toFixed(2);
+      hoverReadoutEl.textContent = `t: +${relSec}s · err_x: ${f.err_x.toFixed(3)} · Yaw: ${f.post_slew_yaw.toFixed(3)} · Roll: ${f.post_slew_roll.toFixed(3)} · Pitch: ${f.post_slew_pitch.toFixed(3)} · ${f.track_state}`;
+    }
+  });
+
+  svg.addEventListener('mouseleave', () => {
+    cursor.style.display = 'none';
+    if (hoverReadoutEl) hoverReadoutEl.textContent = '';
+  });
+
+  container.appendChild(svg);
+}

@@ -1,0 +1,166 @@
+// ============================================================================
+// DJI Neo Autonomy — WebSocket 30 Hz Client (neo_autonomy server/app.py sync)
+// ============================================================================
+
+const EXPECTED_SCHEMA_VERSION = 1;
+
+export class GcsWsClient {
+  constructor(handlers) {
+    this.handlers = handlers;
+    this.ws = null;
+    this.url = "/ws";
+    this.manualDisconnect = false;
+    this.reconnectTimer = null;
+    this.pingTimer = null;
+    this.cmdSeq = 1;
+    this.pingSeq = 1;
+    this.pingSentAt = new Map();
+    this.pendingAcks = new Map();
+    this.retryMs = 250;
+  }
+
+  _resolveWsUrl(rawUrl) {
+    const u = (rawUrl || "/ws").trim();
+    if (u.startsWith("ws://") || u.startsWith("wss://")) return u;
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const path = u.startsWith("/") ? u : `/${u}`;
+    return `${proto}//${location.host}${path}`;
+  }
+
+  connect(url = "/ws") {
+    this.disconnect(false);
+    this.url = url;
+    this.manualDisconnect = false;
+    this.handlers.onStatusChange("connecting");
+
+    const finalUrl = this._resolveWsUrl(url);
+    try {
+      const ws = new WebSocket(finalUrl);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        this.retryMs = 250;
+        this.handlers.onStatusChange("connected");
+        clearInterval(this.pingTimer);
+        this.pingTimer = window.setInterval(() => this._sendPing(), 500);
+        this._sendPing();
+      };
+
+      ws.onmessage = (event) => {
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (msg.type === "server_shutdown" || msg.t === "server_shutdown") {
+          this.manualDisconnect = true;
+          clearInterval(this.pingTimer);
+          clearTimeout(this.reconnectTimer);
+          this.handlers.onRemoteShutdown(msg.reason || "Sunucu kapatıldı");
+          try { ws.close(1000, "server_shutdown"); } catch {}
+          return;
+        }
+        if (msg.schema_version && msg.schema_version !== EXPECTED_SCHEMA_VERSION) {
+          if (this.handlers.onVersionMismatch) {
+            this.handlers.onVersionMismatch(msg.schema_version);
+          }
+          return;
+        }
+        if (msg.t === "pong") {
+          const sent = this.pingSentAt.get(msg.n);
+          if (sent !== undefined) {
+            this.pingSentAt.delete(msg.n);
+            if (this.handlers.onRtt) {
+              this.handlers.onRtt(Math.max(0, performance.now() - sent));
+            }
+          }
+          return;
+        }
+        if (msg.t === "state") {
+          this.handlers.onTelemetry(msg.d);
+        } else if (msg.t === "event") {
+          if (this.handlers.onEvent) {
+            this.handlers.onEvent(msg.kind, msg.d);
+          }
+        } else if (msg.t === "ack") {
+          const cb = this.pendingAcks.get(msg.id);
+          if (cb) {
+            this.pendingAcks.delete(msg.id);
+            cb(msg);
+          }
+          if (this.handlers.onAck) {
+            this.handlers.onAck(msg);
+          }
+        }
+      };
+
+      ws.onerror = () => {};
+
+      ws.onclose = () => {
+        clearInterval(this.pingTimer);
+        this.pingSentAt.clear();
+        for (const cb of this.pendingAcks.values()) {
+          cb({ ok: false, reason: "disconnected", d: {} });
+        }
+        this.pendingAcks.clear();
+        this.ws = null;
+        if (this.manualDisconnect) {
+          this.handlers.onStatusChange("disconnected");
+          return;
+        }
+        this.handlers.onUnexpectedDrop();
+        this.handlers.onStatusChange("reconnecting");
+        this.reconnectTimer = window.setTimeout(() => {
+          if (!this.manualDisconnect) {
+            this.retryMs = Math.min(3000, this.retryMs * 2);
+            this.connect(this.url);
+          }
+        }, this.retryMs);
+      };
+    } catch {
+      this.handlers.onStatusChange("disconnected");
+    }
+  }
+
+  _sendPing() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const n = this.pingSeq++;
+      this.pingSentAt.set(n, performance.now());
+      if (this.pingSentAt.size > 32) {
+        const oldest = this.pingSentAt.keys().next().value;
+        this.pingSentAt.delete(oldest);
+      }
+      this.ws.send(JSON.stringify({ t: "ping", n }));
+    }
+  }
+
+  sendCommand(name, args = {}, cb = null) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const id = this.cmdSeq++;
+      if (typeof cb === "function") {
+        this.pendingAcks.set(id, cb);
+      }
+      this.ws.send(JSON.stringify({ t: "cmd", id, name, args }));
+      return true;
+    }
+    if (typeof cb === "function") cb({ ok: false, reason: "offline", d: {} });
+    return false;
+  }
+
+  disconnect(isManual = true) {
+    this.manualDisconnect = isManual;
+    clearInterval(this.pingTimer);
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.ws) {
+      try {
+        this.ws.close(1000, isManual ? "client_close" : "reconnect");
+      } catch {}
+      this.ws = null;
+    }
+    if (isManual) {
+      this.handlers.onStatusChange("disconnected");
+    }
+  }
+}

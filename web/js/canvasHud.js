@@ -1,0 +1,692 @@
+// ============================================================================
+// DJI Neo Autonomy — 2D Canvas HUD (iPhone Focus Brackets + Liquid Glass Sticks)
+// ============================================================================
+
+import { VIEWPORT_HEIGHT, VIEWPORT_WIDTH } from './flightEngine.js';
+
+/**
+ * Computes responsive transform mapping logical 1280x576 HUD coordinates
+ * cleanly onto the full-bleed 100vw x 100vh canvas without clipping.
+ */
+export function computeHudTransform(cssW, cssH, inspectorOpen) {
+  const safeRightMargin = inspectorOpen && cssW >= 1100 ? 372 : 16;
+  const safeLeftMargin = 16;
+  const safeTopMargin = cssW <= 640 ? 104 : 78;
+  const safeBottomMargin = cssW <= 640 ? 72 : 64;
+
+  const availW = Math.max(240, cssW - safeLeftMargin - safeRightMargin);
+  const availH = Math.max(180, cssH - safeTopMargin - safeBottomMargin);
+
+  const scale = Math.min(availW / VIEWPORT_WIDTH, availH / VIEWPORT_HEIGHT);
+  const drawW = VIEWPORT_WIDTH * scale;
+  const drawH = VIEWPORT_HEIGHT * scale;
+
+  const offsetX = safeLeftMargin + (availW - drawW) / 2;
+  const offsetY = safeTopMargin + (availH - drawH) / 2;
+
+  return { scale, offsetX, offsetY };
+}
+
+export function clientToLogical(canvas, clientX, clientY, inspectorOpen) {
+  const rect = canvas.getBoundingClientRect();
+  const cssX = clientX - rect.left;
+  const cssY = clientY - rect.top;
+  const { scale, offsetX, offsetY } = computeHudTransform(rect.width, rect.height, inspectorOpen);
+  return {
+    x: (cssX - offsetX) / scale,
+    y: (cssY - offsetY) / scale,
+  };
+}
+
+export function renderHudCanvas(canvas, ctx, frameState) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = window.innerWidth;
+  const cssH = window.innerHeight;
+
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  // 1. Edge-to-Edge Video / Simulated Background Layer
+  const { scale, offsetX, offsetY } = computeHudTransform(cssW, cssH, frameState.inspectorOpen);
+
+  let hasLiveVideo = false;
+  if (frameState.operatingMode === 'live_ws') {
+    const activeImg = frameState.mjpegReady
+      ? frameState.mjpegImg
+      : frameState.liveImg;
+
+    if (activeImg && activeImg.naturalWidth > 0) {
+      hasLiveVideo = true;
+      ctx.fillStyle = '#05070B';
+      ctx.fillRect(0, 0, cssW, cssH);
+      ctx.drawImage(activeImg, offsetX, offsetY, VIEWPORT_WIDTH * scale, VIEWPORT_HEIGHT * scale);
+    } else {
+      const stageCenterX = offsetX + (VIEWPORT_WIDTH * scale) / 2;
+      const stageCenterY = offsetY + (VIEWPORT_HEIGHT * scale) * 0.42;
+      drawLiveWaitingBackdrop(ctx, cssW, cssH, stageCenterX, stageCenterY);
+    }
+  } else {
+    drawFullBleedSimBackground(ctx, cssW, cssH, frameState.simState);
+  }
+
+  // 2. Logical 1280x576 HUD Layer (Targets, Focus Brackets, Reticle, Joysticks)
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  ctx.scale(scale, scale);
+
+  if (frameState.operatingMode === 'simulator') {
+    drawSimulatedPerson(ctx, frameState.simState, frameState.allowedClasses);
+    if (frameState.simState.occlusionRemainingSec > 0) {
+      drawOcclusionObstacle(ctx, frameState.simState.occlusionObstacleX);
+    }
+  }
+
+  if (frameState.operatingMode === 'simulator' || hasLiveVideo) {
+    drawAppleCenterReticle(
+      ctx,
+      frameState.operatingMode === 'simulator' ? frameState.simState.dronePitchDeg : 0,
+      frameState.operatingMode === 'simulator' ? frameState.simState.droneRollDeg : 0,
+    );
+  }
+
+  const rawBox = frameState.operatingMode === 'simulator'
+    ? frameState.simState.rawBbox
+    : frameState.liveBbox;
+  const emaBox = frameState.operatingMode === 'simulator'
+    ? frameState.simState.emaBbox
+    : frameState.liveEmaBbox;
+  const kalmanBox = frameState.operatingMode === 'simulator'
+    ? frameState.simState.kalmanPredBbox
+    : frameState.liveKalmanPred;
+
+  const tState = frameState.trackState;
+
+  if (frameState.operatingMode === 'live_ws' && Array.isArray(frameState.liveDetections)) {
+    for (const det of frameState.liveDetections) {
+      if (det.track_id === frameState.liveLockedId) continue;
+      drawFocusBrackets(
+        ctx,
+        det.box,
+        'rgba(245, 245, 247, 0.72)',
+        `${det.label || 'Hedef'} ${(det.conf ?? 0.85).toFixed(2)}`,
+        true,
+      );
+    }
+    if (frameState.livePilotCandidateBbox) {
+      drawFocusBrackets(ctx, frameState.livePilotCandidateBbox, '#30D158', 'PİLOT ADAYI', true);
+    }
+  }
+
+  if (tState === 'IDLE' && rawBox) {
+    drawFocusBrackets(
+      ctx,
+      rawBox,
+      'rgba(245, 245, 247, 0.85)',
+      `${rawBox.label || 'İnsan'} ${(rawBox.conf ?? 0.92).toFixed(2)} · Kilitle`,
+      true,
+    );
+  } else if (tState === 'LOCKED' && (emaBox || rawBox)) {
+    const box = emaBox || rawBox;
+    const conf = (box.conf ?? 0.92).toFixed(2);
+    const hsv = (box.hsvScore ?? 0.98).toFixed(2);
+    drawFocusBrackets(
+      ctx,
+      box,
+      '#30D158',
+      `${box.label || 'İnsan'} ${conf} · HSV ${hsv}`,
+      false,
+    );
+    drawErrorVector(ctx, box, frameState.errX, frameState.errDist, '#30D158');
+  } else if (tState === 'KALMAN_COAST' && kalmanBox) {
+    drawFocusBrackets(ctx, kalmanBox, '#FFD60A', 'KALMAN TAHMİNİ', true);
+    drawErrorVector(ctx, kalmanBox, frameState.errX, frameState.errDist, '#FFD60A');
+    if (frameState.operatingMode === 'simulator') {
+      drawVelocityArrow(ctx, kalmanBox, frameState.simState.kalmanVx, frameState.simState.kalmanVy);
+    }
+  } else if (tState === 'LOST') {
+    drawLostBanner(ctx);
+  }
+
+  // Dual Liquid Glass Virtual Joysticks
+  drawLiquidStick(
+    ctx,
+    frameState.calibration.left.centerX,
+    frameState.calibration.left.centerY,
+    frameState.calibration.left.radius,
+    frameState.leftStick,
+    '#30D158',
+    'Sol · Yaw / Gaz',
+    ['↑', '↓', '↺', '↻'],
+    frameState.calibrationPickMode === 'left',
+  );
+
+  drawLiquidStick(
+    ctx,
+    frameState.calibration.right.centerX,
+    frameState.calibration.right.centerY,
+    frameState.calibration.right.radius,
+    frameState.rightStick,
+    '#0A84FF',
+    'Sağ · Roll / Pitch',
+    ['▲', '▼', '◀', '▶'],
+    frameState.calibrationPickMode === 'right',
+  );
+
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawCoverImage(ctx, img, w, h) {
+  const imgRatio = img.naturalWidth / img.naturalHeight;
+  const canvasRatio = w / h;
+  let drawW = w;
+  let drawH = h;
+  let dx = 0;
+  let dy = 0;
+
+  if (imgRatio > canvasRatio) {
+    drawH = h;
+    drawW = h * imgRatio;
+    dx = (w - drawW) / 2;
+  } else {
+    drawW = w;
+    drawH = w / imgRatio;
+    dy = (h - drawH) / 2;
+  }
+  ctx.drawImage(img, dx, dy, drawW, drawH);
+}
+
+function drawLiveWaitingBackdrop(ctx, w, h, centerX, centerY) {
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, '#07090E');
+  grad.addColorStop(1, '#020305');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  drawPerspectiveGrid(ctx, w, h, h * 0.44, 0);
+
+  const cx = centerX ?? w / 2;
+  const cy = centerY ?? h * 0.42;
+
+  ctx.save();
+  const cardW = Math.min(440, w - 32);
+  const cardH = 66;
+  ctx.fillStyle = 'rgba(28, 28, 30, 0.72)';
+  ctx.beginPath();
+  ctx.roundRect(cx - cardW / 2, cy - cardH / 2, cardW, cardH, 16);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(245, 245, 247, 0.9)';
+  ctx.font = '600 15px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('Canlı Video Akışı Bekleniyor', cx, cy - 11);
+
+  ctx.fillStyle = 'rgba(235, 235, 245, 0.56)';
+  ctx.font = '11px "SF Mono", ui-monospace, monospace';
+  ctx.fillText('frame_b64 veya MJPEG akışı bağlandığında burada görünür', cx, cy + 12);
+  ctx.restore();
+}
+
+function drawFullBleedSimBackground(ctx, w, h, sim) {
+  ctx.save();
+  const cx = w / 2;
+  const cy = h / 2;
+  ctx.translate(cx, cy);
+  ctx.rotate((-sim.droneRollDeg * Math.PI) / 180);
+  const horizonShift = sim.dronePitchDeg * (h / 80);
+  ctx.translate(-cx, -cy + horizonShift);
+
+  const horizonY = h * 0.42;
+
+  const skyGrad = ctx.createLinearGradient(0, -140, 0, horizonY);
+  skyGrad.addColorStop(0, '#050811');
+  skyGrad.addColorStop(0.65, '#0F1729');
+  skyGrad.addColorStop(1, '#1B273B');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(-160, -160, w + 320, horizonY + 180);
+
+  const groundGrad = ctx.createLinearGradient(0, horizonY, 0, h + 160);
+  groundGrad.addColorStop(0, '#131A24');
+  groundGrad.addColorStop(1, '#040609');
+  ctx.fillStyle = groundGrad;
+  ctx.fillRect(-160, horizonY, w + 320, h + 240);
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(-160, horizonY);
+  ctx.lineTo(w + 160, horizonY);
+  ctx.stroke();
+
+  drawPerspectiveGrid(ctx, w, h, horizonY, sim.yaw * 65);
+  ctx.restore();
+}
+
+function drawPerspectiveGrid(ctx, w, h, horizonY, lateralShift) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+  ctx.lineWidth = 1;
+  const vpX = w / 2 - lateralShift;
+
+  for (let i = -12; i <= 12; i++) {
+    ctx.beginPath();
+    ctx.moveTo(vpX + i * 28, horizonY);
+    ctx.lineTo(vpX + i * 230, h + 160);
+    ctx.stroke();
+  }
+
+  for (let r = 1; r <= 10; r++) {
+    const t = Math.pow(r / 10, 1.85);
+    const y = horizonY + t * (h - horizonY + 120);
+    ctx.beginPath();
+    ctx.moveTo(-160, y);
+    ctx.lineTo(w + 160, y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawSimulatedPerson(ctx, sim, allowedClasses) {
+  if (allowedClasses && !allowedClasses.has(sim.targetClass)) return;
+
+  const { targetX: x, targetY: y, targetScale: s } = sim;
+  const speed = Math.hypot(sim.targetVx, sim.targetVy);
+  const stride = speed > 8 ? Math.sin(sim.walkPhase * 5) * 9 * s : 0;
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+  ctx.beginPath();
+  ctx.ellipse(0, 96 * s, 32 * s, 9 * s, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#3A3A3C';
+  ctx.lineWidth = 13 * s;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-10 * s, 26 * s);
+  ctx.lineTo(-14 * s + stride, 88 * s);
+  ctx.moveTo(10 * s, 26 * s);
+  ctx.lineTo(14 * s - stride, 88 * s);
+  ctx.stroke();
+
+  ctx.fillStyle = '#0A84FF';
+  ctx.beginPath();
+  ctx.roundRect(-22 * s, -42 * s, 44 * s, 72 * s, 10 * s);
+  ctx.fill();
+
+  ctx.strokeStyle = '#409CFF';
+  ctx.lineWidth = 10 * s;
+  ctx.beginPath();
+  ctx.moveTo(-22 * s, -32 * s);
+  ctx.lineTo(-30 * s - stride * 0.6, 18 * s);
+  ctx.moveTo(22 * s, -32 * s);
+  ctx.lineTo(30 * s + stride * 0.6, 18 * s);
+  ctx.stroke();
+
+  ctx.fillStyle = '#E5C6B0';
+  ctx.beginPath();
+  ctx.arc(0, -64 * s, 17 * s, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#1C1C1E';
+  ctx.beginPath();
+  ctx.arc(0, -68 * s, 17.5 * s, Math.PI, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawOcclusionObstacle(ctx, obstacleX) {
+  ctx.save();
+  const grad = ctx.createLinearGradient(obstacleX - 65, 0, obstacleX + 65, 0);
+  grad.addColorStop(0, '#0B0D12');
+  grad.addColorStop(0.5, '#1F242E');
+  grad.addColorStop(1, '#080A0E');
+  ctx.fillStyle = grad;
+  ctx.fillRect(obstacleX - 65, 0, 130, VIEWPORT_HEIGHT);
+
+  ctx.strokeStyle = 'rgba(255, 214, 10, 0.42)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(obstacleX - 65, 1, 130, VIEWPORT_HEIGHT - 2);
+
+  ctx.fillStyle = 'rgba(255, 214, 10, 0.9)';
+  ctx.font = '600 11px "SF Mono", ui-monospace, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('ENGEL / GÖRÜŞ KESİNTİSİ', obstacleX, 34);
+  ctx.restore();
+}
+
+function drawAppleCenterReticle(ctx, pitchDeg, rollDeg) {
+  const cx = VIEWPORT_WIDTH / 2;
+  const cy = VIEWPORT_HEIGHT / 2;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // Subtle horizon attitude ticks
+  ctx.save();
+  ctx.rotate((-rollDeg * Math.PI) / 180);
+  ctx.translate(0, pitchDeg * 3.5);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(-64, 0);
+  ctx.lineTo(-28, 0);
+  ctx.moveTo(28, 0);
+  ctx.lineTo(64, 0);
+  ctx.stroke();
+  ctx.restore();
+
+  // Soft center crosshair (+)
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(-11, 0);
+  ctx.lineTo(-3.5, 0);
+  ctx.moveTo(3.5, 0);
+  ctx.lineTo(11, 0);
+  ctx.moveTo(0, -11);
+  ctx.lineTo(0, -3.5);
+  ctx.moveTo(0, 3.5);
+  ctx.lineTo(0, 11);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+/**
+ * iPhone Camera Focus-Style Corner Brackets + Frosted Glass Pill Label
+ */
+function drawFocusBrackets(ctx, box, color, label, dashed) {
+  const w = box.x2 - box.x1;
+  const h = box.y2 - box.y1;
+  const len = Math.min(22, w * 0.28, h * 0.22);
+  const r = 6;
+
+  ctx.save();
+
+  // Optional delicate dashed guide between brackets
+  if (dashed) {
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 5]);
+    ctx.strokeRect(box.x1, box.y1, w, h);
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+  }
+
+  // Crisp rounded corner brackets (no harsh full-rect outline)
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Top-left
+  ctx.beginPath();
+  ctx.moveTo(box.x1, box.y1 + len);
+  ctx.lineTo(box.x1, box.y1 + r);
+  ctx.quadraticCurveTo(box.x1, box.y1, box.x1 + r, box.y1);
+  ctx.lineTo(box.x1 + len, box.y1);
+  ctx.stroke();
+
+  // Top-right
+  ctx.beginPath();
+  ctx.moveTo(box.x2 - len, box.y1);
+  ctx.lineTo(box.x2 - r, box.y1);
+  ctx.quadraticCurveTo(box.x2, box.y1, box.x2, box.y1 + r);
+  ctx.lineTo(box.x2, box.y1 + len);
+  ctx.stroke();
+
+  // Bottom-left
+  ctx.beginPath();
+  ctx.moveTo(box.x1, box.y2 - len);
+  ctx.lineTo(box.x1, box.y2 - r);
+  ctx.quadraticCurveTo(box.x1, box.y2, box.x1 + r, box.y2);
+  ctx.lineTo(box.x1 + len, box.y2);
+  ctx.stroke();
+
+  // Bottom-right
+  ctx.beginPath();
+  ctx.moveTo(box.x2 - len, box.y2);
+  ctx.lineTo(box.x2 - r, box.y2);
+  ctx.quadraticCurveTo(box.x2, box.y2, box.x2, box.y2 - r);
+  ctx.lineTo(box.x2, box.y2 - len);
+  ctx.stroke();
+
+  // Frosted Glass Pill Label above bracket
+  ctx.font = '600 11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  const textW = ctx.measureText(label).width;
+  const pillW = textW + 18;
+  const pillH = 22;
+  const pillX = box.x1 + w / 2 - pillW / 2;
+  const pillY = Math.max(6, box.y1 - 30);
+
+  ctx.fillStyle = 'rgba(28, 28, 30, 0.78)';
+  ctx.beginPath();
+  ctx.roundRect(pillX, pillY, pillW, pillH, 999);
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = color;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+
+  ctx.restore();
+}
+
+function drawErrorVector(ctx, box, errX, errDist, color) {
+  const cx = VIEWPORT_WIDTH / 2;
+  const cy = VIEWPORT_HEIGHT / 2;
+  const tx = (box.x1 + box.x2) / 2;
+  const ty = (box.y1 + box.y2) / 2;
+
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.globalAlpha = 0.75;
+  ctx.lineWidth = 1.4;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(tx, ty);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(tx, ty, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  const label = `ex ${errX.toFixed(2)} · ed ${errDist.toFixed(2)}`;
+  ctx.font = '10px "SF Mono", ui-monospace, monospace';
+  const w = ctx.measureText(label).width + 14;
+  const badgeX = tx;
+  const badgeY = Math.min(VIEWPORT_HEIGHT - 14, box.y2 + 15);
+
+  ctx.fillStyle = 'rgba(28, 28, 30, 0.78)';
+  ctx.beginPath();
+  ctx.roundRect(badgeX - w / 2, badgeY - 9, w, 18, 999);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = '#F5F5F7';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, badgeX, badgeY + 0.5);
+  ctx.restore();
+}
+
+function drawVelocityArrow(ctx, box, vx, vy) {
+  const tx = (box.x1 + box.x2) / 2;
+  const ty = (box.y1 + box.y2) / 2;
+  const dx = Math.max(-90, Math.min(90, vx * 0.35));
+  const dy = Math.max(-90, Math.min(90, vy * 0.35));
+  if (Math.hypot(dx, dy) < 4) return;
+
+  ctx.save();
+  ctx.strokeStyle = '#FFD60A';
+  ctx.fillStyle = '#FFD60A';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(tx, ty);
+  ctx.lineTo(tx + dx, ty + dy);
+  ctx.stroke();
+
+  const angle = Math.atan2(dy, dx);
+  ctx.beginPath();
+  ctx.moveTo(tx + dx, ty + dy);
+  ctx.lineTo(tx + dx - 9 * Math.cos(angle - 0.45), ty + dy - 9 * Math.sin(angle - 0.45));
+  ctx.lineTo(tx + dx - 9 * Math.cos(angle + 0.45), ty + dy - 9 * Math.sin(angle + 0.45));
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawLostBanner(ctx) {
+  ctx.save();
+  const w = 260;
+  const h = 32;
+  const x = VIEWPORT_WIDTH / 2 - w / 2;
+  const y = 32;
+  ctx.fillStyle = 'rgba(255, 69, 58, 0.22)';
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 999);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 69, 58, 0.65)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = '#FF6961';
+  ctx.font = '600 12px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('HEDEF KAYIP — ARAMA BEKLENİYOR', VIEWPORT_WIDTH / 2, y + h / 2);
+  ctx.restore();
+}
+
+function drawLiquidStick(
+  ctx,
+  cx,
+  cy,
+  radius,
+  stick,
+  accentColor,
+  title,
+  arrows,
+  isPicking,
+) {
+  ctx.save();
+
+  // Translucent Liquid Glass circle
+  ctx.fillStyle = 'rgba(28, 28, 30, 0.56)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = isPicking ? '#FFD60A' : 'rgba(255, 255, 255, 0.16)';
+  ctx.lineWidth = isPicking ? 2.5 : 1.25;
+  ctx.stroke();
+
+  // Subtle accent rim
+  ctx.strokeStyle = isPicking ? '#FFD60A' : accentColor;
+  ctx.globalAlpha = 0.65;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius - 2, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Inner 15% deadzone ring
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius * 0.15, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Crosshair axes
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+  ctx.beginPath();
+  ctx.moveTo(cx - radius + 12, cy);
+  ctx.lineTo(cx + radius - 12, cy);
+  ctx.moveTo(cx, cy - radius + 12);
+  ctx.lineTo(cx, cy + radius - 12);
+  ctx.stroke();
+
+  // Directional glyphs
+  ctx.fillStyle = 'rgba(235, 235, 245, 0.55)';
+  ctx.font = '600 12px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(arrows[0], cx, cy - radius + 14);
+  ctx.fillText(arrows[1], cx, cy + radius - 14);
+  ctx.fillText(arrows[2], cx - radius + 14, cy);
+  ctx.fillText(arrows[3], cx + radius - 14, cy);
+
+  const thumbX = cx + stick.dx;
+  const thumbY = cy + stick.dy;
+
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(thumbX, thumbY);
+  ctx.stroke();
+
+  ctx.fillStyle = accentColor;
+  ctx.beginPath();
+  ctx.arc(thumbX, thumbY, 10, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.arc(thumbX, thumbY, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Frosted pill badge beneath stick
+  const pillW = 152;
+  const pillH = 30;
+  const pillX = cx - pillW / 2;
+  const pillY = cy + radius + 8;
+
+  ctx.fillStyle = 'rgba(28, 28, 30, 0.72)';
+  ctx.beginPath();
+  ctx.roundRect(pillX, pillY, pillW, pillH, 12);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#F5F5F7';
+  ctx.font = '600 10px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  ctx.fillText(title, cx, pillY + 12);
+
+  ctx.fillStyle = accentColor;
+  ctx.font = '10px "SF Mono", ui-monospace, monospace';
+  const dxStr = stick.dx >= 0 ? `+${stick.dx}` : `${stick.dx}`;
+  const dyStr = stick.dy >= 0 ? `+${stick.dy}` : `${stick.dy}`;
+  ctx.fillText(`dx ${dxStr} · dy ${dyStr}`, cx, pillY + 24);
+
+  ctx.restore();
+}

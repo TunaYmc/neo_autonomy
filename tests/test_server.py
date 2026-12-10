@@ -541,6 +541,63 @@ class TestWebServer(unittest.TestCase):
             srv3.should_exit = True
             th3.join(timeout=2.0)
 
+    def test_liquid_glass_ui_static_assets_and_selftest(self):
+        import uvicorn
+        from server.app import create_app
+
+        real_web_dir = Path(__file__).resolve().parent.parent / "web"
+        port = _free_port()
+        tok = generate_session_token()
+        app = create_app(_StubEngine(), port=port, session_token=tok, web_dir=real_web_dir, upload_dir=self.upload_dir)  # type: ignore[arg-type]
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        th = threading.Thread(target=srv.run, daemon=True)
+        th.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.5) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            cookie = ""
+            try:
+                opener.open(f"http://127.0.0.1:{port}/?token={tok}")
+            except urllib.error.HTTPError as err:
+                cookie = err.headers.get("Set-Cookie", "").split(";", 1)[0]
+            self.assertTrue(cookie)
+
+            selftest_js = ""
+            for path in [
+                "/",
+                "/static/css/styles.css",
+                "/static/js/main.js",
+                "/static/js/flightEngine.js",
+                "/static/js/canvasHud.js",
+                "/static/js/wsClient.js",
+                "/static/js/blackbox.js",
+                "/static/selftest.html",
+                "/static/selftest.js",
+            ]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    headers={"Cookie": cookie},
+                )
+                with urllib.request.urlopen(req, timeout=2.0) as r:
+                    self.assertEqual(r.status, 200, f"GET {path} failed: {r.status}")
+                    csp = r.headers.get("Content-Security-Policy", "")
+                    self.assertIn("default-src 'self'", csp)
+                    if path == "/static/selftest.js":
+                        selftest_js = r.read().decode("utf-8")
+
+            self.assertNotIn("./modules/", selftest_js)
+        finally:
+            srv.should_exit = True
+            th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
