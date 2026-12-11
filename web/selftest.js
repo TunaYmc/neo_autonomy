@@ -5,6 +5,8 @@ import {
   VIEWPORT_WIDTH,
   VIEWPORT_HEIGHT,
   createInitialSimState,
+  projectWorldToScreen,
+  computePDControl,
   stepSimulator,
   triggerEmergencyStop,
   PROFILE_PRESETS,
@@ -63,6 +65,34 @@ test("flightEngine.createInitialSimState & stepSimulator step cleanly", () => {
   };
   const { nextState } = stepSimulator(s, params, {}, 1 / 60, false);
   assert(Number.isFinite(nextState.pitch) && Number.isFinite(nextState.yaw), "finite sticks");
+  assert(Number.isFinite(nextState.distance3dM) && nextState.distance3dM > 0, "finite 3D distance");
+});
+
+test("flightEngine 3D FOV projection & 4-axis PD throttle", () => {
+  const behind = projectWorldToScreen({ x: 0, y: -5, z: 0.875 }, { x: 0, y: 0, z: 3.2 }, 0);
+  assert(behind.visible === false, "target behind drone is hidden");
+
+  const pd = computePDControl(0, 0, 0, 0, 0.016, {
+    isTracking: true,
+    flightMode: "Follow",
+    profile: "Dengeli",
+    maxSpeedPct: 60,
+  }, "LOCKED", 0.5, 0.5);
+  assert(pd.rawThrottle > 0.1, "errY > 0 produces positive throttle");
+});
+
+test("flightEngine simulated RTH climbs and transitions cleanly", () => {
+  const s = createInitialSimState();
+  s.dronePos = { x: 10, y: 10, z: 3.0 };
+  const { nextState } = stepSimulator(s, {
+    flightMode: "Follow",
+    profile: "Dengeli",
+    followDistanceMultiplier: 1.0,
+    maxSpeedPct: 60,
+    simRthActive: true,
+  }, new Set(), 0.02, false);
+  assert(nextState.simRthState === "ASCENDING", "RTH starts ASCENDING");
+  assert(nextState.throttle > 0, "RTH climb produces positive throttle");
 });
 
 test("flightEngine.triggerEmergencyStop zeros sticks and halts tracking", () => {

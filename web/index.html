@@ -194,9 +194,24 @@
           <span id="label-occlusion-test">Engel Arkası Testi</span>
         </button>
 
+        <select id="sim-scenario-select" class="dock-select" aria-label="Hedef Senaryosu">
+          <option value="idle">Senaryo: Durgun</option>
+          <option value="walk">Senaryo: Yürüyüş</option>
+          <option value="sprint">Senaryo: Hızlı Koşu</option>
+          <option value="zigzag">Senaryo: Ani Dönüş</option>
+          <option value="car">Senaryo: Araç Takibi</option>
+        </select>
+
+        <select id="sim-wind-select" class="dock-select" aria-label="Rüzgar Bozucusu">
+          <option value="off">Rüzgar: Kapalı</option>
+          <option value="light">Rüzgar: Hafif (3 m/s)</option>
+          <option value="strong">Rüzgar: Sert (7 m/s)</option>
+        </select>
+
         <div class="dock-metrics" aria-label="Hata Vektörü">
           <span>err_x <strong class="tabular-val" id="dock-err-x">+0.000</strong></span>
           <span>err_dist <strong class="tabular-val" id="dock-err-dist">+0.000</strong></span>
+          <span>3D <strong class="tabular-val" id="dock-dist-3d">6.9 m</strong></span>
         </div>
       </div>
 

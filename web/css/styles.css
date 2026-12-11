@@ -1480,3 +1480,21 @@ input[type="range"].apple-slider::-webkit-slider-thumb:hover {
 .bookmark-meta {
   color: rgba(235, 235, 245, 0.68);
 }
+
+.dock-select {
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(28, 28, 30, 0.72);
+  color: var(--text-primary);
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+}
+
+.dock-select:hover,
+.dock-select:focus-visible {
+  border-color: rgba(10, 132, 255, 0.65);
+}

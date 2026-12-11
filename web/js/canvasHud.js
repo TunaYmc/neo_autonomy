@@ -2,7 +2,7 @@
 // DJI Neo Autonomy — 2D Canvas HUD (iPhone Focus Brackets + Liquid Glass Sticks)
 // ============================================================================
 
-import { VIEWPORT_HEIGHT, VIEWPORT_WIDTH } from './flightEngine.js';
+import { GIMBAL_PITCH_RAD, projectWorldToScreen, VIEWPORT_HEIGHT, VIEWPORT_WIDTH } from './flightEngine.js';
 
 /**
  * Computes responsive transform mapping logical 1280x576 HUD coordinates
@@ -81,7 +81,10 @@ export function renderHudCanvas(canvas, ctx, frameState) {
   ctx.scale(scale, scale);
 
   if (frameState.operatingMode === 'simulator') {
-    drawSimulatedPerson(ctx, frameState.simState, frameState.allowedClasses);
+    drawSimulatedHomePad(ctx, frameState.simState);
+    if (frameState.simState.targetVisible !== false) {
+      drawSimulatedPerson(ctx, frameState.simState, frameState.allowedClasses);
+    }
     if (frameState.simState.occlusionRemainingSec > 0) {
       drawOcclusionObstacle(ctx, frameState.simState.occlusionObstacleX);
     }
@@ -395,12 +398,68 @@ function drawPerspectiveGrid(ctx, w, h, horizonY, cam) {
   ctx.restore();
 }
 
+function drawSimulatedHomePad(ctx, sim) {
+  if (!sim?.homePos || !sim?.dronePos) return;
+  const proj = projectWorldToScreen(
+    sim.homePos,
+    sim.dronePos,
+    sim.droneYawRad || 0,
+    GIMBAL_PITCH_RAD,
+    sim.dronePitchDeg || 0,
+    sim.droneRollDeg || 0,
+  );
+  if (!proj.visible || proj.scale <= 0) return;
+  const r = Math.max(10, 34 * proj.scale);
+  ctx.save();
+  ctx.translate(proj.x, proj.y);
+  ctx.scale(1, 0.42);
+  ctx.strokeStyle = 'rgba(255, 159, 10, 0.72)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(255, 159, 10, 0.16)';
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255, 159, 10, 0.9)';
+  ctx.font = `700 ${Math.max(10, Math.round(r * 0.95))}px -apple-system, system-ui, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('H', 0, 1);
+  ctx.restore();
+}
+
 function drawSimulatedPerson(ctx, sim, allowedClasses) {
   if (allowedClasses && !allowedClasses.has(sim.targetClass)) return;
 
   const { targetX: x, targetY: y, targetScale: s } = sim;
-  const speed = Math.hypot(sim.targetVx, sim.targetVy);
-  const stride = speed > 8 ? Math.sin(sim.walkPhase * 5) * 9 * s : 0;
+  if (s <= 0.05) return;
+  const speed = Math.hypot(sim.targetVx || 0, sim.targetVy || 0);
+
+  if (sim.targetClass === 'car') {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+    ctx.beginPath();
+    ctx.ellipse(0, 56 * s, 88 * s, 14 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#0A84FF';
+    ctx.beginPath();
+    ctx.roundRect(-78 * s, -22 * s, 156 * s, 54 * s, 14 * s);
+    ctx.fill();
+    ctx.fillStyle = '#1C1C1E';
+    ctx.beginPath();
+    ctx.roundRect(-48 * s, -52 * s, 96 * s, 34 * s, 10 * s);
+    ctx.fill();
+    ctx.fillStyle = '#0B0D12';
+    ctx.beginPath();
+    ctx.arc(-46 * s, 34 * s, 17 * s, 0, Math.PI * 2);
+    ctx.arc(46 * s, 34 * s, 17 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  const stride = speed > 0.35 ? Math.sin((sim.walkPhase || 0) * 7.5) * 9 * s : 0;
 
   ctx.save();
   ctx.translate(x, y);

@@ -41,6 +41,9 @@ const state = {
   orbitSpeedPct: 25,
   preApproachActive: false,
   autoWalk: false,
+  simScenario: 'idle',
+  simWindMode: 'off',
+  simRthActive: false,
   allowedClasses: new Set(['person', 'bicycle', 'car', 'dog']),
   calibration: {
     left: { ...DEFAULT_CALIBRATION.left },
@@ -158,6 +161,9 @@ const btnOcclusionTest = document.getElementById('btn-occlusion-test');
 const labelOcclusionTest = document.getElementById('label-occlusion-test');
 const dockErrX = document.getElementById('dock-err-x');
 const dockErrDist = document.getElementById('dock-err-dist');
+const dockDist3d = document.getElementById('dock-dist-3d');
+const simScenarioSelect = document.getElementById('sim-scenario-select');
+const simWindSelect = document.getElementById('sim-wind-select');
 
 const btnToggleTracking = document.getElementById('btn-toggle-tracking');
 const btnResetCalibration = document.getElementById('btn-reset-calibration');
@@ -658,6 +664,7 @@ function handleEmergencyStop() {
   syncTrackingButtonUi();
 
   if (state.operatingMode === 'simulator') {
+    state.simRthActive = false;
     state.simState = triggerEmergencyStop(state.simState, Date.now());
   } else {
     state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
@@ -1070,6 +1077,11 @@ document.getElementById('btn-pilot-reset')?.addEventListener('click', () => {
   sendWs('pilot_reset', {});
 });
 document.getElementById('btn-rth-start')?.addEventListener('click', () => {
+  if (state.operatingMode === 'simulator') {
+    state.simRthActive = !state.simRthActive;
+    showToast(state.simRthActive ? 'Simüle RTH başlatıldı' : 'Simüle RTH iptal edildi');
+    return;
+  }
   sendWs('toggle_rth', {});
 });
 
@@ -1100,9 +1112,27 @@ demoInput?.addEventListener('change', async () => {
 // Simulator Quick Dock
 btnAutoWalk.addEventListener('click', () => {
   state.autoWalk = !state.autoWalk;
+  state.simScenario = state.autoWalk ? 'walk' : 'idle';
+  state.simState.autoWalk = state.autoWalk;
+  state.simState.scenario = state.simScenario;
+  if (simScenarioSelect) simScenarioSelect.value = state.simScenario;
+  btnAutoWalk.setAttribute('aria-pressed', String(state.autoWalk));
+  labelAutoWalk.textContent = `Otomatik Yürüyüş: ${state.autoWalk ? 'Açık' : 'Kapalı'}`;
+});
+
+simScenarioSelect?.addEventListener('change', () => {
+  const val = simScenarioSelect.value || 'idle';
+  state.simScenario = val;
+  state.autoWalk = val !== 'idle';
+  state.simState.scenario = val;
   state.simState.autoWalk = state.autoWalk;
   btnAutoWalk.setAttribute('aria-pressed', String(state.autoWalk));
   labelAutoWalk.textContent = `Otomatik Yürüyüş: ${state.autoWalk ? 'Açık' : 'Kapalı'}`;
+});
+
+simWindSelect?.addEventListener('change', () => {
+  state.simWindMode = simWindSelect.value || 'off';
+  state.simState.windMode = state.simWindMode;
 });
 
 btnOcclusionTest.addEventListener('click', () => {
@@ -1353,9 +1383,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if ((e.key === 'r' || e.key === 'R') && !e.repeat && state.operatingMode === 'live_ws') {
+  if ((e.key === 'r' || e.key === 'R') && !e.repeat) {
     e.preventDefault();
-    sendWs('toggle_rth', {});
+    if (state.operatingMode === 'simulator') {
+      state.simRthActive = !state.simRthActive;
+      showToast(state.simRthActive ? 'Simüle RTH başlatıldı' : 'Simüle RTH iptal edildi');
+    } else {
+      sendWs('toggle_rth', {});
+    }
     return;
   }
 
@@ -1729,7 +1764,10 @@ function loop(now) {
       isTracking: state.isTracking,
       preApproachActive: state.preApproachActive,
       allowedClasses: state.allowedClasses,
-      externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || { yaw: 0, pitch: 0, roll: 0, throttle: 0 },
+      scenario: state.simScenario,
+      windMode: state.simWindMode,
+      simRthActive: state.simRthActive,
+      externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || null,
     };
 
     const { nextState, preApproachCompleted } = stepSimulator(
@@ -1741,6 +1779,10 @@ function loop(now) {
     );
     state.simState = nextState;
     if (preApproachCompleted) state.preApproachActive = false;
+    if (state.simRthActive && nextState.simRthState === 'COMPLETE') {
+      state.simRthActive = false;
+      showToast('Simüle RTH tamamlandı');
+    }
 
     const lOut = stickToPixelOffset(nextState.yaw, nextState.throttle, state.calibration.left);
     const rOut = stickToPixelOffset(nextState.roll, nextState.pitch, state.calibration.right);
@@ -1851,6 +1893,20 @@ function loop(now) {
 
     dockErrX.textContent = errX >= 0 ? `+${errX.toFixed(3)}` : errX.toFixed(3);
     dockErrDist.textContent = errDist >= 0 ? `+${errDist.toFixed(3)}` : errDist.toFixed(3);
+    if (dockDist3d && isSim) {
+      dockDist3d.textContent = `${(state.simState.distance3dM ?? 0).toFixed(1)} m`;
+    }
+    if (isSim) {
+      syncRthUi({
+        enabled: true,
+        active: state.simRthActive,
+        ready: true,
+        pilot_capture_mode: false,
+        pilot_locked: true,
+        state: state.simState.simRthState,
+        matched_corr: state.simState.simRthState === 'COMPLETE' ? 0.94 : 0,
+      });
+    }
 
     readoutLeftStick.textContent = `dx ${leftStick.dx >= 0 ? `+${leftStick.dx}` : leftStick.dx} · dy ${leftStick.dy >= 0 ? `+${leftStick.dy}` : leftStick.dy}`;
     readoutRightStick.textContent = `dx ${rightStick.dx >= 0 ? `+${rightStick.dx}` : rightStick.dx} · dy ${rightStick.dy >= 0 ? `+${rightStick.dy}` : rightStick.dy}`;
