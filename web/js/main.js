@@ -1767,7 +1767,7 @@ function loop(now) {
       scenario: state.simScenario,
       windMode: state.simWindMode,
       simRthActive: state.simRthActive,
-      externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || null,
+      externalControl: null,
     };
 
     const { nextState, preApproachCompleted } = stepSimulator(

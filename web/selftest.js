@@ -95,6 +95,26 @@ test("flightEngine simulated RTH climbs and transitions cleanly", () => {
   assert(nextState.throttle > 0, "RTH climb produces positive throttle");
 });
 
+test("flightEngine CIRCLE mode holds target smoothly near center without oscillation", () => {
+  let s = createInitialSimState();
+  s.trackState = "LOCKED";
+  const params = {
+    flightMode: "Circle",
+    profile: "Dengeli",
+    followDistanceMultiplier: 1.0,
+    maxSpeedPct: 60,
+    orbitDirection: 1,
+    orbitSpeedPct: 20,
+    isTracking: true,
+    scenario: "idle",
+  };
+  for (let i = 0; i < 180; i++) {
+    s = stepSimulator(s, params, {}, 1 / 60, false).nextState;
+  }
+  assert(Math.abs(s.errX) < 0.05, `Expected |errX| < 0.05 in CIRCLE, got ${s.errX}`);
+  assert(s.droneYawDeg > 5 && s.droneYawDeg < 355, `Expected continuous yaw rotation, got ${s.droneYawDeg}`);
+});
+
 test("flightEngine.triggerEmergencyStop zeros sticks and halts tracking", () => {
   const s = createInitialSimState();
   s.yaw = 0.5;

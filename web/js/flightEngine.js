@@ -378,27 +378,25 @@ export function computePDControl(
     };
   }
 
-  // Circle mode
+  // Circle mode: continuous smooth PD + exact 3D kinematic yaw feedforward (no bang-bang step jump)
   const orbitMag = clamp(params.orbitSpeedPct / 100, 0.05, 0.5);
-  const rawRoll = params.orbitDirection * orbitMag * clamp(speedScale / 0.55, 0.5, 1.35);
+  const rawRoll = clamp(params.orbitDirection * orbitMag * clamp(speedScale / 0.55, 0.5, 1.35), -0.65, 0.65);
 
-  const ffAttenuation =
-    Math.abs(errX) > 0.08 ? clamp(1 - (Math.abs(errX) - 0.08) * 3.0, 0.15, 1) : 1.0;
-  const yawFeedforward = -params.orbitDirection * orbitMag * CIRCLE_YAW_FF_GAIN * ffAttenuation;
+  const horizDist = Math.max(2.5, Number.isFinite(params.horizDistM) ? params.horizDistM : 6.5);
+  const kinematicYawFf = -(rawRoll * 5.2) / (horizDist * ((72 * Math.PI) / 180));
+  const smoothPdYaw = clamp(errX * 2.15 + dErrX * 0.24, -0.65, 0.65);
 
-  const pPitchCircle = errDist * 1.3;
-  const dPitchCircle = dErrDist * 0.12;
-  const pitchCircle = applySoftDeadzone(
-    clamp(pPitchCircle + dPitchCircle, -1, 1),
-    CIRCLE_DIST_DEADZONE,
-    speedScale,
-    preset.expo,
-  );
+  const pPitchCircle = errDist * 1.45;
+  const dPitchCircle = dErrDist * 0.16;
+  const pitchCircle =
+    Math.abs(errDist) < 0.012
+      ? 0
+      : clamp(pPitchCircle + dPitchCircle, -0.6, 0.6) * speedScale;
 
   return {
-    rawYaw: clamp((pdYaw + yawFeedforward) * coastDamp, -speedScale, speedScale),
+    rawYaw: clamp((smoothPdYaw + kinematicYawFf) * coastDamp, -speedScale, speedScale),
     rawPitch: pitchCircle * coastDamp,
-    rawRoll: clamp(rawRoll * coastDamp, -0.65, 0.65),
+    rawRoll: rawRoll * coastDamp,
     rawThrottle: thrCmd * coastDamp,
     preApproachSettled: false,
   };
@@ -652,7 +650,13 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
         state.prevErrX,
         state.prevErrDist,
         dtSec,
-        params,
+        {
+          ...params,
+          horizDistM: Math.hypot(
+            next.targetPos.x - next.dronePos.x,
+            next.targetPos.y - next.dronePos.y,
+          ),
+        },
         next.trackState,
         next.errY,
         state.prevErrY || 0,

@@ -81,6 +81,8 @@ export function renderHudCanvas(canvas, ctx, frameState) {
   ctx.scale(scale, scale);
 
   if (frameState.operatingMode === 'simulator') {
+    draw3DWorldGrid(ctx, frameState.simState);
+    draw3DLandmarks(ctx, frameState.simState);
     drawSimulatedHomePad(ctx, frameState.simState);
     if (frameState.simState.targetVisible !== false) {
       drawSimulatedPerson(ctx, frameState.simState, frameState.allowedClasses);
@@ -259,7 +261,16 @@ function drawLiveWaitingBackdrop(ctx, w, h, centerX, centerY) {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  drawPerspectiveGrid(ctx, w, h, h * 0.44, 0);
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+  ctx.lineWidth = 1;
+  for (let i = -8; i <= 8; i++) {
+    ctx.beginPath();
+    ctx.moveTo(w / 2 + i * 24, h * 0.44);
+    ctx.lineTo(w / 2 + i * 160, h);
+    ctx.stroke();
+  }
+  ctx.restore();
 
   const cx = centerX ?? w / 2;
   const cy = centerY ?? h * 0.42;
@@ -322,12 +333,6 @@ function drawFullBleedSimBackground(ctx, w, h, sim) {
   ctx.stroke();
 
   drawHorizonCompass(ctx, w, horizonY, sim.droneYawDeg || 0);
-  drawPerspectiveGrid(ctx, w, h, horizonY, {
-    yawDeg: sim.droneYawDeg || 0,
-    forwardM: sim.worldForwardM || 0,
-    lateralM: sim.worldLateralM || 0,
-    altScale,
-  });
   ctx.restore();
 }
 
@@ -359,41 +364,195 @@ function drawHorizonCompass(ctx, w, horizonY, yawDeg) {
   ctx.restore();
 }
 
-function drawPerspectiveGrid(ctx, w, h, horizonY, cam) {
-  ctx.save();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.065)';
-  ctx.lineWidth = 1;
+function project3DPoint(pt, sim) {
+  const dronePos = sim.dronePos || { x: 0, y: 0, z: 3.2 };
+  const yaw = sim.droneYawRad || 0;
+  const dx = pt.x - dronePos.x;
+  const dy = pt.y - dronePos.y;
+  const dz = pt.z - dronePos.z;
 
-  const yawRad = ((cam.yawDeg || 0) * Math.PI) / 180;
-  const yawWrap = (((cam.yawDeg || 0) % 15) + 15) % 15;
-  const yawShiftPx = (yawWrap / 15) * 90;
-  const lateralPhase = (((cam.lateralM || 0) % 1) + 1) % 1;
-  const vpX = w / 2 - yawShiftPx * 0.5;
-  const spacingTop = 28 * cam.altScale;
-  const spacingBot = 230 * cam.altScale;
-  const lateralShiftBot = lateralPhase * spacingBot;
-  const lateralShiftTop = lateralPhase * spacingTop;
+  const sinY = Math.sin(yaw);
+  const cosY = Math.cos(yaw);
+  const forward = dx * sinY + dy * cosY;
+  const right = dx * cosY - dy * sinY;
+  const up = dz;
 
-  for (let i = -18; i <= 18; i++) {
-    const topX = vpX + i * spacingTop - lateralShiftTop + Math.sin(yawRad) * 0;
-    const botX = vpX + i * spacingBot - lateralShiftBot - yawShiftPx * 2.2;
-    ctx.beginPath();
-    ctx.moveTo(topX, horizonY);
-    ctx.lineTo(botX, h + 160);
-    ctx.stroke();
+  const camPitch = GIMBAL_PITCH_RAD + ((sim.dronePitchDeg || 0) * Math.PI) / 180 * 0.35;
+  const cosP = Math.cos(camPitch);
+  const sinP = Math.sin(camPitch);
+  const depth = forward * cosP + up * sinP;
+  const camUp = -forward * sinP + up * cosP;
+
+  const rollRad = (-((sim.droneRollDeg || 0) * Math.PI) / 180) * 0.45;
+  const cosR = Math.cos(rollRad);
+  const sinR = Math.sin(rollRad);
+  const rotRight = right * cosR - camUp * sinR;
+  const rotUp = right * sinR + camUp * cosR;
+
+  return {
+    depth,
+    camRight: rotRight,
+    camUp: rotUp,
+    x: VIEWPORT_WIDTH / 2 + (rotRight / Math.max(0.2, depth)) * 816,
+    y: VIEWPORT_HEIGHT / 2 - (rotUp / Math.max(0.2, depth)) * 816,
+  };
+}
+
+function draw3DLine(ctx, sim, p1, p2) {
+  const a = project3DPoint(p1, sim);
+  const b = project3DPoint(p2, sim);
+  const near = 0.8;
+  if (a.depth <= near && b.depth <= near) return;
+
+  let ax = a.camRight, ay = a.camUp, az = a.depth;
+  let bx = b.camRight, by = b.camUp, bz = b.depth;
+  if (az <= near) {
+    const t = (near - az) / (bz - az);
+    ax += (bx - ax) * t;
+    ay += (by - ay) * t;
+    az = near;
+  } else if (bz <= near) {
+    const t = (near - bz) / (az - bz);
+    bx += (ax - bx) * t;
+    by += (ay - by) * t;
+    bz = near;
   }
 
-  const forwardPhase = (((cam.forwardM || 0) % 1) + 1) % 1;
-  const numRows = 11;
-  for (let r = 0; r < numRows; r++) {
-    const frac = (r + forwardPhase) / numRows;
-    if (frac <= 0.02) continue;
-    const t = Math.pow(frac, 1.85);
-    const y = horizonY + t * (h - horizonY + 140);
+  ctx.beginPath();
+  ctx.moveTo(VIEWPORT_WIDTH / 2 + (ax / az) * 816, VIEWPORT_HEIGHT / 2 - (ay / az) * 816);
+  ctx.lineTo(VIEWPORT_WIDTH / 2 + (bx / bz) * 816, VIEWPORT_HEIGHT / 2 - (by / bz) * 816);
+  ctx.stroke();
+}
+
+function draw3DWorldGrid(ctx, sim) {
+  if (!sim?.dronePos) return;
+  ctx.save();
+  const baseX = Math.round(sim.dronePos.x / 4) * 4;
+  const baseY = Math.round(sim.dronePos.y / 4) * 4;
+  const half = 36;
+  const step = 4;
+
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(100, 210, 255, 0.12)';
+  for (let x = baseX - half; x <= baseX + half; x += step) {
+    draw3DLine(ctx, sim, { x, y: baseY - half, z: 0 }, { x, y: baseY + half, z: 0 });
+  }
+  for (let y = baseY - half; y <= baseY + half; y += step) {
+    draw3DLine(ctx, sim, { x: baseX - half, y, z: 0 }, { x: baseX + half, y, z: 0 });
+  }
+
+  // Concentric 3D orbit rings around target
+  if (sim.targetPos) {
+    ctx.strokeStyle = 'rgba(48, 209, 88, 0.18)';
+    for (const r of [4, 8]) {
+      const segs = 32;
+      for (let i = 0; i < segs; i++) {
+        const a1 = (i / segs) * Math.PI * 2;
+        const a2 = ((i + 1) / segs) * Math.PI * 2;
+        draw3DLine(
+          ctx,
+          sim,
+          { x: sim.targetPos.x + Math.cos(a1) * r, y: sim.targetPos.y + Math.sin(a1) * r, z: 0.02 },
+          { x: sim.targetPos.x + Math.cos(a2) * r, y: sim.targetPos.y + Math.sin(a2) * r, z: 0.02 },
+        );
+      }
+    }
+  }
+  ctx.restore();
+}
+
+function draw3DBox(ctx, sim, cx, cy, cz, sx, sy, sz, yawRad, palette) {
+  const hx = sx / 2;
+  const hy = sy / 2;
+  const hz = sz / 2;
+  const cos = Math.cos(yawRad);
+  const sin = Math.sin(yawRad);
+  const localVerts = [
+    [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+    [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
+  ];
+  const worldVerts = localVerts.map(([lx, ly, lz]) => ({
+    x: cx + lx * cos - ly * sin,
+    y: cy + lx * sin + ly * cos,
+    z: cz + lz,
+  }));
+  const projVerts = worldVerts.map((v) => project3DPoint(v, sim));
+  if (projVerts.some((p) => p.depth <= 0.7)) return;
+
+  const faces = [
+    { idx: [4, 5, 6, 7], color: palette.top },
+    { idx: [0, 1, 5, 4], color: palette.front },
+    { idx: [1, 2, 6, 5], color: palette.side },
+    { idx: [2, 3, 7, 6], color: palette.back || palette.front },
+    { idx: [3, 0, 4, 7], color: palette.side },
+  ];
+
+  // Painter's algorithm: sort faces back-to-front by average depth
+  const sorted = faces
+    .map((f) => ({
+      ...f,
+      avgDepth: f.idx.reduce((s, i) => s + projVerts[i].depth, 0) / 4,
+    }))
+    .sort((a, b) => b.avgDepth - a.avgDepth);
+
+  for (const f of sorted) {
+    ctx.fillStyle = f.color;
     ctx.beginPath();
-    ctx.moveTo(-160, y);
-    ctx.lineTo(w + 160, y);
-    ctx.stroke();
+    f.idx.forEach((vi, k) => {
+      const p = projVerts[vi];
+      if (k === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    });
+    ctx.closePath();
+    ctx.fill();
+    if (palette.stroke) {
+      ctx.strokeStyle = palette.stroke;
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+    }
+  }
+}
+
+const WORLD_LANDMARKS = [
+  { x: -16, y: 18, sx: 4.5, sy: 4.5, sz: 7.5, type: 'building' },
+  { x: 18, y: 20, sx: 5.2, sy: 4.0, sz: 9.0, type: 'building' },
+  { x: 20, y: -12, sx: 4.0, sy: 5.0, sz: 6.5, type: 'building' },
+  { x: -18, y: -14, sx: 5.0, sy: 4.2, sz: 8.2, type: 'building' },
+  { x: 0, y: 24, sx: 6.0, sy: 3.6, sz: 5.5, type: 'building' },
+  { x: -12, y: 8, sx: 1.4, sy: 1.4, sz: 3.6, type: 'tree' },
+  { x: 13, y: 6, sx: 1.4, sy: 1.4, sz: 3.4, type: 'tree' },
+  { x: 11, y: -6, sx: 1.4, sy: 1.4, sz: 3.8, type: 'tree' },
+  { x: -10, y: -8, sx: 1.4, sy: 1.4, sz: 3.2, type: 'tree' },
+];
+
+function draw3DLandmarks(ctx, sim) {
+  if (!sim?.dronePos) return;
+  ctx.save();
+  const ordered = [...WORLD_LANDMARKS].sort((a, b) => {
+    const da = Math.hypot(a.x - sim.dronePos.x, a.y - sim.dronePos.y);
+    const db = Math.hypot(b.x - sim.dronePos.x, b.y - sim.dronePos.y);
+    return db - da;
+  });
+  for (const lm of ordered) {
+    if (lm.type === 'building') {
+      draw3DBox(ctx, sim, lm.x, lm.y, lm.sz / 2, lm.sx, lm.sy, lm.sz, 0, {
+        top: 'rgba(44, 56, 74, 0.85)',
+        front: 'rgba(28, 36, 48, 0.88)',
+        side: 'rgba(20, 26, 36, 0.9)',
+        stroke: 'rgba(120, 170, 220, 0.16)',
+      });
+    } else {
+      draw3DBox(ctx, sim, lm.x, lm.y, 0.7, 0.4, 0.4, 1.4, 0, {
+        top: '#4A3525',
+        front: '#3B2A1E',
+        side: '#2D2017',
+      });
+      draw3DBox(ctx, sim, lm.x, lm.y, 2.3, lm.sx, lm.sy, 2.0, 0.4, {
+        top: '#2E7D4F',
+        front: '#22633D',
+        side: '#194D2F',
+      });
+    }
   }
   ctx.restore();
 }
@@ -430,79 +589,72 @@ function drawSimulatedHomePad(ctx, sim) {
 
 function drawSimulatedPerson(ctx, sim, allowedClasses) {
   if (allowedClasses && !allowedClasses.has(sim.targetClass)) return;
+  if (!sim?.targetPos || !sim?.dronePos) return;
 
-  const { targetX: x, targetY: y, targetScale: s } = sim;
-  if (s <= 0.05) return;
+  const tp = sim.targetPos;
   const speed = Math.hypot(sim.targetVx || 0, sim.targetVy || 0);
+  const heading = speed > 0.25 ? Math.atan2(sim.targetVx || 0, sim.targetVy || 0) : 0;
 
+  ctx.save();
   if (sim.targetClass === 'car') {
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
-    ctx.beginPath();
-    ctx.ellipse(0, 56 * s, 88 * s, 14 * s, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#0A84FF';
-    ctx.beginPath();
-    ctx.roundRect(-78 * s, -22 * s, 156 * s, 54 * s, 14 * s);
-    ctx.fill();
-    ctx.fillStyle = '#1C1C1E';
-    ctx.beginPath();
-    ctx.roundRect(-48 * s, -52 * s, 96 * s, 34 * s, 10 * s);
-    ctx.fill();
-    ctx.fillStyle = '#0B0D12';
-    ctx.beginPath();
-    ctx.arc(-46 * s, 34 * s, 17 * s, 0, Math.PI * 2);
-    ctx.arc(46 * s, 34 * s, 17 * s, 0, Math.PI * 2);
-    ctx.fill();
+    draw3DBox(ctx, sim, tp.x, tp.y, 0.42, 1.85, 3.8, 0.72, heading, {
+      top: '#0A84FF',
+      front: '#0066CC',
+      side: '#0051A8',
+      stroke: 'rgba(255,255,255,0.18)',
+    });
+    draw3DBox(ctx, sim, tp.x, tp.y, 1.02, 1.5, 2.0, 0.55, heading, {
+      top: '#2C2C2E',
+      front: '#1C1C1E',
+      side: '#121214',
+      stroke: 'rgba(100,210,255,0.28)',
+    });
     ctx.restore();
     return;
   }
 
-  const stride = speed > 0.35 ? Math.sin((sim.walkPhase || 0) * 7.5) * 9 * s : 0;
-
-  ctx.save();
-  ctx.translate(x, y);
-
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
-  ctx.beginPath();
-  ctx.ellipse(0, 96 * s, 32 * s, 9 * s, 0, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.strokeStyle = '#3A3A3C';
-  ctx.lineWidth = 13 * s;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(-10 * s, 26 * s);
-  ctx.lineTo(-14 * s + stride, 88 * s);
-  ctx.moveTo(10 * s, 26 * s);
-  ctx.lineTo(14 * s - stride, 88 * s);
-  ctx.stroke();
-
-  ctx.fillStyle = '#0A84FF';
-  ctx.beginPath();
-  ctx.roundRect(-22 * s, -42 * s, 44 * s, 72 * s, 10 * s);
-  ctx.fill();
-
-  ctx.strokeStyle = '#409CFF';
-  ctx.lineWidth = 10 * s;
-  ctx.beginPath();
-  ctx.moveTo(-22 * s, -32 * s);
-  ctx.lineTo(-30 * s - stride * 0.6, 18 * s);
-  ctx.moveTo(22 * s, -32 * s);
-  ctx.lineTo(30 * s + stride * 0.6, 18 * s);
-  ctx.stroke();
-
-  ctx.fillStyle = '#E5C6B0';
-  ctx.beginPath();
-  ctx.arc(0, -64 * s, 17 * s, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = '#1C1C1E';
-  ctx.beginPath();
-  ctx.arc(0, -68 * s, 17.5 * s, Math.PI, Math.PI * 2);
-  ctx.fill();
-
+  const stride = speed > 0.35 ? Math.sin((sim.walkPhase || 0) * 7.5) * 0.24 : 0;
+  const cosH = Math.cos(heading);
+  const sinH = Math.sin(heading);
+  const legOffset = 0.14;
+  // Legs
+  draw3DBox(
+    ctx,
+    sim,
+    tp.x - legOffset * cosH + stride * sinH,
+    tp.y - legOffset * sinH + stride * cosH,
+    0.42,
+    0.18,
+    0.2,
+    0.84,
+    heading,
+    { top: '#48484A', front: '#3A3A3C', side: '#2C2C2E' },
+  );
+  draw3DBox(
+    ctx,
+    sim,
+    tp.x + legOffset * cosH - stride * sinH,
+    tp.y + legOffset * sinH - stride * cosH,
+    0.42,
+    0.18,
+    0.2,
+    0.84,
+    heading,
+    { top: '#48484A', front: '#3A3A3C', side: '#2C2C2E' },
+  );
+  // Torso
+  draw3DBox(ctx, sim, tp.x, tp.y, 1.15, 0.48, 0.28, 0.68, heading, {
+    top: '#409CFF',
+    front: '#0A84FF',
+    side: '#0066CC',
+    stroke: 'rgba(255,255,255,0.16)',
+  });
+  // Head
+  draw3DBox(ctx, sim, tp.x, tp.y, 1.66, 0.26, 0.26, 0.28, heading, {
+    top: '#1C1C1E',
+    front: '#E5C6B0',
+    side: '#D2AE96',
+  });
   ctx.restore();
 }
 
