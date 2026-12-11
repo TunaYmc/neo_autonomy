@@ -122,10 +122,13 @@ const hudAltitude = document.getElementById('hud-altitude');
 const hudSpeed = document.getElementById('hud-speed');
 const hudFps = document.getElementById('hud-fps');
 const hudLatency = document.getElementById('hud-latency');
+const flightStatusBadge = document.getElementById('flight-status-badge');
 const trackStateBadge = document.getElementById('track-state-badge');
 
 const flightModeSegment = document.getElementById('flight-mode-segment');
 const flightModeSlider = document.getElementById('flight-mode-slider');
+const inspectorFlightModeSegment = document.getElementById('inspector-flight-mode-segment');
+const inspectorFlightModeSlider = document.getElementById('inspector-flight-mode-slider');
 const opModeSegment = document.getElementById('op-mode-segment');
 const opModeSlider = document.getElementById('op-mode-slider');
 const profileSegment = document.getElementById('profile-segment');
@@ -261,6 +264,7 @@ const wsClient = new GcsWsClient({
       state.isTracking = Boolean(snap.tracking_active);
       syncTrackingButtonUi();
     }
+    state.liveEstopLatched = Boolean(snap.estop_latched);
 
     const rawState = snap.track_state || 'STANDBY';
     state.liveLockedId = snap.locked_target_id ?? null;
@@ -468,6 +472,9 @@ function positionSegmentedSlider(container, sliderEl) {
 
 function updateAllSegmentedSliders() {
   positionSegmentedSlider(flightModeSegment, flightModeSlider);
+  if (inspectorFlightModeSegment && inspectorFlightModeSlider) {
+    positionSegmentedSlider(inspectorFlightModeSegment, inspectorFlightModeSlider);
+  }
   positionSegmentedSlider(opModeSegment, opModeSlider);
   positionSegmentedSlider(profileSegment, profileSlider);
   if (!blackboxModal.hidden) {
@@ -572,12 +579,18 @@ function syncRthUi(rth) {
 
 function setFlightModeUi(mode, emitCommand = true) {
   state.flightMode = mode;
-  flightModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
-    const active = btn.dataset.mode === mode;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-pressed', String(active));
+  [flightModeSegment, inspectorFlightModeSegment].forEach((seg) => {
+    if (!seg) return;
+    seg.querySelectorAll('.seg-btn').forEach((btn) => {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
   });
   positionSegmentedSlider(flightModeSegment, flightModeSlider);
+  if (inspectorFlightModeSegment && inspectorFlightModeSlider) {
+    positionSegmentedSlider(inspectorFlightModeSegment, inspectorFlightModeSlider);
+  }
   circleParamsBox.hidden = mode !== 'Circle';
   if (emitCommand && state.operatingMode === 'live_ws') {
     sendWs('set_flight_mode', { mode: UI_TO_MODE[mode] || 'FOLLOW' });
@@ -725,11 +738,14 @@ document.addEventListener('click', (e) => {
   }
 });
 
-// Top Floating Bar Controls
-flightModeSegment.addEventListener('click', (e) => {
-  const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.seg-btn'));
-  if (!btn || !btn.dataset.mode) return;
-  setFlightModeUi(btn.dataset.mode, true);
+// Top Floating Bar & Inspector Flight Mode Controls
+[flightModeSegment, inspectorFlightModeSegment].forEach((seg) => {
+  if (!seg) return;
+  seg.addEventListener('click', (e) => {
+    const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.seg-btn'));
+    if (!btn || !btn.dataset.mode) return;
+    setFlightModeUi(btn.dataset.mode, true);
+  });
 });
 
 btnEmergencyStop.addEventListener('click', handleEmergencyStop);
@@ -1677,7 +1693,7 @@ function updateSimulationController(now) {
   wsClient.sendCommand('simulation_pd_step', {
     cx: (box.x1 + box.x2) / 2, width: box.x2 - box.x1, height: box.y2 - box.y1,
     target_height: 210 / state.followDistanceMultiplier, dt,
-    mode: state.flightMode === 'Circle' ? 'CIRCLE' : 'FOLLOW',
+    mode: state.flightMode === 'Circle' ? 'CIRCLE' : state.flightMode === 'Manual' ? 'MANUAL' : 'FOLLOW',
     speed: state.maxSpeedPct / 100, orbit: state.orbitSpeedPct / 100, direction: state.orbitDirection,
   }, (ack) => {
     simPdPending = false;
@@ -1762,6 +1778,25 @@ function loop(now) {
     ? stickToPixelOffset(state.simState.roll, state.simState.pitch, state.calibration.right)
     : state.liveRightStick;
 
+  const estopActive = isSim
+    ? now < (state.simState.emergencyUntilMs || 0)
+    : Boolean(state.liveEstopLatched);
+  let flightStatusKey = 'HOVER';
+  let flightStatusLabel = 'HOVER';
+  if (estopActive) {
+    flightStatusKey = 'ESTOP';
+    flightStatusLabel = 'ACİL HOVER';
+  } else if (state.flightMode === 'Manual') {
+    flightStatusKey = 'MANUAL';
+    flightStatusLabel = 'MANUEL';
+  } else if (state.isTracking && state.flightMode === 'Circle') {
+    flightStatusKey = 'CIRCLE';
+    flightStatusLabel = `CIRCLE ${state.orbitDirection < 0 ? '↺' : '↻'}`;
+  } else if (state.isTracking && state.flightMode === 'Follow') {
+    flightStatusKey = 'FOLLOW';
+    flightStatusLabel = 'FOLLOW';
+  }
+
   renderHudCanvas(canvas, ctx, {
     operatingMode: state.operatingMode,
     inspectorOpen: state.inspectorOpen,
@@ -1778,6 +1813,8 @@ function loop(now) {
     liveEmaBbox: state.liveEmaBbox,
     liveKalmanPred: state.liveKalmanPred,
     trackState,
+    flightStatusKey,
+    flightStatusLabel,
     errX,
     errDist,
     leftStick,
@@ -1790,6 +1827,10 @@ function loop(now) {
   if (now - lastHudDomSyncTs >= 50) {
     lastHudDomSyncTs = now;
     document.body.dataset.trackState = trackState;
+    if (flightStatusBadge) {
+      flightStatusBadge.dataset.flightStatus = flightStatusKey;
+      flightStatusBadge.textContent = flightStatusLabel;
+    }
     trackStateBadge.dataset.state = trackState;
     trackStateBadge.textContent = trackState;
 

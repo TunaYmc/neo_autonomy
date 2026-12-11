@@ -64,6 +64,10 @@
               <span class="tabular-val" id="hud-latency">11 ms</span>
             </div>
 
+            <div class="state-pill" id="flight-status-badge" data-flight-status="HOVER">
+              HOVER
+            </div>
+
             <div class="state-pill" id="track-state-badge" data-testid="track-state-badge" data-state="IDLE">
               IDLE
             </div>
@@ -261,18 +265,25 @@
             <input id="demoFileInput" type="file" accept=".mp4,.mov,.avi,.png,.jpg,.jpeg,.webp,.bmp" hidden />
             <div class="btn-row-2"><button type="button" class="secondary-btn" id="btn-demo-upload">Demo video / görsel</button><button type="button" class="secondary-btn" id="btn-ws-connect">Yeniden bağlan</button></div>
           </section>
-          <details class="glass-card settings-panel" id="settings-panel">
-            <summary class="settings-summary"><span><strong>Gelişmiş ayarlar</strong><small id="settings-mode-label">Uçuş, RTH ve güvenlik</small></span><span class="settings-chevron">⌄</span></summary>
-            <div class="settings-content"><div class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Ayar grupları"></div>
-            <div id="settings-errors" class="ai-error" role="alert" hidden></div><div id="settings-body"></div>
-            <div class="settings-actions"><button type="button" class="secondary-btn" id="btn-reset-settings">Varsayılanlar</button><button type="button" class="primary-btn" id="btn-apply-settings">Uygula</button></div></div>
-          </details>
 
-          <!-- Autonomy & Circle Parameters -->
+          <!-- Autonomy, Flight Mode & Circle Parameters -->
           <section class="glass-card">
             <div class="card-head">
-              <h2 class="card-title">Uçuş Karakteri & Mesafe</h2>
+              <h2 class="card-title">Uçuş Modu &amp; Karakter</h2>
               <span class="card-meta tabular-val" id="hud-cmd-jerk">jerk 0.00</span>
+            </div>
+
+            <div class="segmented-control is-full" id="inspector-flight-mode-segment" role="group" aria-label="Sağ Panel Uçuş Modu">
+              <div class="segmented-slider" id="inspector-flight-mode-slider" aria-hidden="true"></div>
+              <button type="button" class="seg-btn is-active" data-mode="Follow" aria-pressed="true">
+                Follow
+              </button>
+              <button type="button" class="seg-btn" data-mode="Circle" aria-pressed="false">
+                Circle
+              </button>
+              <button type="button" class="seg-btn" data-mode="Manual" aria-pressed="false">
+                Manual
+              </button>
             </div>
 
             <div class="segmented-control is-full" id="profile-segment" role="group" aria-label="Uçuş Karakteri">
@@ -484,6 +495,14 @@
               </button>
             </div>
           </section>
+
+          <!-- Advanced Settings (Bottom for beginner safety) -->
+          <details class="glass-card settings-panel" id="settings-panel">
+            <summary class="settings-summary"><span><strong>Gelişmiş ayarlar</strong><small id="settings-mode-label">Uçuş, RTH ve güvenlik</small></span><span class="settings-chevron">⌄</span></summary>
+            <div class="settings-content"><div class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Ayar grupları"></div>
+            <div id="settings-errors" class="ai-error" role="alert" hidden></div><div id="settings-body"></div>
+            <div class="settings-actions"><button type="button" class="secondary-btn" id="btn-reset-settings">Varsayılanlar</button><button type="button" class="primary-btn" id="btn-apply-settings">Uygula</button></div></div>
+          </details>
         </div>
       </aside>
 

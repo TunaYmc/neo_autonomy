@@ -182,7 +182,50 @@ export function renderHudCanvas(canvas, ctx, frameState) {
     frameState.calibrationPickMode === 'right',
   );
 
+  if (frameState.flightStatusLabel) {
+    drawFlightStatusPill(ctx, frameState.flightStatusKey || 'HOVER', frameState.flightStatusLabel);
+  }
+
   ctx.restore();
+  ctx.restore();
+}
+
+function drawFlightStatusPill(ctx, statusKey, label) {
+  const palette = {
+    HOVER: { border: 'rgba(100, 210, 255, 0.55)', text: '#64D2FF', dot: '#64D2FF' },
+    FOLLOW: { border: 'rgba(48, 209, 88, 0.6)', text: '#30D158', dot: '#30D158' },
+    CIRCLE: { border: 'rgba(90, 200, 250, 0.65)', text: '#5AC8FA', dot: '#0A84FF' },
+    MANUAL: { border: 'rgba(255, 159, 10, 0.65)', text: '#FF9F0A', dot: '#FF9F0A' },
+    ESTOP: { border: 'rgba(255, 69, 58, 0.72)', text: '#FF453A', dot: '#FF453A' },
+  };
+  const pal = palette[statusKey] || palette.HOVER;
+
+  ctx.save();
+  ctx.font = '700 11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  const textW = ctx.measureText(label).width;
+  const pillW = textW + 30;
+  const pillH = 26;
+  const x = 18;
+  const y = 16;
+
+  ctx.fillStyle = 'rgba(20, 22, 26, 0.78)';
+  ctx.beginPath();
+  ctx.roundRect(x, y, pillW, pillH, 999);
+  ctx.fill();
+
+  ctx.strokeStyle = pal.border;
+  ctx.lineWidth = 1.25;
+  ctx.stroke();
+
+  ctx.fillStyle = pal.dot;
+  ctx.beginPath();
+  ctx.arc(x + 12, y + pillH / 2, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = pal.text;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, x + 20, y + pillH / 2 + 0.5);
   ctx.restore();
 }
 
