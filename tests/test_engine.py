@@ -1864,6 +1864,21 @@ class CenterLockTests(unittest.TestCase):
                 rth_cancel = eng.step_simulation_rth("cancel")
                 self.assertTrue(rth_cancel["ok"])
                 self.assertFalse(rth_cancel["active"])
+
+                # Verify CIRCLE adaptive yaw trim (I-term) accumulates to eliminate steady-state err_x
+                pd_c = PDController(AppConfig())
+                pd_c.set_mode("CIRCLE")
+                pd_c.set_orbit_speed(0.20)
+                first_out = pd_c.compute(
+                    target_cx=720.0, current_area=20000.0, target_area=20000.0,
+                    frame_width=1280, joy_cx=1003, joy_cy=434, left_joy_cx=348, left_joy_cy=430, dt=0.05,
+                )
+                for _ in range(30):
+                    later_out = pd_c.compute(
+                        target_cx=720.0, current_area=20000.0, target_area=20000.0,
+                        frame_width=1280, joy_cx=1003, joy_cy=434, left_joy_cx=348, left_joy_cy=430, dt=0.05,
+                    )
+                self.assertGreater(abs(later_out.post_slew_yaw), abs(first_out.post_slew_yaw))
             finally:
                 eng.shutdown()
 

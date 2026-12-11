@@ -128,10 +128,12 @@ class PDController:
         self._last_target_roll = 0.0
         self._last_target_pitch = 0.0
         self._last_target_yaw = 0.0
+        self._circle_yaw_integral = 0.0
         self._last_pd_out = None
         self._circle_elapsed_sec = 0.0
         self._ramping_down = False
         self._ramp_down_elapsed_sec = 0.0
+        self._circle_yaw_integral = 0.0
 
     def sync_slew_to_zero(self) -> None:
         """Align slew/derivative state to center (0) when entering coasting."""
@@ -149,6 +151,7 @@ class PDController:
         self._last_target_roll = 0.0
         self._last_target_pitch = 0.0
         self._last_target_yaw = 0.0
+        self._circle_yaw_integral = 0.0
 
     def begin_reacquire_ramp(self, duration_sec: float = 0.45) -> None:
         """Start a smooth 0.45s ramp after reacquiring target from coast."""
@@ -481,9 +484,16 @@ class PDController:
                 yaw_ff = self._clamp(yaw_ff, ff_cap)
             p_yaw = self.kp_yaw * err_x * left_max_offset
             d_yaw = self.kd_yaw * d_err_x * left_max_offset
-            pre_expo_yaw = yaw_ff + p_yaw + d_yaw
-            yaw_pd = self._apply_expo(p_yaw + d_yaw, left_max_offset)
-            yaw_target = self._clamp(yaw_ff + yaw_pd, left_max_offset)
+            # Anti-windup adaptive yaw trim removes steady-state err_x during continuous orbit
+            if abs(err_x) <= 0.35:
+                self._circle_yaw_integral = self._clamp(
+                    self._circle_yaw_integral + (err_x * 0.45 * safe_dt * left_max_offset),
+                    0.22 * left_max_offset,
+                )
+            raw_pd = p_yaw + d_yaw
+            pre_expo_yaw = yaw_ff + raw_pd
+            yaw_pd = (0.55 * raw_pd) + (0.45 * self._apply_expo(raw_pd, left_max_offset))
+            yaw_target = self._clamp(yaw_ff + yaw_pd + self._circle_yaw_integral, left_max_offset)
             self._last_target_yaw = yaw_target
             yaw_ai = self._apply_slew_limit(
                 yaw_target, self._prev_yaw_offset, safe_dt, self.left_max_radius, axis="yaw"
