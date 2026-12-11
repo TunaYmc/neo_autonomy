@@ -466,12 +466,13 @@ class PDController:
             # Feedforward Yaw proportional to omega = v / r, attenuated when |err_x| > 0.08
             # so PD centering feedback retains priority and pulls target back to (0.50, 0.50).
             omega_scale = 1.0
-            if target_height is not None and target_height > 0.0 and frame_width > 0:
+            h_for_omega = current_height if (current_height is not None and current_height > 0.0) else target_height
+            if h_for_omega is not None and h_for_omega > 0.0 and frame_width > 0:
                 ref_h = max(40.0, float(frame_width) * 0.18)
-                omega_scale = max(0.65, min(1.50, float(target_height) / ref_h))
+                omega_scale = max(0.35, min(1.80, float(h_for_omega) / ref_h))
                 if self.min_effective_stick > 1e-6:
-                    omega_scale = min(1.15, omega_scale)
-            ff_atten = max(0.0, 1.0 - max(0.0, abs(err_x) - 0.08) / 0.22)
+                    omega_scale = min(1.25, omega_scale)
+            ff_atten = max(0.0, 1.0 - max(0.0, abs(err_x) - 0.08) / 0.35)
             yaw_ff = (
                 -self.config.circle_feedforward_yaw_gain
                 * omega_scale
