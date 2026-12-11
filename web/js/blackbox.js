@@ -55,17 +55,20 @@ export function summarizeBlackbox(frames) {
   let sumJerk = 0;
   let maxJerk = 0;
   let sumAbsErrX = 0;
+  let maxAbsErrX = 0;
   let activeTrackingFrames = 0;
   let kalmanCoastFrames = 0;
   let lostFrames = 0;
   const bookmarks = [];
 
   for (const f of frames) {
-    sumJerk += f.cmd_jerk;
     if (f.cmd_jerk > maxJerk) maxJerk = f.cmd_jerk;
 
     if (f.track_state === 'LOCKED' || f.track_state === 'KALMAN_COAST') {
-      sumAbsErrX += Math.abs(f.err_x);
+      sumJerk += f.cmd_jerk;
+      const ax = Math.abs(f.err_x);
+      sumAbsErrX += ax;
+      if (ax > maxAbsErrX) maxAbsErrX = ax;
       activeTrackingFrames++;
     }
     if (f.track_state === 'KALMAN_COAST') kalmanCoastFrames++;
@@ -82,12 +85,15 @@ export function summarizeBlackbox(frames) {
     }
   }
 
+  const jerkDenom = activeTrackingFrames > 0 ? activeTrackingFrames : frames.length;
   return {
     totalFrames: frames.length,
+    activeTrackingFrames,
     totalDurationSec,
-    avgCmdJerk: sumJerk / frames.length,
+    avgCmdJerk: sumJerk / jerkDenom,
     maxCmdJerk: maxJerk,
     avgCenteringDevPct: activeTrackingFrames > 0 ? (sumAbsErrX / activeTrackingFrames) * 100 : 0,
+    maxCenteringDevPct: maxAbsErrX * 100,
     kalmanCoastFrames,
     lostFrames,
     bookmarks,
@@ -162,10 +168,25 @@ export function generateFlightReportMarkdown(frames) {
           .join('\n')
       : '- Kayıtlı kullanıcı işareti bulunmuyor.';
 
+  const notes = [];
+  if (summary.maxCmdJerk > 0.25) {
+    notes.push(`- **Sarsıntı Uyarısı:** Maksimum \`cmd_jerk\` (\`${summary.maxCmdJerk.toFixed(4)}\`) 0.25 eşiği üzerinde; kalkış/yön değişimi veya ani hedef kaybında pik oluşmuş.`);
+  } else {
+    notes.push(`- **Akıcı Komutlar:** Maksimum \`cmd_jerk\` (\`${summary.maxCmdJerk.toFixed(4)}\`) nominal (< 0.25).`);
+  }
+  if (summary.avgCenteringDevPct >= 12) {
+    notes.push(`- **Merkez Sapma Uyarısı:** Ortalama merkez sapması \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`). \`CIRCLE\` hızını düşürmek veya I-trim'li güncel kontrolcüyü kullanmak sapmayı azaltır.`);
+  } else {
+    notes.push(`- **Merkez Kilidi Sağlıklı:** Ortalama merkez sapması \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`).`);
+  }
+  if (summary.lostFrames > 0 || summary.kalmanCoastFrames > 0) {
+    notes.push(`- **Takip Sürekliliği:** \`${summary.kalmanCoastFrames}\` kare Kalman kestirimi, \`${summary.lostFrames}\` kare hedef kaybı (\`LOST\`) kaydedildi.`);
+  }
+
   return `# Uçuş Adli Raporu — DJI Neo Autonomy
 
 - **Rapor Oluşturma Zamanı:** ${nowIso}
-- **Toplam Kayıtlı Kare:** ${summary.totalFrames}
+- **Toplam Kayıtlı Kare:** ${summary.totalFrames} (Aktif Takip: ${summary.activeTrackingFrames || 0})
 - **Toplam Uçuş / Simülasyon Süresi:** ${summary.totalDurationSec.toFixed(2)} sn
 
 ## 1. Yönetici Özeti
@@ -173,7 +194,7 @@ export function generateFlightReportMarkdown(frames) {
 | Metrik | Değer | Değerlendirme |
 | :--- | :--- | :--- |
 | Ortalama Komut Sarsıntısı (\`cmd_jerk\`) | \`${summary.avgCmdJerk.toFixed(4)}\` (Maks: \`${summary.maxCmdJerk.toFixed(4)}\`) | ${jerkHealth} |
-| Ortalama Merkezleme / Yörünge Sapması | \`%${summary.avgCenteringDevPct.toFixed(2)}\` | ${centeringHealth} |
+| Ortalama Merkezleme / Yörünge Sapması | \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`) | ${centeringHealth} |
 | \`KALMAN_COAST\` Kare Sayısı | \`${summary.kalmanCoastFrames}\` | Engel arkası kestirim süresi |
 | \`LOST\` Kare Sayısı | \`${summary.lostFrames}\` | Hedef kaybı yaşanan kareler |
 
@@ -183,8 +204,7 @@ ${bookmarkLines}
 
 ## 3. Kontrol Döngüsü ve Kararlılık Notları
 
-- Asimetrik slew-rate sınırlayıcı, sıfır geçişlerinde 3x hızlı sönümleme ile faz gecikmeli salınımı engeller.
-- \`0.035\` giriş gürültü ölü bandı ve \`0.15\` yumuşak ölü bölge telafisi ile Throttle/Pitch titremesi bastırılmıştır.
+${notes.join('\n')}
 `;
 }
 

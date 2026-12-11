@@ -84,6 +84,7 @@ const state = {
   liveRightStick: { x: 0, y: 0, dx: 0, dy: 0 },
   liveRth: {},
   bookmarkCount: 0,
+  blackboxManualRecording: false,
   sliderDragging: false,
   sliderLockUntil: 0,
   targetDragging: false,
@@ -415,7 +416,7 @@ const wsClient = new GcsWsClient({
       dy: rdy,
     };
 
-    if (state.operatingMode === 'live_ws') {
+    if (state.operatingMode === 'live_ws' && (state.isTracking || state.blackboxManualRecording || state.liveRth?.active)) {
       blackbox.push({
         timestamp_ms: Date.now(),
         dt_ms: snap.fps ? 1000 / Math.max(1, snap.fps) : 16.6,
@@ -691,6 +692,34 @@ function handleEmergencyStop() {
 }
 
 function handleBookmark() {
+  if (!state.isTracking && !state.blackboxManualRecording && !state.simRthActive && !state.liveRth?.active) {
+    state.blackboxManualRecording = true;
+    const isSim = state.operatingMode === 'simulator';
+    blackbox.push({
+      timestamp_ms: Date.now(),
+      dt_ms: 16.6,
+      flight_mode: state.flightMode,
+      track_state: isSim ? state.simState.trackState : state.liveTrackState,
+      err_x: isSim ? state.simState.errX : state.liveErrX,
+      err_dist: isSim ? state.simState.errDist : state.liveErrDist,
+      post_slew_yaw: isSim ? state.simState.yaw : state.liveLeftStick.x,
+      post_slew_pitch: isSim ? state.simState.pitch : state.liveRightStick.y,
+      post_slew_roll: isSim ? state.simState.roll : state.liveRightStick.x,
+      post_slew_throttle: isSim ? state.simState.throttle : state.liveLeftStick.y,
+      cmd_jerk: isSim ? state.simState.cmdJerk : state.liveCmdJerk,
+      adb_left_x: isSim ? 0 : state.liveLeftStick.dx,
+      adb_left_y: isSim ? 0 : state.liveLeftStick.dy,
+      adb_right_x: isSim ? 0 : state.liveRightStick.dx,
+      adb_right_y: isSim ? 0 : state.liveRightStick.dy,
+      bookmark: true,
+      bookmark_note: 'Kullanıcı İşareti (Manuel Kayıt Başlatıldı)',
+    });
+    state.bookmarkCount++;
+    valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
+    if (state.operatingMode === 'live_ws') sendWs('blackbox_bookmark', {});
+    showToast('Kara kutu manuel kaydı başlatıldı ve işaret eklendi');
+    return;
+  }
   const added = blackbox.addBookmarkToLatest('Kullanıcı İşareti');
   if (added) {
     state.bookmarkCount++;
@@ -1174,6 +1203,7 @@ btnSimReset?.addEventListener('click', () => {
   state.isTracking = false;
   state.preApproachActive = false;
   state.simRthActive = false;
+  state.blackboxManualRecording = false;
   state.autoWalk = false;
   state.simScenario = 'idle';
   state.simWindMode = 'off';
@@ -2015,24 +2045,26 @@ function loop(now) {
     const lOut = stickToPixelOffset(nextState.yaw, nextState.throttle, state.calibration.left);
     const rOut = stickToPixelOffset(nextState.roll, nextState.pitch, state.calibration.right);
 
-    blackbox.push({
-      timestamp_ms: Date.now(),
-      dt_ms: dtMs,
-      flight_mode: state.flightMode,
-      track_state: nextState.trackState,
-      err_x: nextState.errX,
-      err_dist: nextState.errDist,
-      post_slew_yaw: nextState.yaw,
-      post_slew_pitch: nextState.pitch,
-      post_slew_roll: nextState.roll,
-      post_slew_throttle: nextState.throttle,
-      cmd_jerk: nextState.cmdJerk,
-      adb_left_x: lOut.dx,
-      adb_left_y: lOut.dy,
-      adb_right_x: rOut.dx,
-      adb_right_y: rOut.dy,
-      bookmark: false,
-    });
+    if (state.isTracking || state.blackboxManualRecording || state.simRthActive) {
+      blackbox.push({
+        timestamp_ms: Date.now(),
+        dt_ms: dtMs,
+        flight_mode: state.flightMode,
+        track_state: nextState.trackState,
+        err_x: nextState.errX,
+        err_dist: nextState.errDist,
+        post_slew_yaw: nextState.yaw,
+        post_slew_pitch: nextState.pitch,
+        post_slew_roll: nextState.roll,
+        post_slew_throttle: nextState.throttle,
+        cmd_jerk: nextState.cmdJerk,
+        adb_left_x: lOut.dx,
+        adb_left_y: lOut.dy,
+        adb_right_x: rOut.dx,
+        adb_right_y: rOut.dy,
+        bookmark: false,
+      });
+    }
   } else {
 
   }
