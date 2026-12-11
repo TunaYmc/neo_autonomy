@@ -1826,6 +1826,52 @@ class CenterLockTests(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_infer_simulation_frame_requires_interlock_and_maps_yolo_boxes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = _FakeADB()
+            tr = _FakeTracker()
+            eng = FlightEngine(
+                AppConfig(),
+                adb=adb,  # type: ignore[arg-type]
+                scrcpy=_FakeScrcpy(),  # type: ignore[arg-type]
+                tracker=tr,  # type: ignore[arg-type]
+                pd=PDController(AppConfig()),
+                dualsense=_FakeDualSense(),  # type: ignore[arg-type]
+                health=_FakeHealth(),  # type: ignore[arg-type]
+                blackbox=BlackBoxRecorder(AppConfig(), log_dir=Path(tmpdir)),
+                frame_source=_FakeFrameSource(),
+                inference_worker=_FakeInferenceWorker(),
+                load_models_async=False,
+                start_workers=False,
+            )
+            try:
+                frame = np.zeros((288, 640, 3), dtype=np.uint8)
+                res_no_lock = eng.infer_simulation_frame(frame)
+                self.assertFalse(res_no_lock["ok"])
+                self.assertEqual(res_no_lock["reason"], "simulation_interlock_required")
+
+                eng._simulation_interlock = True
+                fake_boxes = types.SimpleNamespace(
+                    xyxy=[[160.0, 72.0, 240.0, 216.0]],
+                    conf=[0.88],
+                    cls=[0],
+                )
+                tr.model = types.SimpleNamespace(
+                    names={0: "person"},
+                    predict=lambda *_a, **_kw: [types.SimpleNamespace(boxes=fake_boxes)],
+                )
+                res_ok = eng.infer_simulation_frame(frame, allowed_classes=["person"])
+                self.assertTrue(res_ok["ok"])
+                self.assertEqual(len(res_ok["detections"]), 1)
+                det = res_ok["detections"][0]
+                self.assertEqual(det["className"], "person")
+                self.assertAlmostEqual(det["x1"], 320.0, places=1)
+                self.assertAlmostEqual(det["y1"], 144.0, places=1)
+                self.assertAlmostEqual(det["x2"], 480.0, places=1)
+                self.assertAlmostEqual(det["y2"], 432.0, places=1)
+            finally:
+                eng.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

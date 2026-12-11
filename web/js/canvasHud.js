@@ -44,6 +44,22 @@ export function clientToLogical(canvas, clientX, clientY, inspectorOpen) {
   };
 }
 
+export function renderCleanSimFrame(offCanvas, offCtx, simState, allowedClasses) {
+  if (!offCanvas || !offCtx || !simState) return;
+  const w = offCanvas.width || 640;
+  const h = offCanvas.height || 288;
+  const sx = w / VIEWPORT_WIDTH;
+  const sy = h / VIEWPORT_HEIGHT;
+  offCtx.save();
+  offCtx.clearRect(0, 0, w, h);
+  drawFullBleedSimBackground(offCtx, w, h, simState);
+  offCtx.scale(sx, sy);
+  draw3DWorldGrid(offCtx, simState);
+  drawSimulatedHomePad(offCtx, simState);
+  draw3DSceneObjects(offCtx, simState, allowedClasses);
+  offCtx.restore();
+}
+
 export function renderHudCanvas(canvas, ctx, frameState) {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cssW = window.innerWidth;
@@ -112,17 +128,34 @@ export function renderHudCanvas(canvas, ctx, frameState) {
 
   const tState = frameState.trackState;
 
-  if (frameState.operatingMode === 'simulator' && Array.isArray(frameState.simState.targets)) {
-    for (const tgt of frameState.simState.targets) {
-      if (tgt.id === frameState.simState.lockedTargetId) continue;
-      if (tgt.bbox && !tgt.occluded) {
+  if (frameState.operatingMode === 'simulator') {
+    if (frameState.simYoloActive && Array.isArray(frameState.simYoloDetections)) {
+      for (const det of frameState.simYoloDetections) {
+        const isLocked =
+          rawBox &&
+          Math.abs((det.x1 + det.x2) / 2 - (rawBox.x1 + rawBox.x2) / 2) < 35 &&
+          Math.abs((det.y1 + det.y2) / 2 - (rawBox.y1 + rawBox.y2) / 2) < 45;
+        if (isLocked) continue;
         drawFocusBrackets(
           ctx,
-          tgt.bbox,
+          det,
           'rgba(245, 245, 247, 0.72)',
-          `${tgt.label || tgt.className} · Kilitle`,
+          `YOLO ${det.className || 'hedef'} ${(det.conf ?? 0.5).toFixed(2)} · Kilitle`,
           true,
         );
+      }
+    } else if (Array.isArray(frameState.simState.targets)) {
+      for (const tgt of frameState.simState.targets) {
+        if (tgt.id === frameState.simState.lockedTargetId) continue;
+        if (tgt.bbox && !tgt.occluded) {
+          drawFocusBrackets(
+            ctx,
+            tgt.bbox,
+            'rgba(245, 245, 247, 0.72)',
+            `${tgt.label || tgt.className} · Kilitle`,
+            true,
+          );
+        }
       }
     }
   }

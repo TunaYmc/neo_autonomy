@@ -346,6 +346,80 @@ class FlightEngine:
         with self._latest_frame_lock:
             return (self._latest_raw_frame, self._frame_seq, self._latest_raw_frame_ts)
 
+    def infer_simulation_frame(
+        self, frame_bgr: np.ndarray, allowed_classes: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """Run isolated YOLOv8 inference on a clean 3D simulator frame without mutating live tracker/ADB."""
+        if not self._simulation_interlock:
+            return {"ok": False, "reason": "simulation_interlock_required", "detections": []}
+        with self.tracker._lock:
+            model = self.tracker.model
+            device = getattr(self.tracker, "device", "cpu")
+            default_classes = list(getattr(self.config, "yolo_classes", [0, 1, 2, 3, 5, 7]))
+            conf_thres = float(getattr(self.config, "yolo_conf_threshold", 0.25))
+            imgsz = int(getattr(self.config, "yolo_imgsz", 640))
+        if model is None:
+            return {"ok": False, "reason": "model_not_ready", "detections": []}
+
+        class_name_to_id = {
+            "person": 0,
+            "bicycle": 1,
+            "car": 2,
+            "motorcycle": 3,
+            "bus": 5,
+            "truck": 7,
+            "boat": 8,
+            "dog": 16,
+        }
+        id_to_class_name = {v: k for k, v in class_name_to_id.items()}
+        if allowed_classes:
+            classes = [class_name_to_id[c] for c in allowed_classes if c in class_name_to_id] or default_classes
+        else:
+            classes = default_classes
+
+        fh, fw = frame_bgr.shape[:2]
+        if fw <= 0 or fh <= 0:
+            return {"ok": False, "reason": "invalid_frame", "detections": []}
+
+        t0 = time.perf_counter()
+        results = model.predict(
+            frame_bgr,
+            classes=classes,
+            conf=min(conf_thres, 0.28),
+            imgsz=imgsz,
+            device=device,
+            verbose=False,
+        )
+        inf_ms = (time.perf_counter() - t0) * 1000.0
+        sx = 1280.0 / float(fw)
+        sy = 576.0 / float(fh)
+
+        detections: List[Dict[str, Any]] = []
+        if results and len(results) > 0 and getattr(results[0], "boxes", None) is not None:
+            boxes = results[0].boxes
+            xyxy_list = boxes.xyxy.tolist() if hasattr(boxes.xyxy, "tolist") else list(boxes.xyxy)
+            conf_list = boxes.conf.tolist() if hasattr(boxes.conf, "tolist") else list(boxes.conf)
+            cls_list = boxes.cls.tolist() if hasattr(boxes.cls, "tolist") else list(boxes.cls)
+            names = getattr(model, "names", None) or {}
+            for xyxy, conf_v, cls_v in zip(xyxy_list, conf_list, cls_list):
+                cid = int(cls_v)
+                cname = id_to_class_name.get(
+                    cid,
+                    str(names.get(cid, cid)) if isinstance(names, dict) else str(cid),
+                )
+                detections.append(
+                    {
+                        "x1": round(float(xyxy[0]) * sx, 2),
+                        "y1": round(float(xyxy[1]) * sy, 2),
+                        "x2": round(float(xyxy[2]) * sx, 2),
+                        "y2": round(float(xyxy[3]) * sy, 2),
+                        "conf": round(float(conf_v), 3),
+                        "className": cname,
+                        "label": cname,
+                    }
+                )
+        return {"ok": True, "detections": detections, "inf_ms": round(inf_ms, 2)}
+
     def auto_calibrate_from_frame(self) -> Dict[str, Any]:
         """Detect left/right virtual joysticks on latest frame and enqueue calibration update."""
         if self._is_tracking or self._rth_active:

@@ -598,6 +598,34 @@ class TestWebServer(unittest.TestCase):
             srv.should_exit = True
             th.join(timeout=2.0)
 
+    def test_post_sim_infer_endpoint_decodes_jpeg_and_returns_detections(self) -> None:
+        import cv2
+        import numpy as np
+
+        if not hasattr(cv2, "imdecode"):
+            return
+
+        cookie = self._get_cookie()
+        self.engine.infer_simulation_frame = lambda frame, allowed=None: {  # type: ignore[attr-defined]
+            "ok": True,
+            "detections": [{"x1": 100.0, "y1": 80.0, "x2": 200.0, "y2": 280.0, "conf": 0.91, "className": "person"}],
+            "inf_ms": 9.5,
+        }
+        img = np.zeros((32, 64, 3), dtype=np.uint8)
+        ok_enc, buf = cv2.imencode(".jpg", img)
+        self.assertTrue(ok_enc)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/sim/infer",
+            data=bytes(buf),
+            method="POST",
+            headers={"Cookie": cookie, "Content-Type": "image/jpeg", "X-Allowed-Classes": "person"},
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as r:
+            self.assertEqual(r.status, 200)
+            payload = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(payload["ok"])
+            self.assertEqual(len(payload["detections"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

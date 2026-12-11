@@ -22,7 +22,7 @@ import {
   summarizeBlackbox,
 } from './blackbox.js';
 import { GcsWsClient } from './wsClient.js';
-import { clientToLogical, renderHudCanvas } from './canvasHud.js';
+import { clientToLogical, renderCleanSimFrame, renderHudCanvas } from './canvasHud.js';
 
 // ============================================================================
 // Application State
@@ -44,6 +44,9 @@ const state = {
   simScenario: 'idle',
   simWindMode: 'off',
   simRthActive: false,
+  simYoloActive: false,
+  simYoloDetections: null,
+  simYoloInfMs: 0,
   allowedClasses: new Set(['person', 'bicycle', 'car', 'dog']),
   calibration: {
     left: { ...DEFAULT_CALIBRATION.left },
@@ -1267,7 +1270,18 @@ canvas.addEventListener('pointerdown', (e) => {
       canvas.setPointerCapture(e.pointerId);
       return;
     }
-    // Check if user clicked any other visible target in the 3D scene
+    // Check if user clicked any other visible target (real YOLO detection or 3D scene target)
+    if (state.simYoloActive && Array.isArray(state.simYoloDetections)) {
+      const hitDet = state.simYoloDetections.find((d) => isPointInBBox(x, y, d, 16));
+      if (hitDet) {
+        state.simState.rawBbox = { ...hitDet };
+        state.simState.emaBbox = { ...hitDet };
+        state.simState.kalmanPredBbox = null;
+        state.simState.trackState = 'LOCKED';
+        showToast(`YOLO hedef kilitlendi: ${hitDet.className || 'hedef'}`);
+        return;
+      }
+    }
     const targets = Array.isArray(state.simState.targets) ? state.simState.targets : [];
     const hitTgt = targets.find(
       (t) => t.id !== state.simState.lockedTargetId && t.bbox && !t.occluded && isPointInBBox(x, y, t.bbox, 16),
@@ -1802,6 +1816,62 @@ function updateSimulationController(now) {
   });
 }
 
+let simYoloInFlight = false;
+let simYoloLastReq = 0;
+const simInferCanvas = document.createElement('canvas');
+simInferCanvas.width = 640;
+simInferCanvas.height = 288;
+const simInferCtx = simInferCanvas.getContext('2d');
+
+function updateSimulationYolo(now) {
+  if (state.operatingMode !== 'simulator' || state.wsStatus !== 'connected') {
+    state.simYoloActive = false;
+    state.simYoloDetections = null;
+    return;
+  }
+  if (simYoloInFlight || now - simYoloLastReq < 50 || !simInferCtx) return;
+  simYoloLastReq = now;
+  simYoloInFlight = true;
+  renderCleanSimFrame(simInferCanvas, simInferCtx, state.simState, state.allowedClasses);
+  simInferCanvas.toBlob(
+    async (blob) => {
+      if (!blob) {
+        simYoloInFlight = false;
+        return;
+      }
+      try {
+        const res = await fetch('/api/sim/infer', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'image/jpeg',
+            'X-Allowed-Classes': [...state.allowedClasses].join(','),
+          },
+          body: blob,
+        });
+        if (!res.ok) {
+          state.simYoloActive = false;
+          return;
+        }
+        const data = await res.json();
+        if (data?.ok && state.operatingMode === 'simulator') {
+          state.simYoloActive = true;
+          state.simYoloDetections = Array.isArray(data.detections) ? data.detections : [];
+          if (Number.isFinite(data.inf_ms)) state.simYoloInfMs = data.inf_ms;
+        } else {
+          state.simYoloActive = false;
+          state.simYoloDetections = null;
+        }
+      } catch {
+        state.simYoloActive = false;
+      } finally {
+        simYoloInFlight = false;
+      }
+    },
+    'image/jpeg',
+    0.72,
+  );
+}
+
 let lastBrowserEstopPressed = false;
 
 function readSimGamepadInput() {
@@ -1841,6 +1911,7 @@ function loop(now) {
   state.fpsSmooth = state.fpsSmooth * 0.9 + (1000 / dtMs) * 0.1;
 
   if (state.operatingMode === 'simulator') {
+    updateSimulationYolo(now);
     updateSimulationController(now);
     const gp = readSimGamepadInput();
     if (gp?.estopPressed) {
@@ -1887,6 +1958,7 @@ function loop(now) {
       scenario: state.simScenario,
       windMode: state.simWindMode,
       simRthActive: state.simRthActive,
+      externalDetections: state.simYoloActive ? state.simYoloDetections : null,
       externalControl: null,
     };
 
@@ -1897,6 +1969,9 @@ function loop(now) {
       dtSec,
       state.targetDragging,
     );
+    if (state.simYoloActive && Number.isFinite(state.simYoloInfMs)) {
+      nextState.yoloInfMs = state.simYoloInfMs;
+    }
     state.simState = nextState;
     if (preApproachCompleted) state.preApproachActive = false;
     if (state.simRthActive && nextState.simRthState === 'COMPLETE') {
@@ -1963,6 +2038,8 @@ function loop(now) {
     operatingMode: state.operatingMode,
     inspectorOpen: state.inspectorOpen,
     simState: state.simState,
+    simYoloActive: state.simYoloActive,
+    simYoloDetections: state.simYoloDetections,
     allowedClasses: state.allowedClasses,
     liveImg: state.liveImg,
     mjpegImg: state.mjpegImg,

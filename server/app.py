@@ -277,6 +277,26 @@ def create_app(
         code = 409 if res.get("reason") == "tracking_active" else 200
         return JSONResponse(res, status_code=code)
 
+    @app.post("/api/sim/infer")
+    async def post_sim_infer(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        if not hasattr(engine, "infer_simulation_frame"):
+            raise HTTPException(status_code=501, detail="not_supported")
+        raw = await request.body()
+        if not raw or len(raw) > 512 * 1024:
+            raise HTTPException(status_code=400, detail="invalid_frame_size")
+        import cv2
+        import numpy as np
+
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise HTTPException(status_code=400, detail="invalid_image")
+        classes_hdr = request.headers.get("X-Allowed-Classes", "")
+        allowed = [c.strip() for c in classes_hdr.split(",") if c.strip()] or None
+        res = await asyncio.to_thread(engine.infer_simulation_frame, frame, allowed)
+        return JSONResponse(res)
+
     @app.get("/video")
     async def get_video(request: Request) -> StreamingResponse:
         _require_cookie(request)

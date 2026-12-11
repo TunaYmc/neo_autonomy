@@ -126,6 +126,21 @@ test("flightEngine 3D ray-box occlusion & 3 multi-targets", () => {
   assert(clear === false, "clear line-of-sight");
 });
 
+test("flightEngine externalDetections overrides 3D ground-truth bbox when YOLO misses", () => {
+  const s = createInitialSimState();
+  s.trackState = "LOCKED";
+  const { nextState } = stepSimulator(s, {
+    flightMode: "Follow",
+    profile: "Dengeli",
+    followDistanceMultiplier: 1.0,
+    maxSpeedPct: 55,
+    isTracking: true,
+    externalDetections: [],
+  }, {}, 1 / 60, false);
+  assert(nextState.trackState === "KALMAN_COAST", "empty YOLO detections trigger KALMAN_COAST");
+  assert(nextState.rawBbox === null, "rawBbox is null when YOLO returns nothing");
+});
+
 test("flightEngine.triggerEmergencyStop zeros sticks and halts tracking", () => {
   const s = createInitialSimState();
   s.yaw = 0.5;
