@@ -1369,9 +1369,29 @@ input[type="range"].apple-slider::-webkit-slider-thumb:hover {
 }
 
 #settings-tabs {
-  margin: 12px 20px 0;
+  margin: 12px 0;
+  display: flex;
+  gap: 5px;
   flex-wrap: wrap;
 }
+
+.settings-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; list-style: none; }
+.conn-pill[hidden] { display: none; }
+.settings-summary::-webkit-details-marker { display: none; }
+.settings-summary strong { display: block; color: var(--text-primary); font-size: 13px; font-weight: 650; }
+.settings-summary small { display: block; margin-top: 4px; color: var(--text-secondary); font-size: 11px; }
+.settings-summary:focus-visible { outline: 2px solid var(--apple-blue); outline-offset: 5px; border-radius: 4px; }
+.settings-chevron { color: var(--text-secondary); font-size: 18px; transition: transform .2s ease; }
+.settings-panel[open] .settings-chevron { transform: rotate(180deg); }
+.settings-content { padding-top: 4px; }
+.settings-tabs .seg-btn { flex: 1 1 auto; min-height: 32px; font-size: 11px; border-radius: 8px; }
+.settings-tabs .seg-btn.is-active { background: rgba(10, 132, 255, .22); color: var(--text-primary); }
+#settings-body { display: grid; gap: 7px; }
+.settings-actions { display: flex; gap: 8px; margin-top: 12px; }
+.settings-actions button { flex: 1; }
+.setting-ctrl input:disabled, .setting-ctrl select:disabled { opacity: .45; cursor: not-allowed; }
+.setting-ctrl input[type="number"] { width: 76px; }
+.setting-ctrl select { max-width: 130px; }
 
 .setting-row {
   display: flex;

@@ -239,7 +239,7 @@
             <div class="segmented-control is-full" id="op-mode-segment" role="group" aria-label="Çalışma Modu">
               <div class="segmented-slider" id="op-mode-slider" aria-hidden="true"></div>
               <button type="button" class="seg-btn is-active" data-opmode="live_ws" aria-pressed="true">
-                Canlı Bağlantı (WS)
+                Canlı uçuş
               </button>
               <button type="button" class="seg-btn" data-opmode="simulator" aria-pressed="false">
                 Simülatör Modu
@@ -256,56 +256,17 @@
             </div>
           </section>
 
-          <!-- Live WebSocket & MJPEG Connection Card (Shown in Live WS Mode) -->
           <section class="glass-card" id="ws-config-card">
-            <div class="card-head">
-              <h2 class="card-title">WebSocket & Video Akışı</h2>
-              <span class="card-meta tabular-val" id="ws-latency-badge">WS: 0 ms</span>
-            </div>
-
-            <div class="field-group">
-              <label for="ws-url-input">WebSocket Adresi (30 Hz)</label>
-              <input
-                id="ws-url-input"
-                type="text"
-                class="glass-input"
-                value="/ws"
-                placeholder="/ws"
-              />
-            </div>
-
-            <div class="field-group">
-              <label for="ws-token-input">Erişim Tokenı (Opsiyonel / Çerez Otomatik)</label>
-              <input
-                id="ws-token-input"
-                type="password"
-                class="glass-input"
-                placeholder="HttpOnly oturum çerezi aktif"
-                autocomplete="off"
-              />
-            </div>
-
-            <div class="field-group">
-              <label for="mjpeg-url-input">MJPEG Akış URL</label>
-              <input
-                id="mjpeg-url-input"
-                type="text"
-                class="glass-input"
-                value="/video"
-                placeholder="/video"
-              />
-            </div>
-
+            <div class="card-head"><h2 class="card-title">Bağlantı ve demo</h2><span class="card-meta" id="ws-latency-badge">—</span></div>
             <input id="demoFileInput" type="file" accept=".mp4,.mov,.avi,.png,.jpg,.jpeg,.webp,.bmp" hidden />
-            <div class="btn-row-2">
-              <button type="button" class="secondary-btn" id="btn-demo-upload">
-                Demo Video / Görsel
-              </button>
-              <button type="button" class="primary-btn" id="btn-ws-connect">
-                Yeniden Bağlan
-              </button>
-            </div>
+            <div class="btn-row-2"><button type="button" class="secondary-btn" id="btn-demo-upload">Demo video / görsel</button><button type="button" class="secondary-btn" id="btn-ws-connect">Yeniden bağlan</button></div>
           </section>
+          <details class="glass-card settings-panel" id="settings-panel">
+            <summary class="settings-summary"><span><strong>Gelişmiş ayarlar</strong><small id="settings-mode-label">Uçuş, RTH ve güvenlik</small></span><span class="settings-chevron">⌄</span></summary>
+            <div class="settings-content"><div class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Ayar grupları"></div>
+            <div id="settings-errors" class="ai-error" role="alert" hidden></div><div id="settings-body"></div>
+            <div class="settings-actions"><button type="button" class="secondary-btn" id="btn-reset-settings">Varsayılanlar</button><button type="button" class="primary-btn" id="btn-apply-settings">Uygula</button></div></div>
+          </details>
 
           <!-- Autonomy & Circle Parameters -->
           <section class="glass-card">
@@ -353,8 +314,8 @@
                   id="orbit-speed-slider"
                   type="range"
                   class="apple-slider"
-                  min="5"
-                  max="50"
+                  min="15"
+                  max="60"
                   step="1"
                   value="20"
                 />
@@ -647,33 +608,6 @@
           </div>
         </div>
       </div>
-      <!-- Advanced Settings Modal (/api/settings/schema) -->
-      <div
-        class="modal-backdrop"
-        id="settings-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="settings-modal-title"
-        hidden
-      >
-        <div class="modal-sheet liquid-glass">
-          <div class="modal-header">
-            <div>
-              <h2 id="settings-modal-title" class="modal-title">Gelişmiş Uçuş Ayarları</h2>
-              <p class="modal-subtitle">Atomik doğrulama ile kalibrasyon profiline kaydedilir</p>
-            </div>
-            <button type="button" class="secondary-btn" id="btn-close-settings">Kapat</button>
-          </div>
-          <div class="segmented-control" id="settings-tabs" role="tablist" aria-label="Ayar Sekmeleri"></div>
-          <div id="settings-errors" class="ai-error" role="alert" hidden></div>
-          <div class="modal-body" id="settings-body"></div>
-          <div class="modal-footer">
-            <button type="button" class="secondary-btn" id="btn-reset-settings">Varsayılanlara Dön</button>
-            <button type="button" class="primary-btn" id="btn-apply-settings">Uygula</button>
-          </div>
-        </div>
-      </div>
-
       <!-- System Diagnostics Modal (/api/diag) -->
       <div
         class="modal-backdrop"

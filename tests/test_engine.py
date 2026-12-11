@@ -369,6 +369,20 @@ def _make_engine(tmp_dir: str, dual_touch: bool = True, dual_ok: bool = True):
 
 
 class TestFlightEngine(unittest.TestCase):
+    def test_simulation_settings_are_isolated_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, *_ = _make_engine(tmp)
+            original = eng.config.deadzone_area_ratio
+            self.assertTrue(eng._handle_command(Command(220, 'set_simulation_interlock', {'enabled': True})).ok)
+            ack = eng._handle_command(Command(221, 'simulation_apply_settings', {'values': {'deadzone_area_ratio': 0.30}}))
+            self.assertTrue(ack.ok)
+            self.assertAlmostEqual(eng._simulation_pd.deadzone_area_ratio, 0.30)
+            self.assertEqual(eng.config.deadzone_area_ratio, original)
+            self.assertFalse(eng._handle_command(Command(222, 'simulation_apply_settings', {'values': {'rth_enabled': True}})).ok)
+            self.assertFalse(eng._handle_command(Command(223, 'simulation_apply_settings', {'values': {'deadzone_area_ratio': 999}})).ok)
+            self.assertTrue(eng._handle_command(Command(224, 'simulation_reset_settings', {})).ok)
+            self.assertEqual(eng._simulation_pd.deadzone_area_ratio, original)
+
     def test_simulation_interlock_blocks_live_motion_and_requires_centered_sticks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             eng, adb, *_ = _make_engine(tmp)

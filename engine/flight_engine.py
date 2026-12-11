@@ -1576,6 +1576,24 @@ class FlightEngine:
             self._simulation_interlock = False
             self._simulation_pd = None
             return CommandAck(cmd.cmd_id, True, "ok", {"simulation_interlock": False})
+        if name in ("simulation_apply_settings", "simulation_reset_settings"):
+            if not self._simulation_interlock or self._simulation_pd is None:
+                return CommandAck(cmd.cmd_id, False, "simulation_interlock_required")
+            supported = {"deadzone_x_px", "deadzone_area_ratio", "min_effective_stick", "circle_feedforward_yaw_gain"}
+            values = ({key: value for key, value in get_default_settings_dict().items() if key in supported}
+                      if name == "simulation_reset_settings" else args.get("values"))
+            if not isinstance(values, dict) or any(key not in supported for key in values):
+                return CommandAck(cmd.cmd_id, False, "unsupported_simulation_setting")
+            valid, cleaned, errors = validate_settings_dict(values)
+            if not valid:
+                return CommandAck(cmd.cmd_id, False, "validation_failed", {"errors": errors})
+            pd = self._simulation_pd
+            for key, value in cleaned.items():
+                setattr(pd.config, key, value)
+            pd.deadzone_x_px = min(float(pd.config.deadzone_x_px), 6.0)
+            pd.deadzone_area_ratio = float(pd.config.deadzone_area_ratio)
+            pd.set_min_effective_stick(float(pd.config.min_effective_stick))
+            return CommandAck(cmd.cmd_id, True, "ok", {"values": cleaned})
         if name == "simulation_pd_reset":
             if not self._simulation_interlock or self._simulation_pd is None:
                 return CommandAck(cmd.cmd_id, False, "simulation_interlock_required")

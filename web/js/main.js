@@ -96,6 +96,7 @@ const state = {
 
 const blackbox = new BlackboxBuffer();
 let toastTimer = null;
+let confirmedOrbit = { direction: 1, speed: 25 };
 let lastFocusedBeforeModal = null;
 let diagPollTimer = null;
 
@@ -139,9 +140,6 @@ const btnCollapseInspector = document.getElementById('btn-collapse-inspector');
 const btnReopenInspector = document.getElementById('btn-reopen-inspector');
 
 const wsConfigCard = document.getElementById('ws-config-card');
-const wsUrlInput = /** @type {HTMLInputElement} */ (document.getElementById('ws-url-input'));
-const wsTokenInput = /** @type {HTMLInputElement} */ (document.getElementById('ws-token-input'));
-const mjpegUrlInput = /** @type {HTMLInputElement} */ (document.getElementById('mjpeg-url-input'));
 const wsLatencyBadge = document.getElementById('ws-latency-badge');
 const btnWsConnect = document.getElementById('btn-ws-connect');
 const wsDropBanner = document.getElementById('ws-drop-banner');
@@ -230,6 +228,8 @@ const wsClient = new GcsWsClient({
     state.simGamepad = gamepad?.connected && [gamepad.lx, gamepad.ly, gamepad.rx, gamepad.ry].every(Number.isFinite) ? gamepad : null;
     const locked = snap.link?.simulation_interlock;
     if (typeof locked === 'boolean' && !modeSwitchPending && locked !== (state.operatingMode === 'simulator')) {
+      simSettingsDraft = null;
+      simSettingsInitial = null;
       state.isTracking = false;
       state.operatingMode = locked ? 'simulator' : 'live_ws';
       opModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
@@ -324,8 +324,16 @@ const wsClient = new GcsWsClient({
       if (snap.orbit) {
         state.orbitDirection = snap.orbit.direction === -1 ? -1 : 1;
         state.orbitSpeedPct = Math.round(Number(snap.orbit.speed_pct || 0.2) * 100);
+        confirmedOrbit = { direction: state.orbitDirection, speed: state.orbitSpeedPct };
+        if (Number.isFinite(snap.orbit.min_pct)) orbitSpeedSlider.min = String(Math.round(snap.orbit.min_pct * 100));
+        if (Number.isFinite(snap.orbit.max_pct)) orbitSpeedSlider.max = String(Math.round(snap.orbit.max_pct * 100));
         orbitSpeedSlider.value = String(state.orbitSpeedPct);
         valOrbitSpeed.textContent = `%${state.orbitSpeedPct}`;
+        circleParamsBox.querySelectorAll('.mini-seg-btn').forEach((b) => {
+          const active = Number(b.dataset.orbit) === state.orbitDirection;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
       }
     }
 
@@ -484,7 +492,7 @@ function syncConnectionUi() {
   simQuickDock.hidden = !isSim;
   inspectorSubtitle.textContent = isSim
     ? 'Simülatör · 60 Hz Kontrol'
-    : 'Canlı WebSocket · 30 Hz Telemetri';
+    : 'Canlı uçuş · Telemetri';
 
   if (isSim) {
     connPill.dataset.status = 'sim';
@@ -755,6 +763,8 @@ opModeSegment.addEventListener('click', async (e) => {
     }
   }
 
+  simSettingsDraft = null;
+  simSettingsInitial = null;
   state.isTracking = false;
   state.preApproachActive = false;
   setCalibrationPickMode(null);
@@ -777,10 +787,11 @@ opModeSegment.addEventListener('click', async (e) => {
     connectLiveWsAndVideo();
   }
   syncConnectionUi();
+  if (settingsPanel.open) loadSettingsSchema();
 });
 
 function connectLiveWsAndVideo() {
-  const mjpegUrl = (mjpegUrlInput.value || '/video').trim();
+  const mjpegUrl = '/video';
   if (mjpegUrl) {
     state.mjpegReady = false;
     state.mjpegImg.onload = () => {
@@ -799,7 +810,7 @@ function connectLiveWsAndVideo() {
     state.wsStatus !== 'connecting' &&
     state.wsStatus !== 'reconnecting'
   ) {
-    wsClient.connect(wsUrlInput.value.trim() || '/ws');
+    wsClient.connect('/ws');
   }
 }
 
@@ -842,6 +853,24 @@ profileSegment.addEventListener('click', (e) => {
 });
 
 // Circle Orbit Direction & Speed
+function sendOrbitSettings(direction, speed) {
+  sendWs('set_orbit_params', { direction, speed_pct: speed / 100 }, (ack) => {
+    if (ack?.ok) {
+      confirmedOrbit = { direction: ack.d.direction, speed: Math.round(ack.d.speed_pct * 100) };
+      return;
+    }
+    state.orbitDirection = confirmedOrbit.direction;
+    state.orbitSpeedPct = confirmedOrbit.speed;
+    orbitSpeedSlider.value = String(confirmedOrbit.speed);
+    valOrbitSpeed.textContent = `%${confirmedOrbit.speed}`;
+    circleParamsBox.querySelectorAll('.mini-seg-btn').forEach((b) => {
+      const active = Number(b.dataset.orbit) === confirmedOrbit.direction;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-pressed', String(active));
+    });
+    showToast(`Circle ayarı uygulanamadı: ${ack?.reason || 'bağlantı hatası'}`);
+  });
+}
 circleParamsBox.addEventListener('click', (e) => {
   const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.mini-seg-btn'));
   if (!btn || !btn.dataset.orbit) return;
@@ -853,7 +882,7 @@ circleParamsBox.addEventListener('click', (e) => {
     b.setAttribute('aria-pressed', String(active));
   });
   if (state.operatingMode === 'live_ws') {
-    sendWs('set_orbit_params', { direction: dir, speed_pct: clamp(state.orbitSpeedPct / 100, 0.15, 0.6) });
+    sendOrbitSettings(dir, state.orbitSpeedPct);
   }
 });
 
@@ -882,10 +911,7 @@ orbitSpeedSlider.addEventListener('input', () => {
   state.orbitSpeedPct = val;
   valOrbitSpeed.textContent = `%${val}`;
   if (state.operatingMode === 'live_ws') {
-    sendWs('set_orbit_params', {
-      direction: state.orbitDirection,
-      speed_pct: clamp(val / 100, 0.15, 0.6),
-    });
+    sendOrbitSettings(state.orbitDirection, val);
   }
 });
 
@@ -1455,16 +1481,21 @@ document.getElementById('btn-download-md').addEventListener('click', () => {
 });
 
 // Advanced Settings Modal (/api/settings/schema)
-const settingsModal = document.getElementById('settings-modal');
+const settingsPanel = document.getElementById('settings-panel');
+const settingsModeLabel = document.getElementById('settings-mode-label');
 const settingsTabsEl = document.getElementById('settings-tabs');
 const settingsBodyEl = document.getElementById('settings-body');
 const settingsErrEl = document.getElementById('settings-errors');
 let settingsSchema = [];
 let settingsDraft = {};
+let simSettingsDraft = null;
+let simSettingsInitial = null;
+const simSettingsKeys = ['deadzone_x_px', 'deadzone_area_ratio', 'min_effective_stick', 'circle_feedforward_yaw_gain'];
 let activeSettingsTab = 'Uçuş & Kontrol';
 
 function renderSettingsModal() {
   const tabs = [...new Set(settingsSchema.map((s) => s.tab))];
+  settingsModeLabel.textContent = state.operatingMode === 'simulator' ? 'Simülasyon · geçici ayarlar' : 'Uçuş, RTH ve güvenlik';
   if (!tabs.includes(activeSettingsTab) && tabs.length) activeSettingsTab = tabs[0];
   settingsTabsEl.innerHTML = '';
   for (const tab of tabs) {
@@ -1494,16 +1525,16 @@ function renderSettingsModal() {
       inp.checked = Boolean(settingsDraft[item.key]);
       inp.onchange = () => { settingsDraft[item.key] = inp.checked; };
       ctrl.appendChild(inp);
-    } else if (item.type === 'choice' && Array.isArray(item.choices)) {
+    } else if (item.type === 'combo' && Array.isArray(item.options)) {
       const sel = document.createElement('select');
-      for (const ch of item.choices) {
+      for (const ch of item.options) {
         const opt = document.createElement('option');
-        opt.value = ch;
-        opt.textContent = ch;
-        if (String(settingsDraft[item.key]) === String(ch)) opt.selected = true;
+        opt.value = String(ch.value);
+        opt.textContent = ch.label;
+        if (String(settingsDraft[item.key]) === String(ch.value)) opt.selected = true;
         sel.appendChild(opt);
       }
-      sel.onchange = () => { settingsDraft[item.key] = sel.value; };
+      sel.onchange = () => { settingsDraft[item.key] = item.options.find((o) => String(o.value) === sel.value)?.value; };
       ctrl.appendChild(sel);
     } else if (item.type === 'int' || item.type === 'double') {
       const inp = document.createElement('input');
@@ -1523,6 +1554,11 @@ function renderSettingsModal() {
       inp.onchange = () => { settingsDraft[item.key] = inp.value; };
       ctrl.appendChild(inp);
     }
+    if (state.operatingMode === 'simulator' && !simSettingsKeys.includes(item.key)) {
+      ctrl.querySelectorAll('input, select').forEach((input) => { input.disabled = true; });
+      info.querySelector('.setting-desc').textContent += ' · Simülasyonda desteklenmiyor';
+    }
+    ctrl.querySelectorAll('input, select').forEach((input) => input.setAttribute('aria-label', item.title));
     row.appendChild(info);
     row.appendChild(ctrl);
     settingsBodyEl.appendChild(row);
@@ -1532,30 +1568,49 @@ function renderSettingsModal() {
 async function loadSettingsSchema() {
   try {
     const res = await fetch('/api/settings/schema');
-    if (!res.ok) return;
+    if (!res.ok) throw new Error('settings unavailable');
     const data = await res.json();
     settingsSchema = data.schema || [];
-    settingsDraft = { ...(data.values || {}) };
+    if (state.operatingMode === 'simulator') {
+      if (!simSettingsDraft) {
+        simSettingsInitial = { ...(data.values || {}) };
+        simSettingsDraft = { ...simSettingsInitial };
+      }
+      settingsDraft = { ...simSettingsDraft };
+    } else {
+      settingsDraft = { ...(data.values || {}) };
+      simSettingsDraft = null;
+      simSettingsInitial = null;
+    }
     renderSettingsModal();
-  } catch {}
+  } catch {
+    settingsErrEl.textContent = 'Ayarlar yüklenemedi. Sunucu bağlantısını kontrol edin.';
+    settingsErrEl.hidden = false;
+  }
 }
 
-document.getElementById('btn-open-settings')?.addEventListener('click', async () => {
-  settingsErrEl.hidden = true;
-  await loadSettingsSchema();
-  openModal(settingsModal);
-});
-document.getElementById('btn-close-settings')?.addEventListener('click', () => closeModal(settingsModal));
+document.getElementById('btn-open-settings')?.addEventListener('click', () => { settingsPanel.open = true; settingsPanel.scrollIntoView({behavior: 'smooth', block: 'start'}); });
+settingsPanel.addEventListener('toggle', () => { if (settingsPanel.open) loadSettingsSchema(); });
 document.getElementById('btn-reset-settings')?.addEventListener('click', () => {
-  sendWs('reset_settings_defaults', {}, async (ack) => {
+  if (state.operatingMode === 'simulator') {
+    wsClient.sendCommand('simulation_reset_settings', {}, (ack) => {
+      if (ack?.ok) { simSettingsDraft = { ...settingsDraft, ...(ack.d?.values || {}) }; settingsDraft = { ...simSettingsDraft }; renderSettingsModal(); }
+      else { settingsErrEl.textContent = 'Simülasyon ayarları sıfırlanamadı.'; settingsErrEl.hidden = false; }
+    });
+  } else sendWs('reset_settings_defaults', {}, async (ack) => {
     if (ack && ack.ok) await loadSettingsSchema();
+    else { settingsErrEl.textContent = 'Ayarlar sıfırlanamadı.'; settingsErrEl.hidden = false; }
   });
 });
 document.getElementById('btn-apply-settings')?.addEventListener('click', () => {
   settingsErrEl.hidden = true;
-  sendWs('apply_settings', { values: settingsDraft }, (ack) => {
+  const isSim = state.operatingMode === 'simulator';
+  const values = isSim ? Object.fromEntries(simSettingsKeys.map((key) => [key, settingsDraft[key]])) : settingsDraft;
+  const send = isSim ? wsClient.sendCommand.bind(wsClient) : sendWs;
+  send(isSim ? 'simulation_apply_settings' : 'apply_settings', { values }, (ack) => {
     if (ack && ack.ok) {
-      closeModal(settingsModal);
+      if (isSim) simSettingsDraft = { ...settingsDraft };
+      settingsPanel.open = false;
       showToast('Gelişmiş ayarlar uygulandı');
       return;
     }
@@ -1751,7 +1806,7 @@ function loop(now) {
     hudFps.textContent = `${Math.round(fps)} FPS`;
     hudLatency.textContent = `${Math.round(lat)} ms`;
     hudCmdJerk.textContent = `jerk ${jerk.toFixed(2)}`;
-    wsLatencyBadge.textContent = `WS: ${Math.round(state.liveWsMs)} ms`;
+    wsLatencyBadge.textContent = `Bağlantı: ${Math.round(state.liveWsMs)} ms`;
 
     dockErrX.textContent = errX >= 0 ? `+${errX.toFixed(3)}` : errX.toFixed(3);
     dockErrDist.textContent = errDist >= 0 ? `+${errDist.toFixed(3)}` : errDist.toFixed(3);
@@ -1770,8 +1825,6 @@ function loop(now) {
 }
 
 // Boot Live WS + MJPEG stream on startup (same-origin /ws & /video)
-wsUrlInput.value = '/ws';
-mjpegUrlInput.value = '/video';
 
 // Initialize segmented slider pills & boot RAF loop
 let wasMobileViewport = window.innerWidth <= 640;
