@@ -55,6 +55,8 @@ export function summarizeBlackbox(frames) {
   let sumJerk = 0;
   let maxJerk = 0;
   let sumAbsErrX = 0;
+  let sumLockedErrX = 0;
+  let lockedFrames = 0;
   let maxAbsErrX = 0;
   let activeTrackingFrames = 0;
   let kalmanCoastFrames = 0;
@@ -70,6 +72,10 @@ export function summarizeBlackbox(frames) {
       sumAbsErrX += ax;
       if (ax > maxAbsErrX) maxAbsErrX = ax;
       activeTrackingFrames++;
+      if (f.track_state === 'LOCKED') {
+        sumLockedErrX += ax;
+        lockedFrames++;
+      }
     }
     if (f.track_state === 'KALMAN_COAST') kalmanCoastFrames++;
     if (f.track_state === 'LOST') lostFrames++;
@@ -93,6 +99,7 @@ export function summarizeBlackbox(frames) {
     avgCmdJerk: sumJerk / jerkDenom,
     maxCmdJerk: maxJerk,
     avgCenteringDevPct: activeTrackingFrames > 0 ? (sumAbsErrX / activeTrackingFrames) * 100 : 0,
+    lockedCenteringDevPct: lockedFrames > 0 ? (sumLockedErrX / lockedFrames) * 100 : 0,
     maxCenteringDevPct: maxAbsErrX * 100,
     kalmanCoastFrames,
     lostFrames,
@@ -194,7 +201,7 @@ export function generateFlightReportMarkdown(frames) {
 | Metrik | Değer | Değerlendirme |
 | :--- | :--- | :--- |
 | Ortalama Komut Sarsıntısı (\`cmd_jerk\`) | \`${summary.avgCmdJerk.toFixed(4)}\` (Maks: \`${summary.maxCmdJerk.toFixed(4)}\`) | ${jerkHealth} |
-| Ortalama Merkezleme / Yörünge Sapması | \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`) | ${centeringHealth} |
+| Ortalama Merkezleme / Yörünge Sapması | \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Kilitli: \`%${(summary.lockedCenteringDevPct || 0).toFixed(2)}\` · Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`) | ${centeringHealth} |
 | \`KALMAN_COAST\` Kare Sayısı | \`${summary.kalmanCoastFrames}\` | Engel arkası kestirim süresi |
 | \`LOST\` Kare Sayısı | \`${summary.lostFrames}\` | Hedef kaybı yaşanan kareler |
 

@@ -482,13 +482,13 @@ class PDController:
             if self.min_effective_stick > 1e-6:
                 ff_cap = min(0.08, 0.55 * self.orbit_speed_pct) * float(self.left_max_radius)
                 yaw_ff = self._clamp(yaw_ff, ff_cap)
-            p_yaw = self.kp_yaw * err_x * left_max_offset
-            d_yaw = self.kd_yaw * d_err_x * left_max_offset
+            p_yaw = (self.kp_yaw * 1.45) * err_x * left_max_offset
+            d_yaw = (self.kd_yaw * 1.30) * d_err_x * left_max_offset
             # Anti-windup adaptive yaw trim removes steady-state err_x during continuous orbit
             if abs(err_x) <= 0.35:
                 self._circle_yaw_integral = self._clamp(
-                    self._circle_yaw_integral + (err_x * 0.45 * safe_dt * left_max_offset),
-                    0.22 * left_max_offset,
+                    self._circle_yaw_integral + (err_x * 0.85 * safe_dt * left_max_offset),
+                    0.28 * left_max_offset,
                 )
             raw_pd = p_yaw + d_yaw
             pre_expo_yaw = yaw_ff + raw_pd
