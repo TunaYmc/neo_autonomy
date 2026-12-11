@@ -297,6 +297,28 @@ def create_app(
         res = await asyncio.to_thread(engine.infer_simulation_frame, frame, allowed)
         return JSONResponse(res)
 
+    @app.post("/api/sim/select")
+    async def post_sim_select(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        if not hasattr(engine, "select_simulation_target"):
+            raise HTTPException(status_code=501, detail="not_supported")
+        body = await request.json()
+        fx = float(body.get("fx", -1))
+        fy = float(body.get("fy", -1))
+        res = engine.select_simulation_target(fx, fy)
+        return JSONResponse(res)
+
+    @app.post("/api/sim/rth")
+    async def post_sim_rth(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        if not hasattr(engine, "step_simulation_rth"):
+            raise HTTPException(status_code=501, detail="not_supported")
+        body = await request.json()
+        action = str(body.get("action", "step"))
+        dt = float(body.get("dt", 0.05))
+        res = engine.step_simulation_rth(action=action, dt=dt)
+        return JSONResponse(res)
+
     @app.get("/video")
     async def get_video(request: Request) -> StreamingResponse:
         _require_cookie(request)

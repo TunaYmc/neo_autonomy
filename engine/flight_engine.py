@@ -215,6 +215,12 @@ class FlightEngine:
         self._controller_connected: bool = False
         self._simulation_interlock: bool = False
         self._simulation_pd: Optional[PDController] = None
+        self._sim_tracker: Optional[VisionTracker] = None
+        self._sim_rth: Optional[RTHController] = None
+        self._sim_rth_active: bool = False
+        self._sim_last_frame: Optional[np.ndarray] = None
+        self._sim_last_detections: List[Any] = []
+        self._sim_tracker_lock = threading.Lock()
         self._controller_active: bool = False
         self._metrics_sampler = get_system_metrics_sampler()
         self._dt_samples_ms: Deque[float] = deque(maxlen=512)
@@ -349,23 +355,9 @@ class FlightEngine:
     def infer_simulation_frame(
         self, frame_bgr: np.ndarray, allowed_classes: Optional[List[str]] = None
     ) -> Dict[str, Any]:
-        """Run isolated YOLOv8 inference on a clean 3D simulator frame without mutating live tracker/ADB."""
+        """Run isolated VisionTracker (YOLOv8 + ByteTrack + HSV Re-ID + Kalman) on a 3D simulator frame."""
         if not self._simulation_interlock:
             return {"ok": False, "reason": "simulation_interlock_required", "detections": []}
-        lock = getattr(self.tracker, "_lock", None)
-        if lock is not None:
-            lock.acquire()
-        try:
-            model = getattr(self.tracker, "model", None)
-            device = getattr(self.tracker, "device", "cpu")
-            default_classes = list(getattr(self.config, "yolo_classes", [0, 1, 2, 3, 5, 7]))
-            conf_thres = float(getattr(self.config, "yolo_conf_threshold", 0.25))
-            imgsz = int(getattr(self.config, "yolo_imgsz", 640))
-        finally:
-            if lock is not None:
-                lock.release()
-        if model is None:
-            return {"ok": False, "reason": "model_not_ready", "detections": []}
 
         class_name_to_id = {
             "person": 0,
@@ -378,14 +370,78 @@ class FlightEngine:
             "dog": 16,
         }
         id_to_class_name = {v: k for k, v in class_name_to_id.items()}
+
+        lock = getattr(self.tracker, "_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            model = getattr(self.tracker, "model", None)
+            device = getattr(self.tracker, "device", "cpu")
+            default_classes = list(getattr(self.config, "yolo_classes", [0, 1, 2, 3, 5, 7]))
+            conf_thres = float(getattr(self.config, "yolo_conf_threshold", 0.25))
+            imgsz = int(getattr(self.config, "yolo_imgsz", 640))
+        finally:
+            if lock is not None:
+                lock.release()
+
+        if model is None:
+            return {"ok": False, "reason": "model_not_ready", "detections": []}
+
+        fh, fw = frame_bgr.shape[:2]
+        if fw <= 0 or fh <= 0:
+            return {"ok": False, "reason": "invalid_frame", "detections": []}
+
         if allowed_classes:
             classes = [class_name_to_id[c] for c in allowed_classes if c in class_name_to_id] or default_classes
         else:
             classes = default_classes
 
-        fh, fw = frame_bgr.shape[:2]
-        if fw <= 0 or fh <= 0:
-            return {"ok": False, "reason": "invalid_frame", "detections": []}
+        sx = 1280.0 / float(fw)
+        sy = 576.0 / float(fh)
+
+        # Prefer full isolated VisionTracker (ByteTrack + HSV Re-ID + Kalman) when initialized
+        if self._sim_tracker is not None:
+            with self._sim_tracker_lock:
+                if getattr(self._sim_tracker, "model", None) is None:
+                    self._sim_tracker.model = model
+                self._sim_tracker.config.yolo_classes = classes
+                t0 = time.perf_counter()
+                res = self._sim_tracker.update(frame_bgr)
+                inf_ms = (time.perf_counter() - t0) * 1000.0
+                self._sim_last_frame = frame_bgr
+                self._sim_last_detections = list(getattr(res, "detections", []) or [])
+
+                def _scale_det(d: Any) -> Dict[str, Any]:
+                    cname = id_to_class_name.get(int(getattr(d, "cls_id", 0)), str(getattr(d, "label", "hedef")))
+                    return {
+                        "track_id": int(getattr(d, "track_id", 0)),
+                        "x1": round(float(d.x1) * sx, 2),
+                        "y1": round(float(d.y1) * sy, 2),
+                        "x2": round(float(d.x2) * sx, 2),
+                        "y2": round(float(d.y2) * sy, 2),
+                        "conf": round(float(getattr(d, "conf", 0.0)), 3),
+                        "className": cname,
+                        "label": cname,
+                    }
+
+                dets = [_scale_det(d) for d in self._sim_last_detections]
+                locked = _scale_det(res.locked_target) if getattr(res, "locked_target", None) is not None else None
+                kpred = None
+                if getattr(res, "kalman_pred", None) is not None:
+                    kx, ky = res.kalman_pred
+                    kpred = [round(float(kx) * sx, 2), round(float(ky) * sy, 2)]
+                return {
+                    "ok": True,
+                    "tracker_mode": "vision_tracker",
+                    "detections": dets,
+                    "locked_target": locked,
+                    "track_state": str(getattr(res, "track_state", "STANDBY")),
+                    "smooth_cx": round(float(res.smooth_cx) * sx, 2) if getattr(res, "smooth_cx", None) is not None else None,
+                    "smooth_cy": round(float(res.smooth_cy) * sy, 2) if getattr(res, "smooth_cy", None) is not None else None,
+                    "smooth_height": round(float(res.smooth_height) * sy, 2) if getattr(res, "smooth_height", None) is not None else None,
+                    "kalman_pred": kpred,
+                    "inf_ms": round(inf_ms, 2),
+                }
 
         t0 = time.perf_counter()
         results = model.predict(
@@ -397,9 +453,6 @@ class FlightEngine:
             verbose=False,
         )
         inf_ms = (time.perf_counter() - t0) * 1000.0
-        sx = 1280.0 / float(fw)
-        sy = 576.0 / float(fh)
-
         detections: List[Dict[str, Any]] = []
         if results and len(results) > 0 and getattr(results[0], "boxes", None) is not None:
             boxes = results[0].boxes
@@ -425,6 +478,57 @@ class FlightEngine:
                     }
                 )
         return {"ok": True, "detections": detections, "inf_ms": round(inf_ms, 2)}
+
+    def select_simulation_target(self, fx: float, fy: float, fw: int = 1280, fh: int = 576) -> Dict[str, Any]:
+        """Select/clear target on the isolated simulator VisionTracker using logical (fx, fy)."""
+        if not self._simulation_interlock or self._sim_tracker is None:
+            return {"ok": False, "reason": "simulation_interlock_required"}
+        with self._sim_tracker_lock:
+            if fx < 0 or fy < 0:
+                self._sim_tracker.clear_target()
+                return {"ok": True, "locked_id": None}
+            frame = self._sim_last_frame
+            if frame is None:
+                return {"ok": False, "reason": "no_sim_frame"}
+            ih, iw = frame.shape[:2]
+            px = (float(fx) / max(1.0, float(fw))) * float(iw)
+            py = (float(fy) / max(1.0, float(fh))) * float(ih)
+            det = self._sim_tracker.select_target_at(px, py)
+            if det is None:
+                self._sim_tracker.clear_target()
+                return {"ok": True, "locked_id": None}
+            return {"ok": True, "locked_id": int(det.track_id)}
+
+    def step_simulation_rth(self, action: str = "step", dt: float = 0.05) -> Dict[str, Any]:
+        """Run isolated real RTHController in simulation mode without touching ADB."""
+        if not self._simulation_interlock or self._sim_rth is None:
+            return {"ok": False, "reason": "simulation_interlock_required"}
+        if action == "start":
+            self._sim_rth.start(self.rth._profile, self._safe_mode_enabled)
+            self._sim_rth_active = True
+            return {"ok": True, "active": True, "state": str(self._sim_rth.state)}
+        if action == "cancel":
+            self._sim_rth.cancel("USER_CANCEL", is_emergency=False)
+            self._sim_rth_active = False
+            return {"ok": True, "active": False, "state": str(self._sim_rth.state)}
+        if not self._sim_rth_active:
+            return {"ok": True, "active": False, "state": "IDLE"}
+        out = self._sim_rth.step(self._sim_last_frame, self._sim_last_detections, dt=max(0.008, min(0.25, float(dt))))
+        if out.should_stop:
+            self._sim_rth_active = False
+        return {
+            "ok": True,
+            "active": self._sim_rth_active,
+            "state": str(out.state),
+            "should_stop": bool(out.should_stop),
+            "stop_reason": out.stop_reason,
+            "scan_step": int(out.scan_step),
+            "total_steps": int(out.total_steps),
+            "matched_corr": float(out.matched_corr),
+            "yaw_cmd": float(out.yaw_cmd),
+            "pitch_cmd": float(out.pitch_cmd),
+            "throttle_cmd": float(out.throttle_cmd),
+        }
 
     def auto_calibrate_from_frame(self) -> Dict[str, Any]:
         """Detect left/right virtual joysticks on latest frame and enqueue calibration update."""
@@ -1650,11 +1754,19 @@ class FlightEngine:
                 self._simulation_pd = copy.deepcopy(self.pd) if ok else None
                 if self._simulation_pd is not None:
                     self._simulation_pd.reset()
+                if ok:
+                    self._sim_tracker = VisionTracker(copy.deepcopy(self.config), load_model=False)
+                    self._sim_tracker.model = getattr(self.tracker, "model", None)
+                    self._sim_rth = RTHController(self.config)
+                    self._sim_rth_active = False
                 return CommandAck(cmd.cmd_id, bool(ok), "ok" if ok else "release_failed", {"simulation_interlock": True})
             if any(abs(float(axis)) > 0.10 for axis in self._last_ds_sticks[:4]):
                 return CommandAck(cmd.cmd_id, False, "sticks_not_centered")
             self._simulation_interlock = False
             self._simulation_pd = None
+            self._sim_tracker = None
+            self._sim_rth = None
+            self._sim_rth_active = False
             return CommandAck(cmd.cmd_id, True, "ok", {"simulation_interlock": False})
         if name in ("simulation_apply_settings", "simulation_reset_settings"):
             if not self._simulation_interlock or self._simulation_pd is None:
@@ -1687,17 +1799,46 @@ class FlightEngine:
                 if not all(math.isfinite(value) for value in values):
                     raise ValueError("non-finite")
                 cx, width, height, target_height, dt, speed, orbit = values
+                cy = float(args.get("cy", 288.0))
+                if not math.isfinite(cy) or not (0 <= cy <= 576):
+                    cy = 288.0
                 mode = args.get("mode")
                 if mode not in ("FOLLOW", "CIRCLE") or not (0 <= cx <= 1280 and 1 <= width <= 1280 and 1 <= height <= 576 and 1 <= target_height <= 576 and 0 < dt <= 0.25 and 0.1 <= speed <= 1.0 and 0.0 <= orbit <= 1.0):
                     raise ValueError("out of range")
                 pd = self._simulation_pd
                 if pd.mode != mode:
                     pd.set_mode(mode)
+                pd.set_min_effective_stick(0.0 if mode == "CIRCLE" else float(pd.config.min_effective_stick))
                 pd.set_speed_limit(min(speed, self.pd.speed_limit_pct))
                 pd.set_orbit_speed(orbit)
                 pd.set_orbit_direction(-1 if args.get("direction") == -1 else 1)
-                output = pd.compute(target_cx=cx, current_area=width * height, target_area=width * target_height, frame_width=1280, joy_cx=1003, joy_cy=434, left_joy_cx=348, left_joy_cy=430, dt=dt, current_height=height, target_height=target_height)
-                return CommandAck(cmd.cmd_id, True, "ok", {"roll": output.post_slew_roll / pd.right_max_radius, "pitch": output.post_slew_pitch / pd.right_max_radius, "yaw": output.post_slew_yaw / pd.left_max_radius, "throttle": 0.0})
+                output = pd.compute(
+                    target_cx=cx,
+                    current_area=width * height,
+                    target_area=width * target_height,
+                    frame_width=1280,
+                    joy_cx=1003,
+                    joy_cy=434,
+                    left_joy_cx=348,
+                    left_joy_cy=430,
+                    dt=dt,
+                    current_height=height,
+                    target_height=target_height,
+                    target_cy=cy,
+                    frame_height=576,
+                )
+                thr = (430.0 - float(output.left_touch_y)) / max(1.0, float(pd.left_max_radius)) if output.left_touch_y is not None else 0.0
+                return CommandAck(
+                    cmd.cmd_id,
+                    True,
+                    "ok",
+                    {
+                        "roll": output.post_slew_roll / pd.right_max_radius,
+                        "pitch": output.post_slew_pitch / pd.right_max_radius,
+                        "yaw": output.post_slew_yaw / pd.left_max_radius,
+                        "throttle": max(-1.0, min(1.0, thr)),
+                    },
+                )
             except (KeyError, TypeError, ValueError, OverflowError):
                 return CommandAck(cmd.cmd_id, False, "invalid_args")
         if self._simulation_interlock and name not in ("stop_control", "shutdown"):

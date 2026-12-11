@@ -1854,6 +1854,16 @@ class CenterLockTests(unittest.TestCase):
                 self.assertAlmostEqual(det["y1"], 144.0, places=1)
                 self.assertAlmostEqual(det["x2"], 480.0, places=1)
                 self.assertAlmostEqual(det["y2"], 432.0, places=1)
+
+                # Verify isolated RTH simulation step works without touching ADB
+                from core.rth_controller import RTHController
+                eng._sim_rth = RTHController(AppConfig())
+                rth_start = eng.step_simulation_rth("start")
+                self.assertTrue(rth_start["ok"])
+                self.assertTrue(rth_start["active"])
+                rth_cancel = eng.step_simulation_rth("cancel")
+                self.assertTrue(rth_cancel["ok"])
+                self.assertFalse(rth_cancel["active"])
             finally:
                 eng.shutdown()
 

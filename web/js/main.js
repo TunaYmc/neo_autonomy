@@ -1107,6 +1107,13 @@ document.getElementById('btn-pilot-reset')?.addEventListener('click', () => {
 document.getElementById('btn-rth-start')?.addEventListener('click', () => {
   if (state.operatingMode === 'simulator') {
     state.simRthActive = !state.simRthActive;
+    if (state.wsStatus === 'connected') {
+      fetch('/api/sim/rth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: state.simRthActive ? 'start' : 'cancel' }),
+      }).catch(() => {});
+    }
     showToast(state.simRthActive ? 'Simüle RTH başlatıldı' : 'Simüle RTH iptal edildi');
     return;
   }
@@ -1270,7 +1277,7 @@ canvas.addEventListener('pointerdown', (e) => {
       canvas.setPointerCapture(e.pointerId);
       return;
     }
-    // Check if user clicked any other visible target (real YOLO detection or 3D scene target)
+    // Check if user clicked any other visible target (real YOLO/VisionTracker detection or 3D scene target)
     if (state.simYoloActive && Array.isArray(state.simYoloDetections)) {
       const hitDet = state.simYoloDetections.find((d) => isPointInBBox(x, y, d, 16));
       if (hitDet) {
@@ -1278,6 +1285,11 @@ canvas.addEventListener('pointerdown', (e) => {
         state.simState.emaBbox = { ...hitDet };
         state.simState.kalmanPredBbox = null;
         state.simState.trackState = 'LOCKED';
+        fetch('/api/sim/select', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fx: x, fy: y }),
+        }).catch(() => {});
         showToast(`YOLO hedef kilitlendi: ${hitDet.className || 'hedef'}`);
         return;
       }
@@ -1294,6 +1306,13 @@ canvas.addEventListener('pointerdown', (e) => {
       state.simState.emaBbox = hitTgt.bbox ? { ...hitTgt.bbox } : null;
       state.simState.kalmanPredBbox = null;
       state.simState.trackState = 'LOCKED';
+      if (state.simYoloActive) {
+        fetch('/api/sim/select', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fx: x, fy: y }),
+        }).catch(() => {});
+      }
       showToast(`Hedef kilitlendi: ${hitTgt.label || hitTgt.className}`);
       return;
     }
@@ -1302,6 +1321,13 @@ canvas.addEventListener('pointerdown', (e) => {
     state.simState.trackState = 'IDLE';
     state.simState.emaBbox = null;
     state.simState.kalmanPredBbox = null;
+    if (state.simYoloActive) {
+      fetch('/api/sim/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fx: -1, fy: -1 }),
+      }).catch(() => {});
+    }
   } else {
     const fx = (x / VIEWPORT_WIDTH) * state.liveFrameW;
     const fy = (y / VIEWPORT_HEIGHT) * state.liveFrameH;
@@ -1458,6 +1484,13 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (state.operatingMode === 'simulator') {
       state.simRthActive = !state.simRthActive;
+      if (state.wsStatus === 'connected') {
+        fetch('/api/sim/rth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: state.simRthActive ? 'start' : 'cancel' }),
+        }).catch(() => {});
+      }
       showToast(state.simRthActive ? 'Simüle RTH başlatıldı' : 'Simüle RTH iptal edildi');
     } else {
       sendWs('toggle_rth', {});
@@ -1801,7 +1834,7 @@ function updateSimulationController(now) {
   simPdLastRequest = now;
   simPdPending = true;
   wsClient.sendCommand('simulation_pd_step', {
-    cx: (box.x1 + box.x2) / 2, width: box.x2 - box.x1, height: box.y2 - box.y1,
+    cx: (box.x1 + box.x2) / 2, cy: (box.y1 + box.y2) / 2, width: box.x2 - box.x1, height: box.y2 - box.y1,
     target_height: 210 / state.followDistanceMultiplier, dt,
     mode: state.flightMode === 'Circle' ? 'CIRCLE' : state.flightMode === 'Manual' ? 'MANUAL' : 'FOLLOW',
     speed: state.maxSpeedPct / 100, orbit: state.orbitSpeedPct / 100, direction: state.orbitDirection,
@@ -1959,7 +1992,7 @@ function loop(now) {
       windMode: state.simWindMode,
       simRthActive: state.simRthActive,
       externalDetections: state.simYoloActive ? state.simYoloDetections : null,
-      externalControl: null,
+      externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || null,
     };
 
     const { nextState, preApproachCompleted } = stepSimulator(
