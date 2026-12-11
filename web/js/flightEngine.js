@@ -111,6 +111,10 @@ export function createInitialSimState() {
     cmdJerk: 0,
     dronePitchDeg: 0,
     droneRollDeg: 0,
+    droneYawDeg: 0,
+    droneYawRate: 0,
+    worldForwardM: 0,
+    worldLateralM: 0,
     batteryPct: 88.0,
     altitudeM: 12.4,
     speedMs: 0.0,
@@ -479,9 +483,13 @@ export function stepSimulator(state, params, keys, dtSecRaw, isTargetDragging) {
   const inertia = 0.22; // DJI Neo fiziksel ivmelenme/frenleme ataleti
   next.dronePitchDeg = state.dronePitchDeg * (1 - inertia) + next.pitch * 4.5 * inertia;
   next.droneRollDeg = state.droneRollDeg * (1 - inertia) + next.roll * 5.5 * inertia;
+  next.droneYawRate = (state.droneYawRate || 0) * (1 - inertia) + next.yaw * 75 * inertia;
+  next.droneYawDeg = ((state.droneYawDeg || 0) + next.droneYawRate * dtSec + 360) % 360;
 
   const effPitch = next.dronePitchDeg / 4.5;
   const effRoll = next.droneRollDeg / 5.5;
+  next.worldForwardM = (state.worldForwardM || 0) + effPitch * 3.2 * dtSec;
+  next.worldLateralM = (state.worldLateralM || 0) + effRoll * 3.2 * dtSec;
 
   if (!isTargetDragging) {
     next.targetX = clamp(next.targetX - next.yaw * 145 * dtSec, 70, VIEWPORT_WIDTH - 70);

@@ -83,6 +83,29 @@ test("simulator uses supplied Python controller output", () => {
   approx(nextState.pitch, -0.08, 0.001);
 });
 
+test("flightEngine.stepSimulator updates 4-axis camera motion (Yaw/Throttle + Roll/Pitch)", () => {
+  let s = createInitialSimState();
+  const startAlt = s.altitudeM;
+  s.manualStickOverride = { leftX: 0.8, leftY: 0.6, rightX: 0.7, rightY: 0.9 };
+  const params = {
+    flightMode: "Manual",
+    profile: "Dengeli",
+    maxSpeedPct: 80,
+    followDistanceMultiplier: 1.0,
+    orbitDirection: 1,
+    orbitSpeedPct: 20,
+    isTracking: false,
+    preApproachActive: false,
+  };
+  for (let i = 0; i < 10; i++) {
+    s = stepSimulator(s, params, {}, 1 / 60, false).nextState;
+  }
+  assert(s.droneYawDeg > 0, "Left stick Yaw rotates camera heading");
+  assert(s.altitudeM > startAlt, "Left stick Throttle climbs altitude");
+  assert(s.worldLateralM > 0 && s.droneRollDeg > 0, "Right stick Roll strafes and banks");
+  assert(s.worldForwardM > 0 && s.dronePitchDeg > 0, "Right stick Pitch moves forward and pitches");
+});
+
 test("wsClient.GcsWsClient resolves relative /ws URL", () => {
   const client = new GcsWsClient({});
   const resolved = client._resolveWsUrl("/ws");

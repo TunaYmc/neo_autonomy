@@ -293,7 +293,10 @@ function drawFullBleedSimBackground(ctx, w, h, sim) {
   const horizonShift = sim.dronePitchDeg * (h / 80);
   ctx.translate(-cx, -cy + horizonShift);
 
-  const horizonY = h * 0.42;
+  const alt = Number.isFinite(sim.altitudeM) ? sim.altitudeM : 12.4;
+  const altOffset = Math.max(-22, Math.min(48, (alt - 12.4) * 1.4));
+  const altScale = Math.max(0.38, Math.min(2.1, 12.4 / Math.max(2.5, alt)));
+  const horizonY = h * 0.42 - altOffset;
 
   const skyGrad = ctx.createLinearGradient(0, -140, 0, horizonY);
   skyGrad.addColorStop(0, '#050811');
@@ -315,26 +318,75 @@ function drawFullBleedSimBackground(ctx, w, h, sim) {
   ctx.lineTo(w + 160, horizonY);
   ctx.stroke();
 
-  drawPerspectiveGrid(ctx, w, h, horizonY, sim.yaw * 65);
+  drawHorizonCompass(ctx, w, horizonY, sim.droneYawDeg || 0);
+  drawPerspectiveGrid(ctx, w, h, horizonY, {
+    yawDeg: sim.droneYawDeg || 0,
+    forwardM: sim.worldForwardM || 0,
+    lateralM: sim.worldLateralM || 0,
+    altScale,
+  });
   ctx.restore();
 }
 
-function drawPerspectiveGrid(ctx, w, h, horizonY, lateralShift) {
+function drawHorizonCompass(ctx, w, horizonY, yawDeg) {
   ctx.save();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-  ctx.lineWidth = 1;
-  const vpX = w / 2 - lateralShift;
+  const pxPerDeg = 6;
+  const cx = w / 2;
+  const cardinals = { 0: 'K', 90: 'D', 180: 'G', 270: 'B' };
+  ctx.font = '600 10px "SF Mono", ui-monospace, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
 
-  for (let i = -12; i <= 12; i++) {
+  for (let deg = 0; deg < 360; deg += 15) {
+    let diff = ((deg - yawDeg + 540) % 360) - 180;
+    const x = cx + diff * pxPerDeg;
+    if (x < -40 || x > w + 40) continue;
+    const isCardinal = deg % 90 === 0;
+    const tickH = isCardinal ? 8 : deg % 45 === 0 ? 5 : 3;
+    ctx.strokeStyle = isCardinal ? 'rgba(100, 210, 255, 0.55)' : 'rgba(255, 255, 255, 0.22)';
     ctx.beginPath();
-    ctx.moveTo(vpX + i * 28, horizonY);
-    ctx.lineTo(vpX + i * 230, h + 160);
+    ctx.moveTo(x, horizonY);
+    ctx.lineTo(x, horizonY - tickH);
+    ctx.stroke();
+    if (isCardinal) {
+      ctx.fillStyle = 'rgba(100, 210, 255, 0.72)';
+      ctx.fillText(cardinals[deg], x, horizonY - 10);
+    }
+  }
+  ctx.restore();
+}
+
+function drawPerspectiveGrid(ctx, w, h, horizonY, cam) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.065)';
+  ctx.lineWidth = 1;
+
+  const yawRad = ((cam.yawDeg || 0) * Math.PI) / 180;
+  const yawWrap = (((cam.yawDeg || 0) % 15) + 15) % 15;
+  const yawShiftPx = (yawWrap / 15) * 90;
+  const lateralPhase = (((cam.lateralM || 0) % 1) + 1) % 1;
+  const vpX = w / 2 - yawShiftPx * 0.5;
+  const spacingTop = 28 * cam.altScale;
+  const spacingBot = 230 * cam.altScale;
+  const lateralShiftBot = lateralPhase * spacingBot;
+  const lateralShiftTop = lateralPhase * spacingTop;
+
+  for (let i = -18; i <= 18; i++) {
+    const topX = vpX + i * spacingTop - lateralShiftTop + Math.sin(yawRad) * 0;
+    const botX = vpX + i * spacingBot - lateralShiftBot - yawShiftPx * 2.2;
+    ctx.beginPath();
+    ctx.moveTo(topX, horizonY);
+    ctx.lineTo(botX, h + 160);
     ctx.stroke();
   }
 
-  for (let r = 1; r <= 10; r++) {
-    const t = Math.pow(r / 10, 1.85);
-    const y = horizonY + t * (h - horizonY + 120);
+  const forwardPhase = (((cam.forwardM || 0) % 1) + 1) % 1;
+  const numRows = 11;
+  for (let r = 0; r < numRows; r++) {
+    const frac = (r + forwardPhase) / numRows;
+    if (frac <= 0.02) continue;
+    const t = Math.pow(frac, 1.85);
+    const y = horizonY + t * (h - horizonY + 140);
     ctx.beginPath();
     ctx.moveTo(-160, y);
     ctx.lineTo(w + 160, y);
