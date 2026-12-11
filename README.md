@@ -80,6 +80,8 @@ Kurulumu tamamladıktan sonra her kullanımda yalnızca şu adımları izleyin:
    - Varsayılan video kaynağı `--source direct` (pencere açmadan `scrcpy-server` ham H.264 + PyAV ile doğrudan akış; başarısız olursa otomatik olarak `WindowCaptureSource` yedeğine düşer).
    - İsteğe bağlı pencere yakalama modu: `python web_main.py --source window`.
 
+Simülatörde FOLLOW/CIRCLE için sentetik hedef ölçümleri, canlı sistemde kullanılan Python PD kontrolcüsünün ayrı bir örneğine gönderilir (yaklaşık 20 Hz); görüntü ve hareket modeli tarayıcıda çalışır. Simülasyon gerçek YOLO tespiti, RTH, ADB veya dron fiziğinin birebir testi değildir. Fiziksel kumanda kullanıldığında simülasyon modunda uygulamanın canlı dokunma komutları kilitlenir; canlı moda dönmeden önce kumanda çubuklarını ortalayın. Gerçek cihaz güvenliğini uçuşsuz testlerle ayrıca doğrulayın.
+
 ---
 
 ## Güvenlik Modeli ve Kısayollar

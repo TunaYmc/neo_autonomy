@@ -75,6 +75,14 @@ test("flightEngine.triggerEmergencyStop zeros sticks and halts tracking", () => 
   approx(stopped.pitch, 0);
 });
 
+test("simulator uses supplied Python controller output", () => {
+  const sim = createInitialSimState();
+  const params = { flightMode: "Follow", profile: "Dengeli", maxSpeedPct: 40, followDistanceMultiplier: 1, isTracking: true, allowedClasses: new Set(["person"]), externalControl: { yaw: 0.12, pitch: -0.08, roll: 0, throttle: 0 } };
+  const { nextState } = stepSimulator(sim, params, {}, 1 / 60, false);
+  approx(nextState.yaw, 0.12, 0.001);
+  approx(nextState.pitch, -0.08, 0.001);
+});
+
 test("wsClient.GcsWsClient resolves relative /ws URL", () => {
   const client = new GcsWsClient({});
   const resolved = client._resolveWsUrl("/ws");

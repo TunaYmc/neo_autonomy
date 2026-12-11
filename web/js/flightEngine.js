@@ -427,6 +427,11 @@ export function stepSimulator(state, params, keys, dtSecRaw, isTargetDragging) {
     rawThrottle = next.manualStickOverride?.leftY ?? 0;
     rawRoll = next.manualStickOverride?.rightX ?? 0;
     rawPitch = next.manualStickOverride?.rightY ?? 0;
+  } else if (params.externalControl) {
+    rawYaw = params.externalControl.yaw;
+    rawPitch = params.externalControl.pitch;
+    rawRoll = params.externalControl.roll;
+    rawThrottle = params.externalControl.throttle;
   } else {
     const pd = computePDControl(
       next.errX,
@@ -452,10 +457,11 @@ export function stepSimulator(state, params, keys, dtSecRaw, isTargetDragging) {
   next.prevPitch = state.pitch;
   next.prevRoll = state.roll;
 
-  next.yaw = applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, preset.decelSlew);
-  next.pitch = applyAsymmetricSlew(state.pitch, rawPitch, dtSec, preset.accelSlew, preset.decelSlew);
-  next.roll = applyAsymmetricSlew(state.roll, rawRoll, dtSec, preset.accelSlew, preset.decelSlew);
-  next.throttle = applyAsymmetricSlew(
+  const useExternal = params.externalControl && params.flightMode !== 'Manual';
+  next.yaw = useExternal ? rawYaw : applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, preset.decelSlew);
+  next.pitch = useExternal ? rawPitch : applyAsymmetricSlew(state.pitch, rawPitch, dtSec, preset.accelSlew, preset.decelSlew);
+  next.roll = useExternal ? rawRoll : applyAsymmetricSlew(state.roll, rawRoll, dtSec, preset.accelSlew, preset.decelSlew);
+  next.throttle = useExternal ? rawThrottle : applyAsymmetricSlew(
     state.throttle,
     rawThrottle,
     dtSec,

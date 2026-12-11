@@ -121,6 +121,10 @@ export function renderHudCanvas(canvas, ctx, frameState) {
     if (frameState.livePilotCandidateBbox) {
       drawFocusBrackets(ctx, frameState.livePilotCandidateBbox, '#30D158', 'PİLOT ADAYI', true);
     }
+    if (frameState.liveRthCandidate) {
+      const p = frameState.liveRthCandidate;
+      drawFocusBrackets(ctx, p, p.confirmed ? '#30D158' : '#FFD60A', `${p.confirmed ? 'HOME · Pilot onaylandı' : 'Pilot adayı'} · ${p.reason}`, true);
+    }
   }
 
   if (tState === 'IDLE' && rawBox) {

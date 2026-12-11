@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 import ctypes
+import copy
 from dataclasses import asdict
 import math
 from pathlib import Path
@@ -176,6 +177,7 @@ class FlightEngine:
         self._rth_last_corr: float = 0.0
         self._rth_last_stop_reason: str = ""
         self._rth_last_output: Optional[RTHStepOutput] = None
+        self._rth_result_until: float = 0.0
         self._pilot_capture_mode: bool = False
         self._pilot_candidate_bbox: Optional[Tuple[float, float, float, float]] = None
         self._blackbox_bookmark_count: int = 0
@@ -211,6 +213,8 @@ class FlightEngine:
         self._state_seq: int = 0
         self._snapshot: Dict[str, Any] = {}
         self._controller_connected: bool = False
+        self._simulation_interlock: bool = False
+        self._simulation_pd: Optional[PDController] = None
         self._controller_active: bool = False
         self._metrics_sampler = get_system_metrics_sampler()
         self._dt_samples_ms: Deque[float] = deque(maxlen=512)
@@ -729,7 +733,7 @@ class FlightEngine:
                 self.emergency_stop()
             self._publish_snapshot()
             return
-        if hasattr(self.dualsense, "consume_rth_hold_event") and self.dualsense.consume_rth_hold_event():
+        if hasattr(self.dualsense, "consume_rth_hold_event") and self.dualsense.consume_rth_hold_event() and not self._simulation_interlock:
             if self._rth_active:
                 self._stop_rth("USER_CANCEL", emergency=True)
             else:
@@ -1556,6 +1560,51 @@ class FlightEngine:
         name = cmd.name
         args = cmd.args or {}
 
+        if name == "set_simulation_interlock":
+            enabled = args.get("enabled")
+            if not isinstance(enabled, bool):
+                return CommandAck(cmd.cmd_id, False, "invalid_args")
+            if enabled:
+                self._simulation_interlock = True
+                ok = self._stop_rth("USER_CANCEL", emergency=True) if self._rth_active else self._set_tracking(False, emergency=True)
+                self._simulation_pd = copy.deepcopy(self.pd) if ok else None
+                if self._simulation_pd is not None:
+                    self._simulation_pd.reset()
+                return CommandAck(cmd.cmd_id, bool(ok), "ok" if ok else "release_failed", {"simulation_interlock": True})
+            if any(abs(float(axis)) > 0.10 for axis in self._last_ds_sticks[:4]):
+                return CommandAck(cmd.cmd_id, False, "sticks_not_centered")
+            self._simulation_interlock = False
+            self._simulation_pd = None
+            return CommandAck(cmd.cmd_id, True, "ok", {"simulation_interlock": False})
+        if name == "simulation_pd_reset":
+            if not self._simulation_interlock or self._simulation_pd is None:
+                return CommandAck(cmd.cmd_id, False, "simulation_interlock_required")
+            self._simulation_pd.reset()
+            return CommandAck(cmd.cmd_id, True, "ok")
+        if name == "simulation_pd_step":
+            if not self._simulation_interlock or self._simulation_pd is None:
+                return CommandAck(cmd.cmd_id, False, "simulation_interlock_required")
+            try:
+                values = [float(args[key]) for key in ("cx", "width", "height", "target_height", "dt", "speed", "orbit")]
+                if not all(math.isfinite(value) for value in values):
+                    raise ValueError("non-finite")
+                cx, width, height, target_height, dt, speed, orbit = values
+                mode = args.get("mode")
+                if mode not in ("FOLLOW", "CIRCLE") or not (0 <= cx <= 1280 and 1 <= width <= 1280 and 1 <= height <= 576 and 1 <= target_height <= 576 and 0 < dt <= 0.25 and 0.1 <= speed <= 1.0 and 0.0 <= orbit <= 1.0):
+                    raise ValueError("out of range")
+                pd = self._simulation_pd
+                if pd.mode != mode:
+                    pd.set_mode(mode)
+                pd.set_speed_limit(min(speed, self.pd.speed_limit_pct))
+                pd.set_orbit_speed(orbit)
+                pd.set_orbit_direction(-1 if args.get("direction") == -1 else 1)
+                output = pd.compute(target_cx=cx, current_area=width * height, target_area=width * target_height, frame_width=1280, joy_cx=1003, joy_cy=434, left_joy_cx=348, left_joy_cy=430, dt=dt, current_height=height, target_height=target_height)
+                return CommandAck(cmd.cmd_id, True, "ok", {"roll": output.post_slew_roll / pd.right_max_radius, "pitch": output.post_slew_pitch / pd.right_max_radius, "yaw": output.post_slew_yaw / pd.left_max_radius, "throttle": 0.0})
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return CommandAck(cmd.cmd_id, False, "invalid_args")
+        if self._simulation_interlock and name not in ("stop_control", "shutdown"):
+            return CommandAck(cmd.cmd_id, False, "simulation_interlock")
+
         if name == "toggle_tracking":
             return self._cmd_toggle_tracking(cmd.cmd_id)
         if name == "stop_control":
@@ -2295,6 +2344,8 @@ class FlightEngine:
         self, lx: float, ly: float, rx: float, ry: float, is_active: bool
     ) -> None:
         """PORT: MainWindow._on_dualsense_manual_sticks"""
+        if self._simulation_interlock:
+            return
         if self.demo_source.is_demo_mode:
             return
         fw, fh = self._last_frame_w, self._last_frame_h
@@ -2524,7 +2575,11 @@ class FlightEngine:
             self.rth.cancel(stop_reason, is_emergency=emergency)
         rel_ok = self._release_touch_or_alarm(emergency=emergency)
         self._rth_active = False
-        self._rth_last_output = None
+        if stop_reason in ("PILOT_FOUND", "PILOT_REACHED") and self._rth_last_output is not None:
+            self._rth_result_until = time.monotonic() + 3.0
+        else:
+            self._rth_last_output = None
+            self._rth_result_until = 0.0
         self.dualsense.set_autonomous_active(False)
         self.tracker.set_active_model_mode("det")
         self.inference_worker.clear_latest_result()
@@ -2708,6 +2763,10 @@ class FlightEngine:
                     else ()
                 ),
                 pilot_candidate_bbox=self._pilot_candidate_bbox,
+                rth_candidate_bbox=(tuple(float(getattr(self._rth_last_output.matched_det, name)) for name in ("x1", "y1", "x2", "y2")) if (self._rth_active or time.monotonic() < self._rth_result_until) and self._rth_last_output is not None and self._rth_last_output.matched_det is not None else None),
+                rth_selection_reason=self._rth_last_output.selection_reason if (self._rth_active or time.monotonic() < self._rth_result_until) and self._rth_last_output is not None else "",
+                rth_pilot_confirmed=self._rth_last_output.pilot_confirmed if (self._rth_active or time.monotonic() < self._rth_result_until) and self._rth_last_output is not None else False,
+                simulation_interlock=self._simulation_interlock,
             )
 
     def shutdown(self) -> None:

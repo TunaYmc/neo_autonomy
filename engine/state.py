@@ -101,6 +101,10 @@ def build_state_snapshot(
     pilot_locked: bool = False,
     pilot_colors: Tuple[Tuple[str, float], ...] = (),
     pilot_candidate_bbox: Optional[Tuple[int, int, int, int]] = None,
+    rth_candidate_bbox: Optional[Tuple[float, float, float, float]] = None,
+    rth_selection_reason: str = "",
+    rth_pilot_confirmed: bool = False,
+    simulation_interlock: bool = False,
 ) -> Dict[str, Any]:
     """Build a JSON-serializable state snapshot dict."""
     detections: List[Dict[str, Any]] = []
@@ -218,6 +222,7 @@ def build_state_snapshot(
         "link": {
             "controller_connected": bool(controller_connected),
             "controller_active": bool(controller_active),
+            "simulation_interlock": bool(simulation_interlock),
         },
         "keys": {
             "toggle_tracking": str(key_toggle_tracking),
@@ -239,5 +244,8 @@ def build_state_snapshot(
             "pilot_locked": bool(pilot_locked),
             "pilot_colors": [[str(c), round(float(w), 3)] for c, w in pilot_colors],
             "pilot_candidate_bbox": list(pilot_candidate_bbox) if pilot_candidate_bbox is not None else None,
+            "candidate_bbox": list(rth_candidate_bbox) if rth_candidate_bbox is not None else None,
+            "selection_reason": str(rth_selection_reason),
+            "pilot_confirmed": bool(rth_pilot_confirmed),
         },
     }

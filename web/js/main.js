@@ -57,6 +57,7 @@ const state = {
   liveDetections: [],
   liveLockedId: null,
   livePilotCandidateBbox: null,
+  liveRthCandidate: null,
   liveBbox: null,
   liveEmaBbox: null,
   liveKalmanPred: null,
@@ -69,6 +70,7 @@ const state = {
   liveAltitudeM: null,
   liveSpeedMs: null,
   phoneConnected: null,
+  simGamepad: null,
   liveErrX: 0,
   liveErrDist: 0,
   liveCmdJerk: 0,
@@ -202,6 +204,7 @@ const wsClient = new GcsWsClient({
   onStatusChange(status) {
     state.wsStatus = status;
     if (status !== 'connected') state.phoneConnected = null;
+    if (status !== 'connected') state.simGamepad = null;
     syncConnectionUi();
   },
   onRtt(rttMs) {
@@ -223,6 +226,27 @@ const wsClient = new GcsWsClient({
   onTelemetry(snap) {
     if (!snap || typeof snap !== 'object') return;
     state.phoneConnected = typeof snap.status?.phone_ok === 'boolean' ? snap.status.phone_ok : null;
+    const gamepad = snap.dualsense;
+    state.simGamepad = gamepad?.connected && [gamepad.lx, gamepad.ly, gamepad.rx, gamepad.ry].every(Number.isFinite) ? gamepad : null;
+    const locked = snap.link?.simulation_interlock;
+    if (typeof locked === 'boolean' && !modeSwitchPending && locked !== (state.operatingMode === 'simulator')) {
+      state.isTracking = false;
+      state.operatingMode = locked ? 'simulator' : 'live_ws';
+      opModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
+        const active = btn.dataset.opmode === state.operatingMode;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+      if (locked) {
+        state.mjpegReady = false;
+        state.mjpegImg.removeAttribute('src');
+      } else {
+        state.simGamepad = null;
+        connectLiveWsAndVideo();
+      }
+      syncTrackingButtonUi();
+      positionSegmentedSlider(opModeSegment, opModeSlider);
+    }
     syncConnectionUi();
     if (state.operatingMode !== 'live_ws') return;
     const fw = snap.frame_w > 0 ? snap.frame_w : VIEWPORT_WIDTH;
@@ -268,6 +292,7 @@ const wsClient = new GcsWsClient({
 
     const rth = snap.rth || {};
     state.liveRth = rth;
+    state.liveRthCandidate = scaleBboxToLogical(rth.candidate_bbox, fw, fh, { reason: rth.selection_reason || '', confirmed: Boolean(rth.pilot_confirmed) });
     state.livePilotCandidateBbox = rth.pilot_capture_mode
       ? scaleBboxToLogical(rth.pilot_candidate_bbox, fw, fh)
       : null;
@@ -711,21 +736,21 @@ opModeSegment.addEventListener('click', async (e) => {
   if (!btn || !btn.dataset.opmode) return;
   const nextMode = btn.dataset.opmode;
   if (nextMode === state.operatingMode || modeSwitchPending) return;
-  if (nextMode === 'simulator') {
-    if (state.wsStatus !== 'connected') {
-      showToast('Simülasyona geçmeden önce sunucu bağlantısını kurun.');
-      return;
-    }
+  if (state.wsStatus !== 'connected') {
+    showToast('Mod değiştirmek için sunucu bağlantısı gerekli.');
+    return;
+  }
+  {
     modeSwitchPending = true;
-    const stopped = await new Promise((resolve) => {
+    const switched = await new Promise((resolve) => {
       let done = false;
       const finish = (ack) => { if (!done) { done = true; clearTimeout(timer); resolve(Boolean(ack?.ok)); } };
       const timer = window.setTimeout(() => finish(null), 2000);
-      sendWs('stop_control', {}, finish);
+      wsClient.sendCommand('set_simulation_interlock', { enabled: nextMode === 'simulator' }, finish);
     });
     modeSwitchPending = false;
-    if (!stopped || state.wsStatus !== 'connected') {
-      showToast('Canlı kontrol durdurulamadı. Kontrolü devralın.');
+    if (!switched || state.wsStatus !== 'connected') {
+      showToast('Mod değiştirilemedi. Kumanda çubuklarını ortalayın ve bağlantıyı kontrol edin.');
       return;
     }
   }
@@ -1574,6 +1599,41 @@ document.getElementById('btn-close-diag')?.addEventListener('click', () => {
 
 let lastFrameTs = performance.now();
 let lastHudDomSyncTs = 0;
+let simPdPending = false;
+let simPdLastRequest = 0;
+let simPdOutput = null;
+let simPdOutputAt = 0;
+let simPdWasActive = false;
+
+function updateSimulationController(now) {
+  const box = state.simState.emaBbox || state.simState.rawBbox;
+  const active = state.isTracking && state.flightMode !== 'Manual' && state.simState.trackState === 'LOCKED' && box && state.wsStatus === 'connected';
+  if (!active) {
+    simPdOutput = null;
+    if (simPdWasActive && state.wsStatus === 'connected') wsClient.sendCommand('simulation_pd_reset', {});
+    simPdWasActive = false;
+    return;
+  }
+  simPdWasActive = true;
+  if (simPdPending || now - simPdLastRequest < 50) return;
+  const dt = Math.min(0.25, Math.max(0.008, (now - (simPdLastRequest || now - 50)) / 1000));
+  simPdLastRequest = now;
+  simPdPending = true;
+  wsClient.sendCommand('simulation_pd_step', {
+    cx: (box.x1 + box.x2) / 2, width: box.x2 - box.x1, height: box.y2 - box.y1,
+    target_height: 210 / state.followDistanceMultiplier, dt,
+    mode: state.flightMode === 'Circle' ? 'CIRCLE' : 'FOLLOW',
+    speed: state.maxSpeedPct / 100, orbit: state.orbitSpeedPct / 100, direction: state.orbitDirection,
+  }, (ack) => {
+    simPdPending = false;
+    if (ack?.ok && ['yaw', 'pitch', 'roll', 'throttle'].every((key) => Number.isFinite(ack.d?.[key])) && state.operatingMode === 'simulator' && state.isTracking && state.simState.trackState === 'LOCKED') {
+      simPdOutput = ack.d;
+      simPdOutputAt = performance.now();
+    } else {
+      simPdOutput = null;
+    }
+  });
+}
 
 function loop(now) {
   const dtMs = Math.max(4, Math.min(50, now - lastFrameTs));
@@ -1582,6 +1642,12 @@ function loop(now) {
   state.fpsSmooth = state.fpsSmooth * 0.9 + (1000 / dtMs) * 0.1;
 
   if (state.operatingMode === 'simulator') {
+    updateSimulationController(now);
+    if (state.simGamepad && state.flightMode === 'Manual') {
+      state.simState.manualStickOverride = { leftX: state.simGamepad.lx, leftY: -state.simGamepad.ly, rightX: state.simGamepad.rx, rightY: -state.simGamepad.ry };
+    } else if (state.flightMode === 'Manual' && !dragCtx.type) {
+      state.simState.manualStickOverride = null;
+    }
     const params = {
       flightMode: state.flightMode,
       profile: state.profile,
@@ -1592,6 +1658,7 @@ function loop(now) {
       isTracking: state.isTracking,
       preApproachActive: state.preApproachActive,
       allowedClasses: state.allowedClasses,
+      externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || { yaw: 0, pitch: 0, roll: 0, throttle: 0 },
     };
 
     const { nextState, preApproachCompleted } = stepSimulator(
@@ -1651,6 +1718,7 @@ function loop(now) {
     liveDetections: state.liveDetections,
     liveLockedId: state.liveLockedId,
     livePilotCandidateBbox: state.livePilotCandidateBbox,
+    liveRthCandidate: state.liveRthCandidate,
     liveBbox: state.liveBbox,
     liveEmaBbox: state.liveEmaBbox,
     liveKalmanPred: state.liveKalmanPred,

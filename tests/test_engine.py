@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -368,6 +369,35 @@ def _make_engine(tmp_dir: str, dual_touch: bool = True, dual_ok: bool = True):
 
 
 class TestFlightEngine(unittest.TestCase):
+    def test_simulation_interlock_blocks_live_motion_and_requires_centered_sticks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, *_ = _make_engine(tmp)
+            self.assertTrue(eng._handle_command(Command(200, "set_simulation_interlock", {"enabled": True})).ok)
+            self.assertEqual(eng._handle_command(Command(201, "toggle_tracking", {})).reason, "simulation_interlock")
+            eng._last_frame_w, eng._last_frame_h = 1280, 720
+            eng._joystick_center, eng._left_joystick_center = (1000, 500), (280, 500)
+            before = len(adb.dual_calls)
+            eng._on_dualsense_manual_sticks(0.5, 0, 0, 0, True)
+            self.assertEqual(len(adb.dual_calls), before)
+            eng._last_ds_sticks = (0.5, 0.0, 0.0, 0.0, True)
+            self.assertEqual(eng._handle_command(Command(202, "set_simulation_interlock", {"enabled": False})).reason, "sticks_not_centered")
+            eng._last_ds_sticks = (0.0, 0.0, 0.0, 0.0, False)
+            self.assertTrue(eng._handle_command(Command(203, "set_simulation_interlock", {"enabled": False})).ok)
+
+    def test_simulation_uses_isolated_real_pd_without_adb_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, *_ = _make_engine(tmp)
+            args = {"cx": 850, "width": 90, "height": 150, "target_height": 210, "dt": 0.05, "speed": 0.4, "orbit": 0.2, "mode": "FOLLOW", "direction": 1}
+            self.assertFalse(eng._handle_command(Command(210, "simulation_pd_step", args)).ok)
+            self.assertTrue(eng._handle_command(Command(211, "set_simulation_interlock", {"enabled": True})).ok)
+            before = len(adb.dual_calls)
+            result = eng._handle_command(Command(212, "simulation_pd_step", args))
+            self.assertTrue(result.ok)
+            self.assertTrue(all(math.isfinite(result.data[k]) for k in ("yaw", "pitch", "roll", "throttle")))
+            self.assertEqual(len(adb.dual_calls), before)
+            self.assertFalse(eng._handle_command(Command(213, "simulation_pd_step", {**args, "cx": float("nan")})).ok)
+            self.assertTrue(eng._handle_command(Command(214, "simulation_pd_reset", {})).ok)
+
     def test_stop_control_is_idempotent_and_reports_release_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             eng, adb, *_ = _make_engine(tmp)
