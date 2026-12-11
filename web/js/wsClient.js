@@ -39,6 +39,7 @@ export class GcsWsClient {
       this.ws = ws;
 
       ws.onopen = () => {
+        if (this.ws !== ws) return;
         this.retryMs = 250;
         this.handlers.onStatusChange("connected");
         clearInterval(this.pingTimer);
@@ -47,6 +48,7 @@ export class GcsWsClient {
       };
 
       ws.onmessage = (event) => {
+        if (this.ws !== ws) return;
         let msg;
         try {
           msg = JSON.parse(event.data);
@@ -98,6 +100,7 @@ export class GcsWsClient {
       ws.onerror = () => {};
 
       ws.onclose = () => {
+        if (this.ws !== ws) return;
         clearInterval(this.pingTimer);
         this.pingSentAt.clear();
         for (const cb of this.pendingAcks.values()) {
@@ -139,7 +142,10 @@ export class GcsWsClient {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       const id = this.cmdSeq++;
       if (typeof cb === "function") {
-        this.pendingAcks.set(id, cb);
+        const timeout = window.setTimeout(() => {
+          if (this.pendingAcks.delete(id)) cb({ ok: false, reason: "timeout", d: {} });
+        }, 2000);
+        this.pendingAcks.set(id, (ack) => { clearTimeout(timeout); cb(ack); });
       }
       this.ws.send(JSON.stringify({ t: "cmd", id, name, args }));
       return true;
@@ -154,11 +160,14 @@ export class GcsWsClient {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     if (this.ws) {
-      try {
-        this.ws.close(1000, isManual ? "client_close" : "reconnect");
-      } catch {}
+      const oldWs = this.ws;
       this.ws = null;
+      try {
+        oldWs.close(1000, isManual ? "client_close" : "reconnect");
+      } catch {}
     }
+    for (const cb of this.pendingAcks.values()) cb({ ok: false, reason: "disconnected", d: {} });
+    this.pendingAcks.clear();
     if (isManual) {
       this.handlers.onStatusChange("disconnected");
     }

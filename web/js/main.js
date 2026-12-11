@@ -65,9 +65,10 @@ const state = {
   liveYoloMs: 0.0,
   liveAgeMs: 0.0,
   liveWsMs: 0,
-  liveBatteryPct: 88,
-  liveAltitudeM: 12.4,
-  liveSpeedMs: 0.0,
+  liveBatteryPct: null,
+  liveAltitudeM: null,
+  liveSpeedMs: null,
+  phoneConnected: null,
   liveErrX: 0,
   liveErrDist: 0,
   liveCmdJerk: 0,
@@ -111,6 +112,8 @@ const ctx = canvas.getContext('2d');
 
 const connPill = document.getElementById('conn-pill');
 const connLabel = document.getElementById('conn-label');
+const phoneLabel = document.getElementById('phone-label');
+const phonePill = document.getElementById('phone-pill');
 const hudBattery = document.getElementById('hud-battery');
 const hudAltitude = document.getElementById('hud-altitude');
 const hudSpeed = document.getElementById('hud-speed');
@@ -198,6 +201,7 @@ function scaleBboxToLogical(bbox, fw, fh, extra = {}) {
 const wsClient = new GcsWsClient({
   onStatusChange(status) {
     state.wsStatus = status;
+    if (status !== 'connected') state.phoneConnected = null;
     syncConnectionUi();
   },
   onRtt(rttMs) {
@@ -213,10 +217,14 @@ const wsClient = new GcsWsClient({
       if (ack.reason === 'read_only') showToast('Salt okunur sekme: kontrol başka sekmede.');
       else if (ack.reason === 'no_locked_target') showToast('Önce sahneden bir hedef seçin.');
       else if (ack.reason === 'invalid_step') showToast('Önce joystick kalibrasyonu ve hedef seçimini tamamlayın.');
+      else if (ack.reason === 'unknown_command') showToast('Bu kontrol sunucu tarafından desteklenmiyor.');
     }
   },
   onTelemetry(snap) {
     if (!snap || typeof snap !== 'object') return;
+    state.phoneConnected = typeof snap.status?.phone_ok === 'boolean' ? snap.status.phone_ok : null;
+    syncConnectionUi();
+    if (state.operatingMode !== 'live_ws') return;
     const fw = snap.frame_w > 0 ? snap.frame_w : VIEWPORT_WIDTH;
     const fh = snap.frame_h > 0 ? snap.frame_h : VIEWPORT_HEIGHT;
     state.liveFrameW = fw;
@@ -404,69 +412,11 @@ const wsClient = new GcsWsClient({
 });
 
 function sendWs(cmd, payload = {}, cb = null) {
-  wsClient.sendCommand(cmd, payload, cb);
-}
-
-let lastManualSendTs = 0;
-let lastManualNonZeroSent = false;
-let lastLiveStickActive = false;
-
-function computeManualControlAxes() {
-  const speedScale = clamp(state.maxSpeedPct / 100, 0.1, 1.0);
-  const kbYaw = (state.keys.d ? 1 : 0) - (state.keys.a ? 1 : 0);
-  const kbThrottle = (state.keys.w ? 1 : 0) - (state.keys.s ? 1 : 0);
-  const kbRoll = (state.keys.arrowRight ? 1 : 0) - (state.keys.arrowLeft ? 1 : 0);
-  const kbPitch = (state.keys.arrowUp ? 1 : 0) - (state.keys.arrowDown ? 1 : 0);
-
-  const ov = state.simState.manualStickOverride;
-  const left_x = Number(clamp(ov?.leftX ?? kbYaw * speedScale, -1, 1).toFixed(4));
-  const left_y = Number(clamp(ov?.leftY ?? kbThrottle * speedScale, -1, 1).toFixed(4));
-  const right_x = Number(clamp(ov?.rightX ?? kbRoll * speedScale, -1, 1).toFixed(4));
-  const right_y = Number(clamp(ov?.rightY ?? kbPitch * speedScale, -1, 1).toFixed(4));
-
-  return { left_x, left_y, right_x, right_y };
-}
-
-function dispatchLiveManualControl(now, forceImmediate = false) {
-  if (state.operatingMode !== 'live_ws' || state.flightMode !== 'Manual') {
-    if (lastManualNonZeroSent) {
-      wsClient.sendCommand('manual_control', { left_x: 0, left_y: 0, right_x: 0, right_y: 0 });
-      lastManualNonZeroSent = false;
-    }
-    if (lastLiveStickActive) {
-      state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
-      state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
-      lastLiveStickActive = false;
-    }
-    return;
+  if (state.operatingMode === 'simulator' || (modeSwitchPending && cmd !== 'stop_control')) {
+    if (cb) cb({ ok: false, reason: 'simulator', d: {} });
+    return false;
   }
-
-  const axes = computeManualControlAxes();
-  const isActive =
-    axes.left_x !== 0 || axes.left_y !== 0 || axes.right_x !== 0 || axes.right_y !== 0;
-
-  if (isActive) {
-    state.liveLeftStick = stickToPixelOffset(axes.left_x, axes.left_y, state.calibration.left);
-    state.liveRightStick = stickToPixelOffset(axes.right_x, axes.right_y, state.calibration.right);
-    lastLiveStickActive = true;
-
-    if (forceImmediate || now - lastManualSendTs >= 50) {
-      lastManualSendTs = now;
-      sendWs('manual_control', axes);
-      lastManualNonZeroSent = true;
-    }
-  } else {
-    if (lastManualNonZeroSent) {
-      lastManualSendTs = now;
-      sendWs('manual_control', { left_x: 0, left_y: 0, right_x: 0, right_y: 0 });
-      lastManualNonZeroSent = false;
-    }
-    if (lastLiveStickActive) {
-      state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
-      state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
-      lastLiveStickActive = false;
-    }
-  }
+  return wsClient.sendCommand(cmd, payload, cb);
 }
 
 // ============================================================================
@@ -517,20 +467,23 @@ function syncConnectionUi() {
   } else {
     connPill.dataset.status = state.wsStatus;
     if (state.wsStatus === 'connected') {
-      connLabel.textContent = 'Bağlı';
+      connLabel.textContent = 'Sunucu: Bağlı';
       wsDropBanner.hidden = true;
       btnWsConnect.textContent = 'Kes';
       btnWsConnect.classList.add('is-danger');
     } else if (state.wsStatus === 'connecting' || state.wsStatus === 'reconnecting') {
-      connLabel.textContent = state.wsStatus === 'reconnecting' ? 'Yeniden Bağlanıyor' : 'Bağlanıyor';
+      connLabel.textContent = state.wsStatus === 'reconnecting' ? 'Sunucu: Yeniden bağlanıyor' : 'Sunucu: Bağlanıyor';
       btnWsConnect.textContent = 'İptal Et';
       btnWsConnect.classList.add('is-danger');
     } else {
-      connLabel.textContent = 'Bağlantı Kesildi';
+      connLabel.textContent = 'Sunucu: Bağlı değil';
       btnWsConnect.textContent = 'Bağlan';
       btnWsConnect.classList.remove('is-danger');
     }
   }
+  phonePill.hidden = isSim;
+  phoneLabel.textContent = state.phoneConnected === null ? 'Telefon: Bilinmiyor' : state.phoneConnected ? 'Telefon: Bağlı' : 'Telefon: Bağlı değil';
+  phonePill.dataset.status = state.phoneConnected === true ? 'connected' : 'disconnected';
 }
 
 function syncTrackingButtonUi() {
@@ -585,11 +538,7 @@ function syncRthUi(rth) {
 }
 
 function setFlightModeUi(mode, emitCommand = true) {
-  const prevMode = state.flightMode;
   state.flightMode = mode;
-  if (prevMode === 'Manual' && mode !== 'Manual') {
-    dispatchLiveManualControl(performance.now(), true);
-  }
   flightModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
     const active = btn.dataset.mode === mode;
     btn.classList.toggle('is-active', active);
@@ -659,8 +608,6 @@ function handleEmergencyStop() {
     state.keys[k] = false;
   });
   state.simState.manualStickOverride = null;
-  lastManualNonZeroSent = false;
-  lastLiveStickActive = false;
   setCalibrationPickMode(null);
   syncTrackingButtonUi();
 
@@ -758,11 +705,30 @@ btnCollapseInspector.addEventListener('click', () => setInspectorOpen(false));
 btnReopenInspector.addEventListener('click', () => setInspectorOpen(true));
 
 // Operating Mode Switcher
-opModeSegment.addEventListener('click', (e) => {
+let modeSwitchPending = false;
+opModeSegment.addEventListener('click', async (e) => {
   const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.seg-btn'));
   if (!btn || !btn.dataset.opmode) return;
   const nextMode = btn.dataset.opmode;
-  if (nextMode === state.operatingMode) return;
+  if (nextMode === state.operatingMode || modeSwitchPending) return;
+  if (nextMode === 'simulator') {
+    if (state.wsStatus !== 'connected') {
+      showToast('Simülasyona geçmeden önce sunucu bağlantısını kurun.');
+      return;
+    }
+    modeSwitchPending = true;
+    const stopped = await new Promise((resolve) => {
+      let done = false;
+      const finish = (ack) => { if (!done) { done = true; clearTimeout(timer); resolve(Boolean(ack?.ok)); } };
+      const timer = window.setTimeout(() => finish(null), 2000);
+      sendWs('stop_control', {}, finish);
+    });
+    modeSwitchPending = false;
+    if (!stopped || state.wsStatus !== 'connected') {
+      showToast('Canlı kontrol durdurulamadı. Kontrolü devralın.');
+      return;
+    }
+  }
 
   state.isTracking = false;
   state.preApproachActive = false;
@@ -777,8 +743,6 @@ opModeSegment.addEventListener('click', (e) => {
   positionSegmentedSlider(opModeSegment, opModeSlider);
 
   if (nextMode === 'simulator') {
-    dispatchLiveManualControl(performance.now(), true);
-    if (state.isTracking) sendWs('toggle_tracking', {});
     state.mjpegReady = false;
     state.mjpegImg.removeAttribute('src');
     state.operatingMode = 'simulator';
@@ -1117,7 +1081,7 @@ canvas.addEventListener('pointerdown', (e) => {
     return;
   }
 
-  if (state.flightMode === 'Manual') {
+  if (state.operatingMode === 'simulator' && state.flightMode === 'Manual') {
     const dl = Math.hypot(x - state.calibration.left.centerX, y - state.calibration.left.centerY);
     if (dl <= state.calibration.left.radius + 18) {
       dragCtx.type = 'left_stick';
@@ -1132,7 +1096,7 @@ canvas.addEventListener('pointerdown', (e) => {
         leftX: xN,
         leftY: yN,
       };
-      dispatchLiveManualControl(performance.now(), true);
+
       return;
     }
 
@@ -1150,7 +1114,7 @@ canvas.addEventListener('pointerdown', (e) => {
         rightX: xN,
         rightY: yN,
       };
-      dispatchLiveManualControl(performance.now(), true);
+
       return;
     }
   }
@@ -1196,7 +1160,7 @@ canvas.addEventListener('pointermove', (e) => {
       leftX: xN,
       leftY: yN,
     };
-    dispatchLiveManualControl(performance.now(), false);
+
   } else if (dragCtx.type === 'right_stick') {
     const xN = clamp((x - state.calibration.right.centerX) / state.calibration.right.radius, -1, 1);
     const yN = clamp(-(y - state.calibration.right.centerY) / state.calibration.right.radius, -1, 1);
@@ -1205,7 +1169,7 @@ canvas.addEventListener('pointermove', (e) => {
       rightX: xN,
       rightY: yN,
     };
-    dispatchLiveManualControl(performance.now(), false);
+
   }
 });
 
@@ -1223,14 +1187,14 @@ function handleCanvasPointerUp(e) {
     if (!Object.keys(state.simState.manualStickOverride).length) {
       state.simState.manualStickOverride = null;
     }
-    dispatchLiveManualControl(performance.now(), true);
+
   } else if (dragCtx.type === 'right_stick' && state.simState.manualStickOverride) {
     delete state.simState.manualStickOverride.rightX;
     delete state.simState.manualStickOverride.rightY;
     if (!Object.keys(state.simState.manualStickOverride).length) {
       state.simState.manualStickOverride = null;
     }
-    dispatchLiveManualControl(performance.now(), true);
+
   }
 
   dragCtx.type = null;
@@ -1345,51 +1309,6 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
   }
 
-  switch (e.key.toLowerCase()) {
-    case 'w':
-      state.keys.w = true;
-      break;
-    case 'a':
-      state.keys.a = true;
-      break;
-    case 's':
-      state.keys.s = true;
-      break;
-    case 'd':
-      state.keys.d = true;
-      break;
-  }
-  if (e.key === 'ArrowUp') state.keys.arrowUp = true;
-  if (e.key === 'ArrowDown') state.keys.arrowDown = true;
-  if (e.key === 'ArrowLeft') state.keys.arrowLeft = true;
-  if (e.key === 'ArrowRight') state.keys.arrowRight = true;
-
-  if (!e.repeat) {
-    dispatchLiveManualControl(performance.now(), true);
-  }
-});
-
-window.addEventListener('keyup', (e) => {
-  switch (e.key.toLowerCase()) {
-    case 'w':
-      state.keys.w = false;
-      break;
-    case 'a':
-      state.keys.a = false;
-      break;
-    case 's':
-      state.keys.s = false;
-      break;
-    case 'd':
-      state.keys.d = false;
-      break;
-  }
-  if (e.key === 'ArrowUp') state.keys.arrowUp = false;
-  if (e.key === 'ArrowDown') state.keys.arrowDown = false;
-  if (e.key === 'ArrowLeft') state.keys.arrowLeft = false;
-  if (e.key === 'ArrowRight') state.keys.arrowRight = false;
-
-  dispatchLiveManualControl(performance.now(), true);
 });
 
 // Clear stuck Manual flight keys and joystick overrides when window loses focus
@@ -1401,7 +1320,7 @@ window.addEventListener('blur', () => {
   if (dragCtx.type === 'left_stick' || dragCtx.type === 'right_stick') {
     dragCtx.type = null;
   }
-  dispatchLiveManualControl(performance.now(), true);
+
 });
 
 // ============================================================================
@@ -1470,7 +1389,7 @@ guideModal.addEventListener('click', (e) => {
   if (e.target === guideModal) closeModal(guideModal);
 });
 
-reportTabSegment.addEventListener('click', (e) => {
+reportTabSegment?.addEventListener('click', (e) => {
   const btn = /** @type {HTMLButtonElement | null} */ (e.target.closest('.seg-btn'));
   if (!btn || !btn.dataset.tab) return;
   const tab = btn.dataset.tab;
@@ -1707,7 +1626,7 @@ function loop(now) {
       bookmark: false,
     });
   } else {
-    dispatchLiveManualControl(now, false);
+
   }
 
   const isSim = state.operatingMode === 'simulator';
@@ -1758,9 +1677,9 @@ function loop(now) {
     const lat = isSim ? state.simState.yoloInfMs : state.liveWsMs || state.liveYoloMs;
     const jerk = isSim ? state.simState.cmdJerk : state.liveCmdJerk;
 
-    hudBattery.textContent = `%${Math.round(bat)}`;
-    hudAltitude.textContent = `${alt.toFixed(1)} m`;
-    hudSpeed.textContent = `${spd.toFixed(1)} m/s`;
+    hudBattery.textContent = Number.isFinite(bat) ? `%${Math.round(bat)}` : '—';
+    hudAltitude.textContent = Number.isFinite(alt) ? `${alt.toFixed(1)} m` : '—';
+    hudSpeed.textContent = Number.isFinite(spd) ? `${spd.toFixed(1)} m/s` : '—';
     hudFps.textContent = `${Math.round(fps)} FPS`;
     hudLatency.textContent = `${Math.round(lat)} ms`;
     hudCmdJerk.textContent = `jerk ${jerk.toFixed(2)}`;

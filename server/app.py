@@ -469,7 +469,7 @@ def create_app(
                         except asyncio.QueueFull:
                             slot.overflowed = True
                         continue
-                    if name != "emergency_stop" and not limiter.allow():
+                    if name not in ("emergency_stop", "stop_control") and not limiter.allow():
                         try:
                             slot.event_queue.put_nowait(
                                 {

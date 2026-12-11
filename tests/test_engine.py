@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -367,6 +368,26 @@ def _make_engine(tmp_dir: str, dual_touch: bool = True, dual_ok: bool = True):
 
 
 class TestFlightEngine(unittest.TestCase):
+    def test_stop_control_is_idempotent_and_reports_release_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, *_ = _make_engine(tmp)
+            eng._is_tracking = True
+            ack = eng._handle_command(Command(90, "stop_control", {}))
+            self.assertTrue(ack.ok)
+            self.assertFalse(eng._is_tracking)
+            self.assertTrue(eng._handle_command(Command(91, "stop_control", {})).ok)
+            adb.release_touch = lambda **kwargs: False
+            self.assertEqual(eng._handle_command(Command(92, "stop_control", {})).reason, "release_failed")
+
+    def test_target_class_filter_validates_and_updates_detector(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _, tracker, *_ = _make_engine(tmp)
+            tracker._lock = threading.RLock()
+            ack = eng._handle_command(Command(93, "set_target_classes", {"classes": ["person", "dog"]}))
+            self.assertTrue(ack.ok)
+            self.assertEqual(eng.config.yolo_classes, [0, 16])
+            self.assertFalse(eng._handle_command(Command(94, "set_target_classes", {"classes": ["unknown"]})).ok)
+
     def test_step_transitions_and_recalibrate_and_mode_drop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             eng, _adb, _tr, _src, _iw, _hw = _make_engine(tmp)

@@ -1,6 +1,6 @@
 # DJI Neo — Otonom Takip Komuta Merkezi (`neo_autonomy`)
 
-**DJI Neo** dronunu **macOS**, **Windows** veya **Linux** üzerinden, **DJI Fly** uygulaması kurulu ve **USB Hata Ayıklama (USB Debugging)** açık **herhangi bir Android telefon** ile otonom takibe (`FOLLOW`, `CIRCLE`, `MANUAL` modları) geçiren 60 FPS yerel Web Ground Control & 60 FPS Uçuş Simülatörü komuta merkezidir. Kontrol ve acil müdahale için **Sony DualSense**, standart gamepad veya **klavye/fare** kullanılabilir.
+**DJI Neo** dronunu **macOS**, **Windows** veya **Linux** üzerinden, **DJI Fly** uygulaması kurulu ve **USB Hata Ayıklama (USB Debugging)** açık **herhangi bir Android telefon** ile otonom takibe (`FOLLOW`, `CIRCLE`, `MANUAL` modları) geçiren 60 FPS yerel Web Ground Control & 60 FPS Uçuş Simülatörü komuta merkezidir. Kontrol ve acil müdahale için **Sony DualSense** veya standart gamepad kullanılabilir.
 
 > **Not:** İlk çalıştırmada `ultralytics` kütüphanesi `yolov8n.pt` model ağırlığını (~6 MB) otomatik indirir. İlk açılışı internet bağlantısı varken yapmanız yeterlidir; sonrasında tamamen çevrimdışı çalışır.
 

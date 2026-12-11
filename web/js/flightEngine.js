@@ -423,15 +423,10 @@ export function stepSimulator(state, params, keys, dtSecRaw, isTargetDragging) {
   let rawPitch = 0;
 
   if (params.flightMode === 'Manual') {
-    const kbYaw = (keys.d ? 1 : 0) - (keys.a ? 1 : 0);
-    const kbThrottle = (keys.w ? 1 : 0) - (keys.s ? 1 : 0);
-    const kbRoll = (keys.arrowRight ? 1 : 0) - (keys.arrowLeft ? 1 : 0);
-    const kbPitch = (keys.arrowUp ? 1 : 0) - (keys.arrowDown ? 1 : 0);
-
-    rawYaw = next.manualStickOverride?.leftX ?? kbYaw * speedScale;
-    rawThrottle = next.manualStickOverride?.leftY ?? kbThrottle * speedScale;
-    rawRoll = next.manualStickOverride?.rightX ?? kbRoll * speedScale;
-    rawPitch = next.manualStickOverride?.rightY ?? kbPitch * speedScale;
+    rawYaw = next.manualStickOverride?.leftX ?? 0;
+    rawThrottle = next.manualStickOverride?.leftY ?? 0;
+    rawRoll = next.manualStickOverride?.rightX ?? 0;
+    rawPitch = next.manualStickOverride?.rightY ?? 0;
   } else {
     const pd = computePDControl(
       next.errX,

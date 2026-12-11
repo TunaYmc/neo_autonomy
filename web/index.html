@@ -34,8 +34,9 @@
         <div class="top-zone-left">
           <div class="conn-pill" id="conn-pill" data-status="sim">
             <span class="conn-dot" aria-hidden="true"></span>
-            <span class="conn-label" id="conn-label">Simülasyon</span>
+            <span class="conn-label" id="conn-label">Sunucu: Bağlantı bekleniyor</span>
           </div>
+          <div class="conn-pill" id="phone-pill" data-status="disconnected"><span class="conn-label" id="phone-label">Telefon: Bilinmiyor</span></div>
 
           <div class="telemetry-pills" aria-label="Uçuş Telemetrisi">
             <div class="tele-pill" title="Batarya Yüzdesi">
@@ -44,17 +45,17 @@
                 <rect x="3" y="4" width="10" height="6" rx="1" fill="currentColor" />
                 <path d="M17.5 5v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
               </svg>
-              <span class="tabular-val" id="hud-battery">%88</span>
+              <span class="tabular-val" id="hud-battery">—</span>
             </div>
 
             <div class="tele-pill" title="İrtifa">
               <span class="tele-k">İrtifa</span>
-              <span class="tabular-val" id="hud-altitude">12.4 m</span>
+              <span class="tabular-val" id="hud-altitude">—</span>
             </div>
 
             <div class="tele-pill" title="Yer Hızı">
               <span class="tele-k">Hız</span>
-              <span class="tabular-val" id="hud-speed">0.0 m/s</span>
+              <span class="tabular-val" id="hud-speed">—</span>
             </div>
 
             <div class="tele-pill" title="Kare Hızı ve Gecikme">
@@ -632,14 +633,7 @@
                   <span>Kara Kutu İşareti</span>
                   <kbd class="kbd is-blue">G</kbd>
                 </div>
-                <div class="shortcut-row">
-                  <span>Manual Gaz / Yaw</span>
-                  <kbd class="kbd">W A S D</kbd>
-                </div>
-                <div class="shortcut-row">
-                  <span>Manual Pitch / Roll</span>
-                  <kbd class="kbd">Ok Tuşları</kbd>
-                </div>
+
               </div>
             </div>
             <div class="guide-section">

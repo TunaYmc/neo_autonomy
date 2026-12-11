@@ -1558,6 +1558,20 @@ class FlightEngine:
 
         if name == "toggle_tracking":
             return self._cmd_toggle_tracking(cmd.cmd_id)
+        if name == "stop_control":
+            if self._rth_active:
+                ok = self._stop_rth("USER_CANCEL", emergency=True)
+            else:
+                ok = self._set_tracking(False, emergency=True)
+            return CommandAck(cmd.cmd_id, bool(ok), "ok" if ok else "release_failed", {"tracking_active": False})
+        if name == "set_target_classes":
+            class_ids = {"person": 0, "bicycle": 1, "car": 2, "dog": 16}
+            selected = args.get("classes")
+            if not isinstance(selected, list) or not selected or any(not isinstance(item, str) or item not in class_ids for item in selected):
+                return CommandAck(cmd.cmd_id, False, "invalid_args")
+            with self.tracker._lock:
+                self.config.yolo_classes = [class_ids[item] for item in dict.fromkeys(selected)]
+            return CommandAck(cmd.cmd_id, True, "ok", {"classes": selected})
         if name == "set_flight_mode":
             return self._cmd_set_flight_mode(cmd.cmd_id, args)
         if name == "set_flight_profile":

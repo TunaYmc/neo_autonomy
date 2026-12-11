@@ -46,13 +46,14 @@ test("canvasHud.computeHudTransform & clientToLogical map logical 1280x576", () 
 
 test("flightEngine.createInitialSimState & stepSimulator step cleanly", () => {
   const s = createInitialSimState();
-  assert(s.active === false, "initial active=false");
-  s.active = true;
+  assert(s.trackState === "IDLE", "initial trackState=IDLE");
   const params = {
-    mode: "FOLLOW",
-    profile: "BALANCED",
-    followDistanceScale: 1.0,
-    maxSpeedPct: PROFILE_PRESETS.BALANCED.maxSpeedPct,
+    flightMode: "Follow",
+    profile: "Dengeli",
+    followDistanceMultiplier: 1.0,
+    maxSpeedPct: PROFILE_PRESETS.Dengeli.maxSpeedPct,
+    allowedClasses: new Set(["person"]),
+    isTracking: true,
     orbitDir: 1,
     orbitSpeed: 0.15,
     noiseDeadband: 0.035,
@@ -60,21 +61,18 @@ test("flightEngine.createInitialSimState & stepSimulator step cleanly", () => {
     minStick: 0.15,
     circleYawFfGain: 0.32,
   };
-  const keys = new Set();
-  stepSimulator(s, params, keys, 1 / 60, false);
-  assert(Number.isFinite(s.sticks.rightX) && Number.isFinite(s.sticks.leftY), "finite sticks");
+  const { nextState } = stepSimulator(s, params, {}, 1 / 60, false);
+  assert(Number.isFinite(nextState.pitch) && Number.isFinite(nextState.yaw), "finite sticks");
 });
 
 test("flightEngine.triggerEmergencyStop zeros sticks and halts tracking", () => {
   const s = createInitialSimState();
-  s.active = true;
-  s.sticks.leftX = 0.5;
-  s.sticks.rightY = -0.4;
-  triggerEmergencyStop(s, performance.now());
-  assert(s.active === false, "active=false after estop");
-  assert(s.emergencyUntilMs > 0, "emergencyUntilMs set");
-  approx(s.sticks.leftX, 0);
-  approx(s.sticks.rightY, 0);
+  s.yaw = 0.5;
+  s.pitch = -0.4;
+  const stopped = triggerEmergencyStop(s, performance.now());
+  assert(stopped.lastEmergencyAtMs !== null, "emergency time set");
+  approx(stopped.yaw, 0);
+  approx(stopped.pitch, 0);
 });
 
 test("wsClient.GcsWsClient resolves relative /ws URL", () => {
@@ -86,8 +84,8 @@ test("wsClient.GcsWsClient resolves relative /ws URL", () => {
 
 test("blackbox.BlackboxBuffer & generateTelemetryCsv format rows", () => {
   const buf = new BlackboxBuffer();
-  buf.push({ tMs: 100, mode: "FOLLOW", active: true, targetLocked: true, errX: 0.01, errY: 0.0, errDist: 0.0, leftX: 0, leftY: 0, rightX: 0, rightY: 0 });
-  const csv = generateTelemetryCsv(buf.getAll());
+  buf.push({ timestamp_ms: 100, dt_ms: 16, flight_mode: "FOLLOW", track_state: "LOCKED", err_x: 0.01, err_dist: 0, post_slew_yaw: 0, post_slew_pitch: 0, post_slew_roll: 0, cmd_jerk: 0, adb_left_x: 0, adb_left_y: 0, adb_right_x: 0, adb_right_y: 0 });
+  const csv = generateTelemetryCsv(buf.getFrames());
   assert(csv.includes("FOLLOW") && csv.split("\n").length >= 2, "CSV has header and row");
 });
 
