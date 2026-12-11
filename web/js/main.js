@@ -164,6 +164,7 @@ const dockErrDist = document.getElementById('dock-err-dist');
 const dockDist3d = document.getElementById('dock-dist-3d');
 const simScenarioSelect = document.getElementById('sim-scenario-select');
 const simWindSelect = document.getElementById('sim-wind-select');
+const btnSimReset = document.getElementById('btn-sim-reset');
 
 const btnToggleTracking = document.getElementById('btn-toggle-tracking');
 const btnResetCalibration = document.getElementById('btn-reset-calibration');
@@ -1159,6 +1160,22 @@ simWindSelect?.addEventListener('change', () => {
   state.simState.windMode = state.simWindMode;
 });
 
+btnSimReset?.addEventListener('click', () => {
+  state.isTracking = false;
+  state.preApproachActive = false;
+  state.simRthActive = false;
+  state.autoWalk = false;
+  state.simScenario = 'idle';
+  state.simWindMode = 'off';
+  if (simScenarioSelect) simScenarioSelect.value = 'idle';
+  if (simWindSelect) simWindSelect.value = 'off';
+  btnAutoWalk.setAttribute('aria-pressed', 'false');
+  labelAutoWalk.textContent = 'Otomatik Yürüyüş: Kapalı';
+  state.simState = createInitialSimState();
+  syncTrackingButtonUi();
+  showToast('Simülasyon 3D sahnesi sıfırlandı');
+});
+
 btnOcclusionTest.addEventListener('click', () => {
   if (state.simState.occlusionRemainingSec > 0) return;
   if (state.simState.trackState === 'IDLE') {
@@ -1248,6 +1265,22 @@ canvas.addEventListener('pointerdown', (e) => {
       dragCtx.startY = y;
       dragCtx.moved = false;
       canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+    // Check if user clicked any other visible target in the 3D scene
+    const targets = Array.isArray(state.simState.targets) ? state.simState.targets : [];
+    const hitTgt = targets.find(
+      (t) => t.id !== state.simState.lockedTargetId && t.bbox && !t.occluded && isPointInBBox(x, y, t.bbox, 16),
+    );
+    if (hitTgt) {
+      state.simState.lockedTargetId = hitTgt.id;
+      state.simState.targetPos = { ...hitTgt.pos };
+      state.simState.targetClass = hitTgt.className;
+      state.simState.rawBbox = hitTgt.bbox ? { ...hitTgt.bbox } : null;
+      state.simState.emaBbox = hitTgt.bbox ? { ...hitTgt.bbox } : null;
+      state.simState.kalmanPredBbox = null;
+      state.simState.trackState = 'LOCKED';
+      showToast(`Hedef kilitlendi: ${hitTgt.label || hitTgt.className}`);
       return;
     }
     // Clear selection on background click

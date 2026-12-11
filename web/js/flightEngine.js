@@ -76,6 +76,88 @@ export const SIM_SCENARIOS = {
   car: { label: 'Araç Takibi' },
 };
 
+export const WORLD_LANDMARKS = [
+  { x: -16, y: 18, sx: 4.5, sy: 4.5, sz: 7.5, type: 'building' },
+  { x: 18, y: 20, sx: 5.2, sy: 4.0, sz: 9.0, type: 'building' },
+  { x: 20, y: -12, sx: 4.0, sy: 5.0, sz: 6.5, type: 'building' },
+  { x: -18, y: -14, sx: 5.0, sy: 4.2, sz: 8.2, type: 'building' },
+  { x: 0, y: 24, sx: 6.0, sy: 3.6, sz: 5.5, type: 'building' },
+  { x: -12, y: 8, sx: 1.4, sy: 1.4, sz: 3.6, type: 'tree' },
+  { x: 13, y: 6, sx: 1.4, sy: 1.4, sz: 3.4, type: 'tree' },
+  { x: 11, y: -6, sx: 1.4, sy: 1.4, sz: 3.8, type: 'tree' },
+  { x: -10, y: -8, sx: 1.4, sy: 1.4, sz: 3.2, type: 'tree' },
+];
+
+export function rayIntersectsAABB(origin, target, cx, cy, cz, sx, sy, sz, yawRad = 0) {
+  const cos = Math.cos(-yawRad);
+  const sin = Math.sin(-yawRad);
+  const ox0 = origin.x - cx;
+  const oy0 = origin.y - cy;
+  const tx0 = target.x - cx;
+  const ty0 = target.y - cy;
+  const o = {
+    x: ox0 * cos - oy0 * sin,
+    y: ox0 * sin + oy0 * cos,
+    z: origin.z - cz,
+  };
+  const p = {
+    x: tx0 * cos - ty0 * sin,
+    y: tx0 * sin + ty0 * cos,
+    z: target.z - cz,
+  };
+  const d = { x: p.x - o.x, y: p.y - o.y, z: p.z - o.z };
+  const half = { x: sx / 2, y: sy / 2, z: sz / 2 };
+
+  let tMin = 0.02;
+  let tMax = 0.98;
+  for (const axis of ['x', 'y', 'z']) {
+    const dir = d[axis];
+    const orig = o[axis];
+    const h = half[axis];
+    if (Math.abs(dir) < 1e-6) {
+      if (orig < -h || orig > h) return false;
+    } else {
+      let t1 = (-h - orig) / dir;
+      let t2 = (h - orig) / dir;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      tMin = Math.max(tMin, t1);
+      tMax = Math.min(tMax, t2);
+      if (tMin > tMax) return false;
+    }
+  }
+  return tMin <= tMax;
+}
+
+export function isPointOccludedBy3DWorld(dronePos, targetPos, occlusionWall = null) {
+  for (const lm of WORLD_LANDMARKS) {
+    if (rayIntersectsAABB(dronePos, targetPos, lm.x, lm.y, lm.sz / 2, lm.sx, lm.sy, lm.sz, 0)) {
+      return true;
+    }
+  }
+  if (occlusionWall) {
+    if (
+      rayIntersectsAABB(
+        dronePos,
+        targetPos,
+        occlusionWall.x,
+        occlusionWall.y,
+        occlusionWall.z,
+        occlusionWall.sx,
+        occlusionWall.sy,
+        occlusionWall.sz,
+        occlusionWall.yaw || 0,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
 }
@@ -168,18 +250,62 @@ export function computeTargetBbox(cx, cy, scale, targetClass = 'person') {
 
 export function createInitialSimState() {
   const dronePos = { x: 0, y: 0, z: 3.2 };
-  const targetPos = { x: 0, y: 6.5, z: 0.875 };
   const homePos = { x: 0, y: 0, z: 0 };
-  const proj = projectWorldToScreen(targetPos, dronePos, 0);
-  const initialBbox = computeTargetBbox(proj.x, proj.y, proj.scale, 'person');
+  const seedTargets = [
+    {
+      id: 'person_1',
+      className: 'person',
+      label: 'İnsan #1',
+      jacketColor: '#0A84FF',
+      armColor: '#409CFF',
+      pos: { x: 0, y: 6.5, z: 0.875 },
+      vx: 0,
+      vy: 0,
+    },
+    {
+      id: 'person_2',
+      className: 'person',
+      label: 'İnsan #2',
+      jacketColor: '#FF9F0A',
+      armColor: '#FFD60A',
+      pos: { x: -4.2, y: 9.5, z: 0.875 },
+      vx: 0,
+      vy: 0,
+    },
+    {
+      id: 'car_1',
+      className: 'car',
+      label: 'Otomobil #3',
+      jacketColor: '#30D158',
+      armColor: '#30D158',
+      pos: { x: 5.8, y: 12.0, z: 0.68 },
+      vx: 0,
+      vy: 0,
+    },
+  ];
+  const targets = seedTargets.map((t) => {
+    const p = projectWorldToScreen(t.pos, dronePos, 0);
+    return {
+      ...t,
+      screenX: p.x,
+      screenY: p.y,
+      scale: p.scale,
+      visible: p.visible,
+      occluded: false,
+      bbox: p.visible ? computeTargetBbox(p.x, p.y, p.scale, t.className) : null,
+    };
+  });
+  const primary = targets[0];
   return {
     dronePos,
-    targetPos,
+    targetPos: { ...primary.pos },
     homePos,
+    targets,
+    lockedTargetId: 'person_1',
     droneYawRad: 0,
-    targetX: proj.x,
-    targetY: proj.y,
-    targetScale: proj.scale,
+    targetX: primary.screenX,
+    targetY: primary.screenY,
+    targetScale: primary.scale,
     targetVisible: true,
     targetClass: 'person',
     targetVx: 0,
@@ -191,13 +317,14 @@ export function createInitialSimState() {
     walkPhase: 0,
     occlusionRemainingSec: 0,
     occlusionObstacleX: -200,
+    occlusionWall: null,
     trackState: 'IDLE',
     simRthState: 'INACTIVE',
     simRthScanTimer: 0,
     coastElapsedSec: 0,
     lostElapsedSec: 0,
     emaBbox: null,
-    rawBbox: initialBbox,
+    rawBbox: primary.bbox,
     kalmanPredBbox: null,
     kalmanVx: 0,
     kalmanVy: 0,
@@ -412,110 +539,163 @@ export function computePDControl(
 export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) {
   const dtSec = clamp(dtSecRaw, 0.004, 0.05);
   const preset = PROFILE_PRESETS[params.profile] || PROFILE_PRESETS.Dengeli;
+  const fallbackTargets = createInitialSimState().targets;
   const next = {
     ...state,
     dronePos: { ...(state.dronePos || { x: 0, y: 0, z: 3.2 }) },
     targetPos: { ...(state.targetPos || { x: 0, y: 6.5, z: 0.875 }) },
     homePos: { ...(state.homePos || { x: 0, y: 0, z: 0 }) },
+    targets: (Array.isArray(state.targets) && state.targets.length > 0 ? state.targets : fallbackTargets).map(
+      (t) => ({ ...t, pos: { ...t.pos } }),
+    ),
   };
   let preApproachCompleted = false;
 
   const scenario = params.scenario || next.scenario || (next.autoWalk ? 'walk' : 'idle');
   next.scenario = scenario;
   next.autoWalk = scenario !== 'idle';
-  if (scenario === 'car') next.targetClass = 'car';
-  else if (next.targetClass === 'car' && scenario !== 'idle') next.targetClass = 'person';
+  if (scenario === 'car' && next.targets.some((t) => t.id === 'car_1')) {
+    next.lockedTargetId = 'car_1';
+  }
+  const lockedId = next.lockedTargetId || next.targets[0].id;
+  next.lockedTargetId = lockedId;
 
   const windMode = params.windMode || next.windMode || 'off';
   next.windMode = windMode;
   const windInfo = WIND_MODES[windMode] || WIND_MODES.off;
   next.windSpeedMs = windInfo.speedMs;
 
-  // 1. Update 3D target movement by scenario
+  // 1. Update all 3D targets' movement
   next.walkPhase = (next.walkPhase || 0) + dtSec;
-  if (isTargetDragging) {
-    const worldDrag = unprojectScreenToGround(
-      next.targetX,
-      next.targetY,
-      next.dronePos,
-      next.droneYawRad || 0,
-      next.targetPos.z,
-    );
-    next.targetVx = (worldDrag.x - next.targetPos.x) / dtSec;
-    next.targetVy = (worldDrag.y - next.targetPos.y) / dtSec;
-    next.targetPos.x = worldDrag.x;
-    next.targetPos.y = worldDrag.y;
-  } else if (scenario !== 'idle') {
-    const t = next.walkPhase;
-    let vx = 0;
-    let vy = 0;
-    if (scenario === 'walk') {
-      vx = Math.cos(t * 0.65) * 1.45;
-      vy = Math.sin(t * 1.3) * 0.75;
-    } else if (scenario === 'sprint') {
-      vx = Math.cos(t * 0.95) * 3.8;
-      vy = Math.sin(t * 0.55) * 1.9;
-    } else if (scenario === 'zigzag') {
-      const period = Math.floor(t / 1.8) % 2 === 0 ? 1 : -1;
-      vx = period * 3.1;
-      vy = 1.1;
-    } else if (scenario === 'car') {
-      vx = Math.cos(t * 0.35) * 5.8;
-      vy = Math.sin(t * 0.35) * 3.6;
+  const t = next.walkPhase;
+  for (const tgt of next.targets) {
+    const isLockedTgt = tgt.id === lockedId;
+    if (isLockedTgt && isTargetDragging) {
+      const worldDrag = unprojectScreenToGround(
+        next.targetX,
+        next.targetY,
+        next.dronePos,
+        next.droneYawRad || 0,
+        tgt.pos.z,
+      );
+      tgt.vx = (worldDrag.x - tgt.pos.x) / dtSec;
+      tgt.vy = (worldDrag.y - tgt.pos.y) / dtSec;
+      tgt.pos.x = worldDrag.x;
+      tgt.pos.y = worldDrag.y;
+    } else if (scenario !== 'idle') {
+      let vx = 0;
+      let vy = 0;
+      if (tgt.id === 'person_1') {
+        if (scenario === 'walk') {
+          vx = Math.cos(t * 0.65) * 1.45;
+          vy = Math.sin(t * 1.3) * 0.75;
+        } else if (scenario === 'sprint') {
+          vx = Math.cos(t * 0.95) * 3.8;
+          vy = Math.sin(t * 0.55) * 1.9;
+        } else if (scenario === 'zigzag') {
+          vx = (Math.floor(t / 1.8) % 2 === 0 ? 1 : -1) * 3.1;
+          vy = 1.1;
+        } else if (scenario === 'car') {
+          vx = Math.cos(t * 0.5) * 1.2;
+          vy = Math.sin(t * 0.8) * 0.6;
+        }
+      } else if (tgt.id === 'person_2') {
+        // Crowd crossing path for Re-ID testing
+        vx = -Math.cos(t * 0.55 + 0.9) * 1.7;
+        vy = Math.sin(t * 0.9 + 0.4) * 0.95;
+      } else if (tgt.id === 'car_1') {
+        vx = Math.cos(t * 0.35) * (scenario === 'car' ? 5.8 : 2.8);
+        vy = Math.sin(t * 0.35) * (scenario === 'car' ? 3.6 : 1.6);
+      }
+      tgt.pos.x += vx * dtSec;
+      tgt.pos.y += vy * dtSec;
+      tgt.vx = vx;
+      tgt.vy = vy;
+    } else {
+      tgt.vx *= 0.85;
+      tgt.vy *= 0.85;
     }
-    next.targetPos.x += vx * dtSec;
-    next.targetPos.y += vy * dtSec;
-    next.targetVx = vx;
-    next.targetVy = vy;
-  } else {
-    next.targetVx *= 0.85;
-    next.targetVy *= 0.85;
   }
 
-  // 2. Occlusion test timer
-  const isOccluded = next.occlusionRemainingSec > 0;
-  if (isOccluded) {
+  const activeTgt = next.targets.find((tgt) => tgt.id === lockedId) || next.targets[0];
+  next.targetPos = { ...activeTgt.pos };
+  next.targetClass = activeTgt.className;
+  next.targetVx = activeTgt.vx;
+  next.targetVy = activeTgt.vy;
+
+  // 2. 3D Occlusion wall test timer (slides across midpoint between drone and locked target)
+  if (next.occlusionRemainingSec > 0) {
     next.occlusionRemainingSec = Math.max(0, next.occlusionRemainingSec - dtSec);
     const progress = 1 - next.occlusionRemainingSec / 1.5;
-    next.occlusionObstacleX = next.targetX - 110 + progress * 220;
+    const midX = (next.dronePos.x + activeTgt.pos.x) / 2;
+    const midY = (next.dronePos.y + activeTgt.pos.y) / 2;
+    const losYaw = Math.atan2(activeTgt.pos.x - next.dronePos.x, activeTgt.pos.y - next.dronePos.y);
+    const latOffset = (progress - 0.5) * 5.0;
+    next.occlusionWall = {
+      x: midX + Math.cos(losYaw) * latOffset,
+      y: midY - Math.sin(losYaw) * latOffset,
+      z: 1.6,
+      sx: 2.2,
+      sy: 0.45,
+      sz: 3.2,
+      yaw: losYaw,
+    };
+  } else {
+    next.occlusionWall = null;
   }
 
-  // 3. Project 3D target into drone camera FOV
-  const proj = projectWorldToScreen(
-    next.targetPos,
-    next.dronePos,
-    next.droneYawRad || 0,
-    GIMBAL_PITCH_RAD,
-    next.dronePitchDeg || 0,
-    next.droneRollDeg || 0,
-  );
-  next.targetX = proj.x;
-  next.targetY = proj.y;
-  next.targetScale = proj.scale;
-  next.targetVisible = proj.visible;
+  // 3. Project all 3D targets & test 3D ray-AABB occlusion against buildings/trees/wall
+  for (const tgt of next.targets) {
+    const p = projectWorldToScreen(
+      tgt.pos,
+      next.dronePos,
+      next.droneYawRad || 0,
+      GIMBAL_PITCH_RAD,
+      next.dronePitchDeg || 0,
+      next.droneRollDeg || 0,
+    );
+    const occluded = p.visible ? isPointOccludedBy3DWorld(next.dronePos, tgt.pos, next.occlusionWall) : false;
+    tgt.screenX = p.x;
+    tgt.screenY = p.y;
+    tgt.scale = p.scale;
+    tgt.visible = p.visible;
+    tgt.occluded = occluded;
+    const allowed = !params.allowedClasses || params.allowedClasses.has(tgt.className);
+    tgt.bbox =
+      allowed && p.visible && !occluded
+        ? computeTargetBbox(p.x, p.y, p.scale, tgt.className)
+        : null;
+    if (tgt.bbox) tgt.bbox.targetId = tgt.id;
+  }
+
+  next.targetX = activeTgt.screenX;
+  next.targetY = activeTgt.screenY;
+  next.targetScale = activeTgt.scale;
+  next.targetVisible = activeTgt.visible;
   next.distance3dM = Math.hypot(
-    next.targetPos.x - next.dronePos.x,
-    next.targetPos.y - next.dronePos.y,
-    next.targetPos.z - next.dronePos.z,
+    activeTgt.pos.x - next.dronePos.x,
+    activeTgt.pos.y - next.dronePos.y,
+    activeTgt.pos.z - next.dronePos.z,
   );
   next.homeDistanceM = Math.hypot(
     next.homePos.x - next.dronePos.x,
     next.homePos.y - next.dronePos.y,
   );
 
-  // 4. Detection & class filter check
-  const classAllowed = !params.allowedClasses || params.allowedClasses.has(next.targetClass);
-  const detectedBbox =
-    classAllowed && proj.visible && !isOccluded
-      ? computeTargetBbox(proj.x, proj.y, proj.scale, next.targetClass)
-      : null;
+  // 4. Detection & class filter check for locked target
+  const detectedBbox = activeTgt.bbox;
 
   if (!detectedBbox) {
     next.rawBbox = null;
     if (next.trackState === 'LOCKED' || next.trackState === 'KALMAN_COAST') {
       next.trackState = 'KALMAN_COAST';
       next.coastElapsedSec += dtSec;
-      const fallback = computeTargetBbox(proj.x, proj.y, Math.max(0.45, proj.scale), next.targetClass);
+      const fallback = computeTargetBbox(
+        activeTgt.screenX,
+        activeTgt.screenY,
+        Math.max(0.45, activeTgt.scale),
+        activeTgt.className,
+      );
       const basePred = next.kalmanPredBbox || next.emaBbox || fallback;
       const predW = basePred.x2 - basePred.x1;
       const predH = basePred.y2 - basePred.y1;

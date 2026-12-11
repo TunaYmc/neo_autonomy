@@ -2,7 +2,13 @@
 // DJI Neo Autonomy — 2D Canvas HUD (iPhone Focus Brackets + Liquid Glass Sticks)
 // ============================================================================
 
-import { GIMBAL_PITCH_RAD, projectWorldToScreen, VIEWPORT_HEIGHT, VIEWPORT_WIDTH } from './flightEngine.js';
+import {
+  GIMBAL_PITCH_RAD,
+  projectWorldToScreen,
+  VIEWPORT_HEIGHT,
+  VIEWPORT_WIDTH,
+  WORLD_LANDMARKS,
+} from './flightEngine.js';
 
 /**
  * Computes responsive transform mapping logical 1280x576 HUD coordinates
@@ -82,14 +88,8 @@ export function renderHudCanvas(canvas, ctx, frameState) {
 
   if (frameState.operatingMode === 'simulator') {
     draw3DWorldGrid(ctx, frameState.simState);
-    draw3DLandmarks(ctx, frameState.simState);
     drawSimulatedHomePad(ctx, frameState.simState);
-    if (frameState.simState.targetVisible !== false) {
-      drawSimulatedPerson(ctx, frameState.simState, frameState.allowedClasses);
-    }
-    if (frameState.simState.occlusionRemainingSec > 0) {
-      drawOcclusionObstacle(ctx, frameState.simState.occlusionObstacleX);
-    }
+    draw3DSceneObjects(ctx, frameState.simState, frameState.allowedClasses);
   }
 
   if (frameState.operatingMode === 'simulator' || hasLiveVideo) {
@@ -111,6 +111,21 @@ export function renderHudCanvas(canvas, ctx, frameState) {
     : frameState.liveKalmanPred;
 
   const tState = frameState.trackState;
+
+  if (frameState.operatingMode === 'simulator' && Array.isArray(frameState.simState.targets)) {
+    for (const tgt of frameState.simState.targets) {
+      if (tgt.id === frameState.simState.lockedTargetId) continue;
+      if (tgt.bbox && !tgt.occluded) {
+        drawFocusBrackets(
+          ctx,
+          tgt.bbox,
+          'rgba(245, 245, 247, 0.72)',
+          `${tgt.label || tgt.className} · Kilitle`,
+          true,
+        );
+      }
+    }
+  }
 
   if (frameState.operatingMode === 'live_ws' && Array.isArray(frameState.liveDetections)) {
     for (const det of frameState.liveDetections) {
@@ -513,45 +528,79 @@ function draw3DBox(ctx, sim, cx, cy, cz, sx, sy, sz, yawRad, palette) {
   }
 }
 
-const WORLD_LANDMARKS = [
-  { x: -16, y: 18, sx: 4.5, sy: 4.5, sz: 7.5, type: 'building' },
-  { x: 18, y: 20, sx: 5.2, sy: 4.0, sz: 9.0, type: 'building' },
-  { x: 20, y: -12, sx: 4.0, sy: 5.0, sz: 6.5, type: 'building' },
-  { x: -18, y: -14, sx: 5.0, sy: 4.2, sz: 8.2, type: 'building' },
-  { x: 0, y: 24, sx: 6.0, sy: 3.6, sz: 5.5, type: 'building' },
-  { x: -12, y: 8, sx: 1.4, sy: 1.4, sz: 3.6, type: 'tree' },
-  { x: 13, y: 6, sx: 1.4, sy: 1.4, sz: 3.4, type: 'tree' },
-  { x: 11, y: -6, sx: 1.4, sy: 1.4, sz: 3.8, type: 'tree' },
-  { x: -10, y: -8, sx: 1.4, sy: 1.4, sz: 3.2, type: 'tree' },
-];
-
-function draw3DLandmarks(ctx, sim) {
+function draw3DSceneObjects(ctx, sim, allowedClasses) {
   if (!sim?.dronePos) return;
+  const items = [];
+  for (const lm of WORLD_LANDMARKS) {
+    items.push({
+      kind: 'landmark',
+      dist: Math.hypot(lm.x - sim.dronePos.x, lm.y - sim.dronePos.y),
+      lm,
+    });
+  }
+  if (sim.occlusionWall) {
+    const w = sim.occlusionWall;
+    items.push({
+      kind: 'wall',
+      dist: Math.hypot(w.x - sim.dronePos.x, w.y - sim.dronePos.y),
+      wall: w,
+    });
+  }
+  const targets = Array.isArray(sim.targets) && sim.targets.length > 0
+    ? sim.targets
+    : [{
+        id: 'primary',
+        className: sim.targetClass,
+        pos: sim.targetPos,
+        vx: sim.targetVx,
+        vy: sim.targetVy,
+        visible: sim.targetVisible,
+        jacketColor: '#0A84FF',
+      }];
+  for (const tgt of targets) {
+    if (!tgt.pos || tgt.visible === false) continue;
+    if (allowedClasses && !allowedClasses.has(tgt.className)) continue;
+    items.push({
+      kind: 'target',
+      dist: Math.hypot(tgt.pos.x - sim.dronePos.x, tgt.pos.y - sim.dronePos.y),
+      tgt,
+    });
+  }
+  items.sort((a, b) => b.dist - a.dist);
+
   ctx.save();
-  const ordered = [...WORLD_LANDMARKS].sort((a, b) => {
-    const da = Math.hypot(a.x - sim.dronePos.x, a.y - sim.dronePos.y);
-    const db = Math.hypot(b.x - sim.dronePos.x, b.y - sim.dronePos.y);
-    return db - da;
-  });
-  for (const lm of ordered) {
-    if (lm.type === 'building') {
-      draw3DBox(ctx, sim, lm.x, lm.y, lm.sz / 2, lm.sx, lm.sy, lm.sz, 0, {
-        top: 'rgba(44, 56, 74, 0.85)',
-        front: 'rgba(28, 36, 48, 0.88)',
-        side: 'rgba(20, 26, 36, 0.9)',
-        stroke: 'rgba(120, 170, 220, 0.16)',
+  for (const item of items) {
+    if (item.kind === 'landmark') {
+      const lm = item.lm;
+      if (lm.type === 'building') {
+        draw3DBox(ctx, sim, lm.x, lm.y, lm.sz / 2, lm.sx, lm.sy, lm.sz, 0, {
+          top: 'rgba(44, 56, 74, 0.92)',
+          front: 'rgba(28, 36, 48, 0.94)',
+          side: 'rgba(20, 26, 36, 0.96)',
+          stroke: 'rgba(120, 170, 220, 0.18)',
+        });
+      } else {
+        draw3DBox(ctx, sim, lm.x, lm.y, 0.7, 0.4, 0.4, 1.4, 0, {
+          top: '#4A3525',
+          front: '#3B2A1E',
+          side: '#2D2017',
+        });
+        draw3DBox(ctx, sim, lm.x, lm.y, 2.3, lm.sx, lm.sy, 2.0, 0.4, {
+          top: '#2E7D4F',
+          front: '#22633D',
+          side: '#194D2F',
+        });
+      }
+    } else if (item.kind === 'wall') {
+      const w = item.wall;
+      draw3DBox(ctx, sim, w.x, w.y, w.z, w.sx, w.sy, w.sz, w.yaw || 0, {
+        top: 'rgba(255, 214, 10, 0.35)',
+        front: 'rgba(31, 36, 46, 0.96)',
+        side: 'rgba(18, 22, 28, 0.96)',
+        stroke: 'rgba(255, 214, 10, 0.75)',
       });
     } else {
-      draw3DBox(ctx, sim, lm.x, lm.y, 0.7, 0.4, 0.4, 1.4, 0, {
-        top: '#4A3525',
-        front: '#3B2A1E',
-        side: '#2D2017',
-      });
-      draw3DBox(ctx, sim, lm.x, lm.y, 2.3, lm.sx, lm.sy, 2.0, 0.4, {
-        top: '#2E7D4F',
-        front: '#22633D',
-        side: '#194D2F',
-      });
+      draw3DTarget(ctx, sim, item.tgt);
     }
   }
   ctx.restore();
@@ -587,21 +636,18 @@ function drawSimulatedHomePad(ctx, sim) {
   ctx.restore();
 }
 
-function drawSimulatedPerson(ctx, sim, allowedClasses) {
-  if (allowedClasses && !allowedClasses.has(sim.targetClass)) return;
-  if (!sim?.targetPos || !sim?.dronePos) return;
-
-  const tp = sim.targetPos;
-  const speed = Math.hypot(sim.targetVx || 0, sim.targetVy || 0);
-  const heading = speed > 0.25 ? Math.atan2(sim.targetVx || 0, sim.targetVy || 0) : 0;
+function draw3DTarget(ctx, sim, tgt) {
+  const tp = tgt.pos;
+  const speed = Math.hypot(tgt.vx || 0, tgt.vy || 0);
+  const heading = speed > 0.25 ? Math.atan2(tgt.vx || 0, tgt.vy || 0) : 0;
 
   ctx.save();
-  if (sim.targetClass === 'car') {
+  if (tgt.className === 'car') {
     draw3DBox(ctx, sim, tp.x, tp.y, 0.42, 1.85, 3.8, 0.72, heading, {
-      top: '#0A84FF',
-      front: '#0066CC',
-      side: '#0051A8',
-      stroke: 'rgba(255,255,255,0.18)',
+      top: '#30D158',
+      front: '#248A3D',
+      side: '#1A6B2E',
+      stroke: 'rgba(255,255,255,0.2)',
     });
     draw3DBox(ctx, sim, tp.x, tp.y, 1.02, 1.5, 2.0, 0.55, heading, {
       top: '#2C2C2E',
@@ -617,7 +663,6 @@ function drawSimulatedPerson(ctx, sim, allowedClasses) {
   const cosH = Math.cos(heading);
   const sinH = Math.sin(heading);
   const legOffset = 0.14;
-  // Legs
   draw3DBox(
     ctx,
     sim,
@@ -642,14 +687,14 @@ function drawSimulatedPerson(ctx, sim, allowedClasses) {
     heading,
     { top: '#48484A', front: '#3A3A3C', side: '#2C2C2E' },
   );
-  // Torso
+  const torsoMain = tgt.jacketColor || '#0A84FF';
+  const torsoTop = tgt.armColor || '#409CFF';
   draw3DBox(ctx, sim, tp.x, tp.y, 1.15, 0.48, 0.28, 0.68, heading, {
-    top: '#409CFF',
-    front: '#0A84FF',
-    side: '#0066CC',
-    stroke: 'rgba(255,255,255,0.16)',
+    top: torsoTop,
+    front: torsoMain,
+    side: torsoMain,
+    stroke: 'rgba(255,255,255,0.18)',
   });
-  // Head
   draw3DBox(ctx, sim, tp.x, tp.y, 1.66, 0.26, 0.26, 0.28, heading, {
     top: '#1C1C1E',
     front: '#E5C6B0',

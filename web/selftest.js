@@ -5,6 +5,7 @@ import {
   VIEWPORT_WIDTH,
   VIEWPORT_HEIGHT,
   createInitialSimState,
+  isPointOccludedBy3DWorld,
   projectWorldToScreen,
   computePDControl,
   stepSimulator,
@@ -113,6 +114,16 @@ test("flightEngine CIRCLE mode holds target smoothly near center without oscilla
   }
   assert(Math.abs(s.errX) < 0.05, `Expected |errX| < 0.05 in CIRCLE, got ${s.errX}`);
   assert(s.droneYawDeg > 5 && s.droneYawDeg < 355, `Expected continuous yaw rotation, got ${s.droneYawDeg}`);
+});
+
+test("flightEngine 3D ray-box occlusion & 3 multi-targets", () => {
+  const s = createInitialSimState();
+  assert(Array.isArray(s.targets) && s.targets.length === 3, "3 multi-targets seeded");
+  // Target placed behind building at (0, 24)
+  const blocked = isPointOccludedBy3DWorld({ x: 0, y: 0, z: 3.2 }, { x: 0, y: 30, z: 0.9 });
+  assert(blocked === true, "building blocks line-of-sight");
+  const clear = isPointOccludedBy3DWorld({ x: 0, y: 0, z: 3.2 }, { x: 0, y: 6.5, z: 0.9 });
+  assert(clear === false, "clear line-of-sight");
 });
 
 test("flightEngine.triggerEmergencyStop zeros sticks and halts tracking", () => {
