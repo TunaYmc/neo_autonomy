@@ -23,26 +23,32 @@ export const PROFILE_PRESETS = {
   Sinematek: {
     name: 'Sinematek',
     maxSpeedPct: 35,
+    maxHorizMs: 3.5,
+    maxVertMs: 0.5,
     expo: 0.35,
     accelSlew: 1.65,
     decelSlew: 5.2,
-    description: 'Pürüzsüz film takibi · Düşük jerk · Yumuşak dönüş',
+    description: 'Pürüzsüz film takibi · Cine 0.5 m/s gaz · 3.5 m/s yatay',
   },
   Dengeli: {
     name: 'Dengeli',
     maxSpeedPct: 55,
+    maxHorizMs: 6.0,
+    maxVertMs: 2.0,
     expo: 0.28,
     accelSlew: 2.35,
     decelSlew: 7.2,
-    description: 'Günlük otonom takip · Dengeli tepki ve kararlılık',
+    description: 'DJI Neo Normal · 2.0 m/s gaz · 6.0 m/s yatay limit',
   },
   Dinamik: {
     name: 'Dinamik',
     maxSpeedPct: 80,
+    maxHorizMs: 6.0,
+    maxVertMs: 2.0,
     expo: 0.2,
     accelSlew: 3.4,
     decelSlew: 10.5,
-    description: 'Hızlı hedef · Yüksek çeviklik ve çabuk yön değişimi',
+    description: 'Yüksek çeviklik · 2.0 m/s gaz · 6.0 m/s DJI Fly tavanı',
   },
 };
 
@@ -383,7 +389,8 @@ export function computePDControl(
   const rawRoll = clamp(params.orbitDirection * orbitMag * clamp(speedScale / 0.55, 0.5, 1.35), -0.65, 0.65);
 
   const horizDist = Math.max(2.5, Number.isFinite(params.horizDistM) ? params.horizDistM : 6.5);
-  const kinematicYawFf = -(rawRoll * 5.2) / (horizDist * ((72 * Math.PI) / 180));
+  const maxHoriz = preset.maxHorizMs || 6.0;
+  const kinematicYawFf = -(rawRoll * maxHoriz) / (horizDist * ((72 * Math.PI) / 180));
   const smoothPdYaw = clamp(errX * 2.15 + dErrX * 0.24, -0.65, 0.65);
 
   const pPitchCircle = errDist * 1.45;
@@ -694,10 +701,14 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   const instantJerk = Math.sqrt(dYaw * dYaw + dPitch * dPitch + dRoll * dRoll) / dtSec;
   next.cmdJerk = clamp(state.cmdJerk * 0.8 + instantJerk * 0.14 * 0.2, 0, 2.5);
 
-  // 8. Closed-loop 3D drone kinematics + wind disturbance
+  // 8. Closed-loop 3D DJI Neo kinematics (DJI Fly app speed envelope: 6 m/s horiz, 0.5–2.0 m/s vert, no geofence)
   const inertia = 0.22;
   const gustX = windInfo.speedMs > 0 ? windInfo.speedMs * (0.7 + 0.3 * Math.sin(next.walkPhase * 1.4)) : 0;
   const gustY = windInfo.speedMs > 0 ? windInfo.speedMs * 0.35 * Math.cos(next.walkPhase * 1.1) : 0;
+
+  const maxHorizMs = preset.maxHorizMs || 6.0;
+  const maxVertMs = preset.maxVertMs || 2.0;
+  const thrNorm = Math.abs(next.throttle) <= 0.05 ? 0 : Math.sign(next.throttle) * Math.pow(Math.abs(next.throttle), 1.18);
 
   next.dronePitchDeg = state.dronePitchDeg * (1 - inertia) + next.pitch * 4.5 * inertia;
   next.droneRollDeg =
@@ -710,18 +721,18 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
 
   const effPitch = next.dronePitchDeg / 4.5;
   const effRoll = next.droneRollDeg / 5.5;
-  const bodyForwardSpeed = effPitch * 5.2;
-  const bodyRightSpeed = effRoll * 5.2;
+  const bodyForwardSpeed = effPitch * maxHorizMs;
+  const bodyRightSpeed = effRoll * maxHorizMs;
   const sinY = Math.sin(next.droneYawRad);
   const cosY = Math.cos(next.droneYawRad);
 
   const worldVx = bodyForwardSpeed * sinY + bodyRightSpeed * cosY + gustX * 0.25;
   const worldVy = bodyForwardSpeed * cosY - bodyRightSpeed * sinY + gustY * 0.25;
-  const worldVz = next.throttle * 2.4;
+  const worldVz = thrNorm * maxVertMs;
 
   next.dronePos.x += worldVx * dtSec;
   next.dronePos.y += worldVy * dtSec;
-  next.dronePos.z = clamp(next.dronePos.z + worldVz * dtSec, 1.2, 45.0);
+  next.dronePos.z = Math.max(0.8, next.dronePos.z + worldVz * dtSec);
 
   next.worldForwardM = next.dronePos.y;
   next.worldLateralM = next.dronePos.x;
