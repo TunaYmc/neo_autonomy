@@ -679,12 +679,14 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   next.prevRoll = state.roll;
 
   const useExternal = !rthDriving && Boolean(params.externalControl) && params.flightMode !== 'Manual';
-  next.yaw = useExternal ? rawYaw : applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, preset.decelSlew);
-  next.pitch = useExternal ? rawPitch : applyAsymmetricSlew(state.pitch, rawPitch, dtSec, preset.accelSlew, preset.decelSlew);
-  next.roll = useExternal ? rawRoll : applyAsymmetricSlew(state.roll, rawRoll, dtSec, preset.accelSlew, preset.decelSlew);
+  const hoverBrake = !params.isTracking && !params.preApproachActive && !rthDriving && params.flightMode !== 'Manual';
+  const effDecelSlew = hoverBrake ? preset.decelSlew * 2.5 : preset.decelSlew;
+  next.yaw = useExternal ? rawYaw : applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, effDecelSlew);
+  next.pitch = useExternal ? rawPitch : applyAsymmetricSlew(state.pitch, rawPitch, dtSec, preset.accelSlew, effDecelSlew);
+  next.roll = useExternal ? rawRoll : applyAsymmetricSlew(state.roll, rawRoll, dtSec, preset.accelSlew, effDecelSlew);
   next.throttle = useExternal
     ? rawThrottle
-    : applyAsymmetricSlew(state.throttle, rawThrottle, dtSec, preset.accelSlew, preset.decelSlew);
+    : applyAsymmetricSlew(state.throttle, rawThrottle, dtSec, preset.accelSlew, effDecelSlew);
 
   const dYaw = next.yaw - next.prevYaw;
   const dPitch = next.pitch - next.prevPitch;

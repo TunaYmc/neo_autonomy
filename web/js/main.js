@@ -598,6 +598,14 @@ function setFlightModeUi(mode, emitCommand = true) {
     positionSegmentedSlider(inspectorFlightModeSegment, inspectorFlightModeSlider);
   }
   circleParamsBox.hidden = mode !== 'Circle';
+  if (emitCommand && state.operatingMode === 'simulator') {
+    state.isTracking = false;
+    state.preApproachActive = false;
+    state.simRthActive = false;
+    state.simState.simRthState = 'INACTIVE';
+    state.simState.manualStickOverride = null;
+    syncTrackingButtonUi();
+  }
   if (emitCommand && state.operatingMode === 'live_ws') {
     sendWs('set_flight_mode', { mode: UI_TO_MODE[mode] || 'FOLLOW' });
   }
@@ -852,20 +860,36 @@ btnWsConnect.addEventListener('click', () => {
   connectLiveWsAndVideo();
 });
 
+function toggleSimulatorTracking() {
+  if (state.flightMode === 'Manual') {
+    state.isTracking = false;
+    state.preApproachActive = false;
+    syncTrackingButtonUi();
+    showToast('Manuel modda otonom takip başlatılamaz (Follow veya Circle seçin)');
+    return;
+  }
+  const next = !state.isTracking;
+  state.isTracking = next;
+  state.preApproachActive = false;
+  if (!next) {
+    state.simRthActive = false;
+    state.simState.simRthState = 'INACTIVE';
+    state.simState.manualStickOverride = null;
+  }
+  syncTrackingButtonUi();
+  if (next && state.simState.trackState === 'IDLE') {
+    state.simState.trackState = 'LOCKED';
+    state.simState.emaBbox = state.simState.rawBbox ? { ...state.simState.rawBbox } : null;
+  }
+}
+
 // Primary Start/Stop Tracking
 btnToggleTracking.addEventListener('click', () => {
   if (state.operatingMode === 'live_ws') {
     sendWs('toggle_tracking', {});
     return;
   }
-  const next = !state.isTracking;
-  state.isTracking = next;
-  state.preApproachActive = false;
-  syncTrackingButtonUi();
-  if (next && state.simState.trackState === 'IDLE') {
-    state.simState.trackState = 'LOCKED';
-    state.simState.emaBbox = state.simState.rawBbox ? { ...state.simState.rawBbox } : null;
-  }
+  toggleSimulatorTracking();
 });
 
 // Profile Segment
@@ -1394,9 +1418,13 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (e.key === ' ' && !e.repeat && state.operatingMode === 'live_ws') {
+  if (e.key === ' ' && !e.repeat) {
     e.preventDefault();
-    sendWs('toggle_tracking', {});
+    if (state.operatingMode === 'live_ws') {
+      sendWs('toggle_tracking', {});
+    } else {
+      toggleSimulatorTracking();
+    }
     return;
   }
 
@@ -1741,6 +1769,38 @@ function updateSimulationController(now) {
   });
 }
 
+let lastBrowserEstopPressed = false;
+
+function readSimGamepadInput() {
+  if (state.simGamepad) {
+    return {
+      lx: state.simGamepad.lx || 0,
+      ly: state.simGamepad.ly || 0,
+      rx: state.simGamepad.rx || 0,
+      ry: state.simGamepad.ry || 0,
+      estopPressed: Boolean(state.simGamepad.estop_pressed),
+    };
+  }
+  const pads = typeof navigator.getGamepads === 'function' ? navigator.getGamepads() : null;
+  if (!pads) return null;
+  for (const pad of pads) {
+    if (!pad || !pad.connected || !pad.axes || pad.axes.length < 4) continue;
+    const dz = (v) => (Math.abs(v) < 0.08 ? 0 : v);
+    const estopNow = Boolean(pad.buttons?.[1]?.pressed);
+    const estopEdge = estopNow && !lastBrowserEstopPressed;
+    lastBrowserEstopPressed = estopNow;
+    return {
+      lx: dz(pad.axes[0]),
+      ly: dz(pad.axes[1]),
+      rx: dz(pad.axes[2]),
+      ry: dz(pad.axes[3]),
+      estopPressed: estopEdge,
+    };
+  }
+  lastBrowserEstopPressed = false;
+  return null;
+}
+
 function loop(now) {
   const dtMs = Math.max(4, Math.min(50, now - lastFrameTs));
   lastFrameTs = now;
@@ -1749,8 +1809,35 @@ function loop(now) {
 
   if (state.operatingMode === 'simulator') {
     updateSimulationController(now);
-    if (state.simGamepad && state.flightMode === 'Manual') {
-      state.simState.manualStickOverride = { leftX: state.simGamepad.lx, leftY: -state.simGamepad.ly, rightX: state.simGamepad.rx, rightY: -state.simGamepad.ry };
+    const gp = readSimGamepadInput();
+    if (gp?.estopPressed) {
+      handleEmergencyStop();
+    } else if (gp) {
+      const stickMoved =
+        Math.abs(gp.lx) > 0.12 ||
+        Math.abs(gp.ly) > 0.12 ||
+        Math.abs(gp.rx) > 0.12 ||
+        Math.abs(gp.ry) > 0.12;
+      if (stickMoved && (state.isTracking || state.preApproachActive || state.simRthActive || state.flightMode !== 'Manual')) {
+        state.isTracking = false;
+        state.preApproachActive = false;
+        state.simRthActive = false;
+        state.simState.simRthState = 'INACTIVE';
+        setFlightModeUi('Manual', false);
+        syncTrackingButtonUi();
+        showToast('Kumanda müdahalesi: Manuel kontrole geçildi');
+      }
+      if (state.flightMode === 'Manual') {
+        state.simState.manualStickOverride = { leftX: gp.lx, leftY: -gp.ly, rightX: gp.rx, rightY: -gp.ry };
+      }
+    } else if ((dragCtx.type === 'left_stick' || dragCtx.type === 'right_stick') && (state.isTracking || state.preApproachActive || state.simRthActive)) {
+      state.isTracking = false;
+      state.preApproachActive = false;
+      state.simRthActive = false;
+      state.simState.simRthState = 'INACTIVE';
+      setFlightModeUi('Manual', false);
+      syncTrackingButtonUi();
+      showToast('Sanal kol müdahalesi: Manuel kontrole geçildi');
     } else if (state.flightMode === 'Manual' && !dragCtx.type) {
       state.simState.manualStickOverride = null;
     }
