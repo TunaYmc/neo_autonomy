@@ -352,12 +352,18 @@ class FlightEngine:
         """Run isolated YOLOv8 inference on a clean 3D simulator frame without mutating live tracker/ADB."""
         if not self._simulation_interlock:
             return {"ok": False, "reason": "simulation_interlock_required", "detections": []}
-        with self.tracker._lock:
-            model = self.tracker.model
+        lock = getattr(self.tracker, "_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            model = getattr(self.tracker, "model", None)
             device = getattr(self.tracker, "device", "cpu")
             default_classes = list(getattr(self.config, "yolo_classes", [0, 1, 2, 3, 5, 7]))
             conf_thres = float(getattr(self.config, "yolo_conf_threshold", 0.25))
             imgsz = int(getattr(self.config, "yolo_imgsz", 640))
+        finally:
+            if lock is not None:
+                lock.release()
         if model is None:
             return {"ok": False, "reason": "model_not_ready", "detections": []}
 
