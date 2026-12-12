@@ -166,6 +166,7 @@ const labelOcclusionTest = document.getElementById('label-occlusion-test');
 const dockErrX = document.getElementById('dock-err-x');
 const dockErrDist = document.getElementById('dock-err-dist');
 const dockDist3d = document.getElementById('dock-dist-3d');
+const dockDetectorEl = document.getElementById('dock-detector');
 const simScenarioSelect = document.getElementById('sim-scenario-select');
 const simWindSelect = document.getElementById('sim-wind-select');
 const btnSimReset = document.getElementById('btn-sim-reset');
@@ -2236,6 +2237,9 @@ function loop(now) {
     dockErrDist.textContent = errDist >= 0 ? `+${errDist.toFixed(3)}` : errDist.toFixed(3);
     if (dockDist3d && isSim) {
       dockDist3d.textContent = `${(state.simState.distance3dM ?? 0).toFixed(1)} m`;
+    }
+    if (dockDetectorEl && isSim) {
+      dockDetectorEl.textContent = state.simState.activeDetector || (state.simYoloActive ? 'YOLOv8' : '3D-Fallback');
     }
     if (isSim) {
       syncRthUi({
