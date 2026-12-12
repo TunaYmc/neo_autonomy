@@ -1892,6 +1892,46 @@ class CenterLockTests(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_infer_simulation_frame_uses_real_vision_tracker_det_model(self):
+        cfg = AppConfig()
+        tracker = VisionTracker(cfg, load_model=False)
+
+        class _FakeBoxArr:
+            def __init__(self, arr):
+                self._arr = arr
+            def cpu(self):
+                return self
+            def numpy(self):
+                return self._arr
+
+        class _FakeBoxes:
+            xyxy = _FakeBoxArr(np.array([[100.0, 40.0, 200.0, 240.0]], dtype=np.float32))
+            cls = _FakeBoxArr(np.array([0.0], dtype=np.float32))
+            conf = _FakeBoxArr(np.array([0.85], dtype=np.float32))
+            id = _FakeBoxArr(np.array([1.0], dtype=np.float32))
+
+        class _FakeResult:
+            boxes = _FakeBoxes()
+            keypoints = None
+
+        class _FakeYolo:
+            def track(self, *args, **kwargs):
+                return [_FakeResult()]
+
+        # Real VisionTracker stores _det_model (NOT .model)
+        tracker._det_model = _FakeYolo()
+        eng = FlightEngine(cfg, tracker=tracker, load_models_async=False, start_workers=False)
+        try:
+            eng.enqueue_command(Command(1, "set_simulation_interlock", {"enabled": True}))
+            eng.step_tick()
+            frame = np.zeros((432, 960, 3), dtype=np.uint8)
+            res = eng.infer_simulation_frame(frame, ["person", "car"])
+            self.assertTrue(res["ok"], f"Expected ok=True, got {res}")
+            self.assertEqual(len(res["detections"]), 1)
+            self.assertEqual(res["detections"][0]["className"], "person")
+        finally:
+            eng.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

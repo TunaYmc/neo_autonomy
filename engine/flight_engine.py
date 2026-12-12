@@ -376,7 +376,8 @@ class FlightEngine:
         if lock is not None:
             lock.acquire()
         try:
-            model = getattr(self.tracker, "model", None)
+            model = getattr(self.tracker, "_det_model", None) or getattr(self.tracker, "model", None)
+            pose_model = getattr(self.tracker, "_pose_model", None)
             device = getattr(self.tracker, "device", "cpu")
             default_classes = list(getattr(self.config, "yolo_classes", [0, 1, 2, 3, 5, 7]))
             conf_thres = float(getattr(self.config, "yolo_conf_threshold", 0.25))
@@ -385,7 +386,7 @@ class FlightEngine:
             if lock is not None:
                 lock.release()
 
-        if model is None:
+        if model is None and pose_model is None:
             return {"ok": False, "reason": "model_not_ready", "detections": []}
 
         fh, fw = frame_bgr.shape[:2]
@@ -403,8 +404,12 @@ class FlightEngine:
         # Prefer full isolated VisionTracker (ByteTrack + HSV Re-ID + Kalman) when initialized
         if self._sim_tracker is not None:
             with self._sim_tracker_lock:
-                if getattr(self._sim_tracker, "model", None) is None:
-                    self._sim_tracker.model = model
+                if getattr(self._sim_tracker, "_det_model", None) is None and model is not None:
+                    self._sim_tracker._det_model = model
+                if getattr(self._sim_tracker, "_pose_model", None) is None and pose_model is not None:
+                    self._sim_tracker._pose_model = pose_model
+                if device:
+                    self._sim_tracker.device = device
                 self._sim_tracker.config.yolo_classes = classes
                 self._sim_tracker.config.yolo_conf_threshold = min(conf_thres, 0.18)
                 t0 = time.perf_counter()
@@ -1777,7 +1782,10 @@ class FlightEngine:
                     self._simulation_pd.reset()
                 if ok:
                     self._sim_tracker = VisionTracker(copy.deepcopy(self.config), load_model=False)
-                    self._sim_tracker.model = getattr(self.tracker, "model", None)
+                    self._sim_tracker._det_model = getattr(self.tracker, "_det_model", None) or getattr(self.tracker, "model", None)
+                    self._sim_tracker._pose_model = getattr(self.tracker, "_pose_model", None)
+                    if hasattr(self.tracker, "device"):
+                        self._sim_tracker.device = self.tracker.device
                     self._sim_rth = RTHController(self.config)
                     self._sim_rth_active = False
                 return CommandAck(cmd.cmd_id, bool(ok), "ok" if ok else "release_failed", {"simulation_interlock": True})
