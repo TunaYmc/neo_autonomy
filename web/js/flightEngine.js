@@ -684,8 +684,12 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   );
 
   // 4. Detection & class filter check for locked target
-  // When requireRealYolo is enabled (simulator runtime), NEVER fall back to 3D projection bbox.
-  let detectedBbox = params.requireRealYolo ? null : activeTgt.bbox;
+  // Prefer real Python YOLOv8 detections when matched; otherwise fall back to 3D projection unless requireRealYolo is true.
+  let detectedBbox = params.requireRealYolo
+    ? null
+    : activeTgt.bbox
+      ? { ...activeTgt.bbox, detectorSource: '3D-Fallback' }
+      : null;
   if (Array.isArray(params.externalDetections)) {
     const refBox = next.emaBbox || next.rawBbox || next.kalmanPredBbox || activeTgt.bbox;
     let best = null;
@@ -717,9 +721,20 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
           ...best,
           label: CLASS_LABELS_TR[best.className] || best.label || best.className || 'Hedef',
           hsvScore: 0.94,
+          detectorSource: 'YOLOv8',
         }
-      : null;
+      : params.requireRealYolo
+        ? null
+        : activeTgt.bbox
+          ? { ...activeTgt.bbox, detectorSource: '3D-Fallback' }
+          : null;
   }
+
+  next.activeDetector = detectedBbox
+    ? detectedBbox.detectorSource || '3D-Fallback'
+    : Array.isArray(params.externalDetections)
+      ? 'YOLOv8'
+      : '3D-Fallback';
 
   if (!detectedBbox) {
     next.rawBbox = null;

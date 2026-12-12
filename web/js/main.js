@@ -722,7 +722,7 @@ function handleBookmark() {
       profile: state.profile || 'CINEMATIC',
       scenario: isSim ? (state.simScenario || 'default') : 'live',
       wind_mode: isSim ? (state.simWindMode || 'off') : 'real',
-      detector: isSim ? (state.simYoloActive ? 'YOLOv8' : 'YOLOv8-Bekleniyor') : 'YOLOv8',
+      detector: isSim ? (state.simState.activeDetector || (state.simYoloActive ? 'YOLOv8' : '3D-Fallback')) : 'YOLOv8',
     });
     state.bookmarkCount++;
     valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
@@ -1334,9 +1334,33 @@ canvas.addEventListener('pointerdown', (e) => {
     if (state.simYoloActive && Array.isArray(state.simYoloDetections)) {
       const hitDet = state.simYoloDetections.find((d) => isPointInBBox(x, y, d, 16));
       if (hitDet) {
+        const targets = Array.isArray(state.simState.targets) ? state.simState.targets : [];
+        const detCx = (hitDet.x1 + hitDet.x2) / 2;
+        const detCy = (hitDet.y1 + hitDet.y2) / 2;
+        let closestTgt = null;
+        let closestDist = Infinity;
+        for (const t of targets) {
+          if (!t.bbox) continue;
+          const tCx = (t.bbox.x1 + t.bbox.x2) / 2;
+          const tCy = (t.bbox.y1 + t.bbox.y2) / 2;
+          const d = Math.hypot(tCx - detCx, tCy - detCy);
+          if (d < closestDist) {
+            closestDist = d;
+            closestTgt = t;
+          }
+        }
+        if (closestTgt) {
+          state.simState.lockedTargetId = closestTgt.id;
+          state.simState.targetPos = { ...closestTgt.pos };
+          state.simState.targetClass = closestTgt.className;
+        }
         state.simState.rawBbox = { ...hitDet };
         state.simState.emaBbox = { ...hitDet };
         state.simState.kalmanPredBbox = null;
+        state.simState.coastElapsedSec = 0;
+        state.simState.lostElapsedSec = 0;
+        state.simState.kalmanVx = 0;
+        state.simState.kalmanVy = 0;
         state.simState.trackState = 'LOCKED';
         fetch('/api/sim/select', {
           method: 'POST',
@@ -1358,6 +1382,10 @@ canvas.addEventListener('pointerdown', (e) => {
       state.simState.rawBbox = hitTgt.bbox ? { ...hitTgt.bbox } : null;
       state.simState.emaBbox = hitTgt.bbox ? { ...hitTgt.bbox } : null;
       state.simState.kalmanPredBbox = null;
+      state.simState.coastElapsedSec = 0;
+      state.simState.lostElapsedSec = 0;
+      state.simState.kalmanVx = 0;
+      state.simState.kalmanVy = 0;
       state.simState.trackState = 'LOCKED';
       if (state.simYoloActive) {
         fetch('/api/sim/select', {
@@ -1922,26 +1950,15 @@ function updateSimulationController(now) {
 
 let simYoloInFlight = false;
 let simYoloLastReq = 0;
-let lastSimYoloWarnTs = 0;
 const simInferCanvas = document.createElement('canvas');
 simInferCanvas.width = 640;
 simInferCanvas.height = 288;
 const simInferCtx = simInferCanvas.getContext('2d');
 
-function warnSimYoloUnavailable(now, reason) {
-  if ((state.isTracking || state.preApproachActive) && now - lastSimYoloWarnTs > 4000) {
-    lastSimYoloWarnTs = now;
-    showToast(reason || 'Simülatör takibi için gerçek YOLOv8 bekleniyor...');
-  }
-}
-
 function updateSimulationYolo(now) {
   if (state.operatingMode !== 'simulator' || state.wsStatus !== 'connected') {
     state.simYoloActive = false;
     state.simYoloDetections = null;
-    if (state.operatingMode === 'simulator') {
-      warnSimYoloUnavailable(now, 'YOLOv8 için sunucu bağlantısı (web_main.py) bekleniyor...');
-    }
     return;
   }
   if (simYoloInFlight || now - simYoloLastReq < 50 || !simInferCtx) return;
@@ -1966,7 +1983,6 @@ function updateSimulationYolo(now) {
         if (!res.ok) {
           state.simYoloActive = false;
           state.simYoloDetections = null;
-          warnSimYoloUnavailable(performance.now(), 'YOLOv8 modeli henüz hazır değil...');
           return;
         }
         const data = await res.json();
@@ -1977,7 +1993,6 @@ function updateSimulationYolo(now) {
         } else {
           state.simYoloActive = false;
           state.simYoloDetections = null;
-          warnSimYoloUnavailable(performance.now(), 'YOLOv8 modeli yükleniyor...');
         }
       } catch {
         state.simYoloActive = false;
@@ -2078,7 +2093,7 @@ function loop(now) {
       windMode: state.simWindMode,
       simRthActive: state.simRthActive,
       realisticLink: true,
-      requireRealYolo: true,
+      requireRealYolo: false,
       externalDetections: state.simYoloActive ? state.simYoloDetections : null,
       externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || null,
     };
@@ -2126,7 +2141,7 @@ function loop(now) {
         profile: state.profile || 'CINEMATIC',
         scenario: state.simScenario || 'default',
         wind_mode: state.simWindMode || 'off',
-        detector: state.simYoloActive ? 'YOLOv8' : 'YOLOv8-Bekleniyor',
+        detector: nextState.activeDetector || (state.simYoloActive ? 'YOLOv8' : '3D-Fallback'),
       });
     }
   } else {
