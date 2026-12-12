@@ -929,19 +929,20 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   if (params.realisticLink) {
     const q = Array.isArray(state.cmdDelayQueue) ? [...state.cmdDelayQueue] : [];
     q.push(linkCmd);
-    if (q.length > 3) {
+    if (q.length > 2) {
       linkCmd = q.shift();
     } else {
       linkCmd = q[0];
     }
     next.cmdDelayQueue = q;
-    const applyDjiDz = (v, dz) => (Math.abs(v) <= dz ? 0 : Math.sign(v) * ((Math.abs(v) - dz) / (1 - dz)));
+    const applyDjiDz = (v, dz) =>
+      Math.abs(v) <= dz ? 0 : Math.sign(v) * (dz * 0.85 + ((Math.abs(v) - dz) / (1 - dz)) * (1 - dz * 0.85));
     if (params.flightMode !== 'Circle') {
       linkCmd = {
-        yaw: applyDjiDz(linkCmd.yaw, 0.12),
-        pitch: applyDjiDz(linkCmd.pitch, 0.12),
-        roll: applyDjiDz(linkCmd.roll, 0.12),
-        throttle: applyDjiDz(linkCmd.throttle, 0.08),
+        yaw: applyDjiDz(linkCmd.yaw, 0.09),
+        pitch: applyDjiDz(linkCmd.pitch, 0.09),
+        roll: applyDjiDz(linkCmd.roll, 0.09),
+        throttle: applyDjiDz(linkCmd.throttle, 0.06),
       };
     }
   }
