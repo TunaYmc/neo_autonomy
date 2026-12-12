@@ -19,9 +19,9 @@ function loadTargetSprite(key, src) {
   };
   img.src = src;
 }
-loadTargetSprite('person_1', 'assets/targets/person_1.png');
-loadTargetSprite('person_2', 'assets/targets/person_2.png');
-loadTargetSprite('car_1', 'assets/targets/car_1.png');
+loadTargetSprite('person_1', '/static/assets/targets/person_1.png');
+loadTargetSprite('person_2', '/static/assets/targets/person_2.png');
+loadTargetSprite('car_1', '/static/assets/targets/car_1.png');
 
 /**
  * Computes responsive transform mapping logical 1280x576 HUD coordinates

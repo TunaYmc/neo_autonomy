@@ -579,6 +579,9 @@ class TestWebServer(unittest.TestCase):
                 "/static/js/canvasHud.js",
                 "/static/js/wsClient.js",
                 "/static/js/blackbox.js",
+                "/static/assets/targets/person_1.png",
+                "/static/assets/targets/person_2.png",
+                "/static/assets/targets/car_1.png",
                 "/static/selftest.html",
                 "/static/selftest.js",
             ]:
