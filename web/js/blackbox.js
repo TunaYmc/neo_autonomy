@@ -55,6 +55,11 @@ export function summarizeBlackbox(frames) {
       peakErrXEvent: null,
       kalmanCoastFrames: 0,
       lostFrames: 0,
+      environments: {},
+      profiles: {},
+      scenarios: {},
+      windModes: {},
+      detectors: {},
       bookmarks: [],
     };
   }
@@ -76,11 +81,26 @@ export function summarizeBlackbox(frames) {
   let lostFrames = 0;
   const dtList = [];
   const modeStats = {};
+  const environments = {};
+  const profiles = {};
+  const scenarios = {};
+  const windModes = {};
+  const detectors = {};
   let peakJerkEvent = null;
   let peakErrXEvent = null;
   const bookmarks = [];
 
+  const bumpTag = (map, val) => {
+    const k = val ? String(val) : 'unknown';
+    map[k] = (map[k] || 0) + 1;
+  };
+
   for (const f of frames) {
+    bumpTag(environments, f.environment);
+    bumpTag(profiles, f.profile);
+    bumpTag(scenarios, f.scenario);
+    bumpTag(windModes, f.wind_mode);
+    bumpTag(detectors, f.detector);
     if (Number.isFinite(f.dt_ms) && f.dt_ms > 0) dtList.push(f.dt_ms);
     const relSec = Number(((f.timestamp_ms - startMs) / 1000).toFixed(2));
     if (f.cmd_jerk > maxJerk) {
@@ -174,6 +194,11 @@ export function summarizeBlackbox(frames) {
     peakErrXEvent,
     kalmanCoastFrames,
     lostFrames,
+    environments,
+    profiles,
+    scenarios,
+    windModes,
+    detectors,
     bookmarks,
   };
 }
@@ -195,7 +220,14 @@ export function generateTelemetryCsv(frames) {
     'adb_right_x',
     'adb_right_y',
     'bookmark',
+    'environment',
+    'profile',
+    'scenario',
+    'wind_mode',
+    'detector',
   ];
+
+  const cleanCsv = (v) => String(v || 'unknown').replace(/,/g, ';');
 
   const rows = frames.map((f) =>
     [
@@ -214,6 +246,11 @@ export function generateTelemetryCsv(frames) {
       Math.round(f.adb_right_x),
       Math.round(f.adb_right_y),
       f.bookmark ? 1 : 0,
+      cleanCsv(f.environment),
+      cleanCsv(f.profile),
+      cleanCsv(f.scenario),
+      cleanCsv(f.wind_mode),
+      cleanCsv(f.detector),
     ].join(','),
   );
 
@@ -288,12 +325,28 @@ export function generateFlightReportMarkdown(frames) {
         ? 'KABUL EDİLEBİLİR (%8–%16 sapma)'
         : 'SAPMA YÜKSEK (> %16 — Pitch kazancı gözden geçirilmeli)';
 
+  const formatTagCounts = (map) => {
+    const entries = Object.entries(map || {});
+    if (entries.length === 0) return '`-`';
+    return entries.map(([k, v]) => `\`${k}\` (${v})`).join(', ');
+  };
+
   return `# Uçuş Adli Raporu — DJI Neo Autonomy
 
 - **Rapor Oluşturma Zamanı:** ${nowIso}
 - **Toplam Kayıtlı Kare:** ${summary.totalFrames} (Aktif Takip: ${summary.activeTrackingFrames || 0} · Ort. ${(summary.effectiveFps || 0).toFixed(1)} FPS)
 - **Toplam Uçuş / Simülasyon Süresi:** ${summary.totalDurationSec.toFixed(2)} sn
 - **Döngü Gecikmesi (\`dt_ms\`):** P50 \`${(summary.dtP50Ms || 0).toFixed(1)} ms\` · P99 \`${(summary.dtP99Ms || 0).toFixed(1)} ms\`
+
+## 0. Deney ve Ortam Özeti
+
+| Alan | Değer |
+| :--- | :--- |
+| Ortam (\`environment\`) | ${formatTagCounts(summary.environments)} |
+| Pilot Profili (\`profile\`) | ${formatTagCounts(summary.profiles)} |
+| Senaryo (\`scenario\`) | ${formatTagCounts(summary.scenarios)} |
+| Rüzgar (\`wind_mode\`) | ${formatTagCounts(summary.windModes)} |
+| Algılayıcı (\`detector\`) | ${formatTagCounts(summary.detectors)} |
 
 ## 1. Yönetici Özeti
 

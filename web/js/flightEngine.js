@@ -684,8 +684,8 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   );
 
   // 4. Detection & class filter check for locked target
-  // When real Python YOLOv8 detections are supplied, match ONLY from YOLO boxes (zero 3D coordinate cheating).
-  let detectedBbox = activeTgt.bbox;
+  // When requireRealYolo is enabled (simulator runtime), NEVER fall back to 3D projection bbox.
+  let detectedBbox = params.requireRealYolo ? null : activeTgt.bbox;
   if (Array.isArray(params.externalDetections)) {
     const refBox = next.emaBbox || next.rawBbox || next.kalmanPredBbox || activeTgt.bbox;
     let best = null;
