@@ -725,7 +725,7 @@ function draw3DTarget(ctx, sim, tgt) {
           : null;
   if (spriteKey) {
     const baseP = project3DPoint({ x: tp.x, y: tp.y, z: 0 }, sim);
-    const topP = project3DPoint({ x: tp.x, y: tp.y, z: tgt.className === 'car' ? 1.55 : 1.75 }, sim);
+    const topP = project3DPoint({ x: tp.x, y: tp.y, z: tgt.className === 'car' ? 1.85 : 1.75 }, sim);
     if (baseP.depth > 0.7 && topP.depth > 0.7) {
       const img = targetSprites[spriteKey].img;
       const spriteH = Math.max(12, Math.abs(baseP.y - topP.y));

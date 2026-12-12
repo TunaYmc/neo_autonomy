@@ -395,6 +395,10 @@ class FlightEngine:
 
         if allowed_classes:
             classes = [class_name_to_id[c] for c in allowed_classes if c in class_name_to_id] or default_classes
+            if "car" in allowed_classes:
+                for extra_cls in (5, 7):  # bus, truck (VisionTracker compatible vehicle group)
+                    if extra_cls not in classes:
+                        classes.append(extra_cls)
         else:
             classes = default_classes
 
@@ -419,7 +423,10 @@ class FlightEngine:
                 self._sim_last_detections = list(getattr(res, "detections", []) or [])
 
                 def _scale_det(d: Any) -> Dict[str, Any]:
-                    cname = id_to_class_name.get(int(getattr(d, "cls_id", 0)), str(getattr(d, "label", "hedef")))
+                    raw_cid = int(getattr(d, "cls_id", 0))
+                    cname = id_to_class_name.get(raw_cid, str(getattr(d, "label", "hedef")))
+                    if allowed_classes and "car" in allowed_classes and raw_cid in (5, 7):
+                        cname = "car"
                     return {
                         "track_id": int(getattr(d, "track_id", 0)),
                         "x1": round(float(d.x1) * sx, 2),
@@ -432,6 +439,39 @@ class FlightEngine:
                     }
 
                 dets = [_scale_det(d) for d in self._sim_last_detections]
+                if not dets and model is not None and hasattr(model, "predict"):
+                    try:
+                        pred_res = model.predict(
+                            frame_bgr,
+                            classes=classes,
+                            conf=0.15,
+                            imgsz=imgsz,
+                            device=device,
+                            verbose=False,
+                        )
+                        if pred_res and len(pred_res) > 0 and pred_res[0].boxes is not None:
+                            pboxes = pred_res[0].boxes
+                            pxyxy = pboxes.xyxy.cpu().numpy() if pboxes.xyxy is not None else []
+                            pcls = pboxes.cls.cpu().numpy() if pboxes.cls is not None else []
+                            pconf = pboxes.conf.cpu().numpy() if pboxes.conf is not None else []
+                            for idx in range(len(pxyxy)):
+                                bx1, by1, bx2, by2 = [float(v) for v in pxyxy[idx]]
+                                cid = int(pcls[idx])
+                                cname = id_to_class_name.get(cid, "hedef")
+                                if allowed_classes and "car" in allowed_classes and cid in (5, 7):
+                                    cname = "car"
+                                dets.append({
+                                    "track_id": idx + 1,
+                                    "x1": round(bx1 * sx, 2),
+                                    "y1": round(by1 * sy, 2),
+                                    "x2": round(bx2 * sx, 2),
+                                    "y2": round(by2 * sy, 2),
+                                    "conf": round(float(pconf[idx]), 3),
+                                    "className": cname,
+                                    "label": cname,
+                                })
+                    except Exception:
+                        pass
                 locked = _scale_det(res.locked_target) if getattr(res, "locked_target", None) is not None else None
                 kpred = None
                 if getattr(res, "kalman_pred", None) is not None:
