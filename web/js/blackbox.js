@@ -2,7 +2,7 @@
 // DJI Neo Autonomy — Blackbox Circular Telemetry Buffer & Forensic Reports
 // ============================================================================
 
-export const MAX_BLACKBOX_FRAMES = 7200;
+export const MAX_BLACKBOX_FRAMES = 18000;
 
 export class BlackboxBuffer {
   constructor() {
@@ -38,10 +38,21 @@ export function summarizeBlackbox(frames) {
   if (!frames || frames.length === 0) {
     return {
       totalFrames: 0,
+      activeTrackingFrames: 0,
       totalDurationSec: 0,
+      effectiveFps: 0,
+      dtP50Ms: 0,
+      dtP99Ms: 0,
       avgCmdJerk: 0,
       maxCmdJerk: 0,
       avgCenteringDevPct: 0,
+      lockedCenteringDevPct: 0,
+      maxCenteringDevPct: 0,
+      avgErrDistPct: 0,
+      maxErrDistPct: 0,
+      modeBreakdown: {},
+      peakJerkEvent: null,
+      peakErrXEvent: null,
       kalmanCoastFrames: 0,
       lostFrames: 0,
       bookmarks: [],
@@ -56,26 +67,63 @@ export function summarizeBlackbox(frames) {
   let maxJerk = 0;
   let sumAbsErrX = 0;
   let sumLockedErrX = 0;
+  let sumAbsErrDist = 0;
+  let maxAbsErrDist = 0;
   let lockedFrames = 0;
   let maxAbsErrX = 0;
   let activeTrackingFrames = 0;
   let kalmanCoastFrames = 0;
   let lostFrames = 0;
+  const dtList = [];
+  const modeStats = {};
+  let peakJerkEvent = null;
+  let peakErrXEvent = null;
   const bookmarks = [];
 
   for (const f of frames) {
-    if (f.cmd_jerk > maxJerk) maxJerk = f.cmd_jerk;
+    if (Number.isFinite(f.dt_ms) && f.dt_ms > 0) dtList.push(f.dt_ms);
+    const relSec = Number(((f.timestamp_ms - startMs) / 1000).toFixed(2));
+    if (f.cmd_jerk > maxJerk) {
+      maxJerk = f.cmd_jerk;
+      peakJerkEvent = {
+        value: maxJerk,
+        relSec,
+        flight_mode: f.flight_mode,
+        track_state: f.track_state,
+        errXPct: Math.abs(f.err_x) * 100,
+        errDistPct: Math.abs(f.err_dist) * 100,
+      };
+    }
 
     if (f.track_state === 'LOCKED' || f.track_state === 'KALMAN_COAST') {
       sumJerk += f.cmd_jerk;
       const ax = Math.abs(f.err_x);
+      const ad = Math.abs(f.err_dist);
       sumAbsErrX += ax;
-      if (ax > maxAbsErrX) maxAbsErrX = ax;
+      sumAbsErrDist += ad;
+      if (ax > maxAbsErrX) {
+        maxAbsErrX = ax;
+        peakErrXEvent = {
+          valuePct: ax * 100,
+          relSec,
+          flight_mode: f.flight_mode,
+          track_state: f.track_state,
+        };
+      }
+      if (ad > maxAbsErrDist) maxAbsErrDist = ad;
       activeTrackingFrames++;
       if (f.track_state === 'LOCKED') {
         sumLockedErrX += ax;
         lockedFrames++;
       }
+      const m = f.flight_mode || 'Unknown';
+      if (!modeStats[m]) {
+        modeStats[m] = { frames: 0, sumErrX: 0, sumErrDist: 0, sumJerk: 0 };
+      }
+      modeStats[m].frames++;
+      modeStats[m].sumErrX += ax;
+      modeStats[m].sumErrDist += ad;
+      modeStats[m].sumJerk += f.cmd_jerk;
     }
     if (f.track_state === 'KALMAN_COAST') kalmanCoastFrames++;
     if (f.track_state === 'LOST') lostFrames++;
@@ -83,7 +131,7 @@ export function summarizeBlackbox(frames) {
     if (f.bookmark) {
       bookmarks.push({
         timestamp_ms: f.timestamp_ms,
-        relSec: Number(((f.timestamp_ms - startMs) / 1000).toFixed(2)),
+        relSec,
         note: f.bookmark_note || 'Kullanıcı İşareti',
         track_state: f.track_state,
         flight_mode: f.flight_mode,
@@ -91,16 +139,39 @@ export function summarizeBlackbox(frames) {
     }
   }
 
+  dtList.sort((a, b) => a - b);
+  const dtP50Ms = dtList.length > 0 ? dtList[Math.floor(dtList.length * 0.5)] : 0;
+  const dtP99Ms = dtList.length > 0 ? dtList[Math.min(dtList.length - 1, Math.floor(dtList.length * 0.99))] : 0;
+  const effectiveFps = totalDurationSec > 0 ? frames.length / totalDurationSec : 0;
+
+  const modeBreakdown = {};
+  for (const [m, st] of Object.entries(modeStats)) {
+    modeBreakdown[m] = {
+      frames: st.frames,
+      avgErrXPct: (st.sumErrX / st.frames) * 100,
+      avgErrDistPct: (st.sumErrDist / st.frames) * 100,
+      avgJerk: st.sumJerk / st.frames,
+    };
+  }
+
   const jerkDenom = activeTrackingFrames > 0 ? activeTrackingFrames : frames.length;
   return {
     totalFrames: frames.length,
     activeTrackingFrames,
     totalDurationSec,
+    effectiveFps,
+    dtP50Ms,
+    dtP99Ms,
     avgCmdJerk: sumJerk / jerkDenom,
     maxCmdJerk: maxJerk,
     avgCenteringDevPct: activeTrackingFrames > 0 ? (sumAbsErrX / activeTrackingFrames) * 100 : 0,
     lockedCenteringDevPct: lockedFrames > 0 ? (sumLockedErrX / lockedFrames) * 100 : 0,
     maxCenteringDevPct: maxAbsErrX * 100,
+    avgErrDistPct: activeTrackingFrames > 0 ? (sumAbsErrDist / activeTrackingFrames) * 100 : 0,
+    maxErrDistPct: maxAbsErrDist * 100,
+    modeBreakdown,
+    peakJerkEvent,
+    peakErrXEvent,
     kalmanCoastFrames,
     lostFrames,
     bookmarks,
@@ -175,36 +246,65 @@ export function generateFlightReportMarkdown(frames) {
           .join('\n')
       : '- Kayıtlı kullanıcı işareti bulunmuyor.';
 
+  const modeRows = Object.entries(summary.modeBreakdown || {});
+  const modeSection =
+    modeRows.length > 0
+      ? `\n## 1.1 Mod Bazlı Performans\n\n| Mod | Kare | Ort. Merkez (\`err_x\`) | Ort. Mesafe (\`err_dist\`) | Ort. Jerk |\n| :--- | :--- | :--- | :--- | :--- |\n${modeRows
+          .map(
+            ([m, st]) =>
+              `| \`${m}\` | \`${st.frames}\` | \`%${st.avgErrXPct.toFixed(2)}\` | \`%${st.avgErrDistPct.toFixed(2)}\` | \`${st.avgJerk.toFixed(4)}\` |`,
+          )
+          .join('\n')}\n`
+      : '';
+
   const notes = [];
   if (summary.maxCmdJerk > 0.25) {
-    notes.push(`- **Sarsıntı Uyarısı:** Maksimum \`cmd_jerk\` (\`${summary.maxCmdJerk.toFixed(4)}\`) 0.25 eşiği üzerinde; kalkış/yön değişimi veya ani hedef kaybında pik oluşmuş.`);
+    const pj = summary.peakJerkEvent;
+    const where = pj
+      ? ` (\`+${pj.relSec.toFixed(2)}s\` · Mod: \`${pj.flight_mode}\` · Durum: \`${pj.track_state}\`)`
+      : '';
+    notes.push(`- **Sarsıntı Uyarısı:** Maksimum \`cmd_jerk\` (\`${summary.maxCmdJerk.toFixed(4)}\`)${where} 0.25 eşiği üzerinde.`);
   } else {
     notes.push(`- **Akıcı Komutlar:** Maksimum \`cmd_jerk\` (\`${summary.maxCmdJerk.toFixed(4)}\`) nominal (< 0.25).`);
   }
   if (summary.avgCenteringDevPct >= 12) {
-    notes.push(`- **Merkez Sapma Uyarısı:** Ortalama merkez sapması \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`). \`CIRCLE\` hızını düşürmek veya I-trim'li güncel kontrolcüyü kullanmak sapmayı azaltır.`);
+    notes.push(`- **Merkez Sapma Uyarısı:** Ortalama merkez sapması \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`).`);
   } else {
-    notes.push(`- **Merkez Kilidi Sağlıklı:** Ortalama merkez sapması \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`).`);
+    const px = summary.peakErrXEvent;
+    const pWhere = px ? ` (\`+${px.relSec.toFixed(2)}s\` · \`${px.flight_mode}\`)` : '';
+    notes.push(`- **Merkez Kilidi Sağlıklı:** Ortalama merkez sapması \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`${pWhere}).`);
+  }
+  if ((summary.avgErrDistPct || 0) >= 12) {
+    notes.push(`- **Mesafe Sapma Uyarısı:** Ortalama mesafe hatası \`%${(summary.avgErrDistPct || 0).toFixed(2)}\` (Maks: \`%${(summary.maxErrDistPct || 0).toFixed(1)}\`).`);
   }
   if (summary.lostFrames > 0 || summary.kalmanCoastFrames > 0) {
     notes.push(`- **Takip Sürekliliği:** \`${summary.kalmanCoastFrames}\` kare Kalman kestirimi, \`${summary.lostFrames}\` kare hedef kaybı (\`LOST\`) kaydedildi.`);
   }
 
+  const distHealth =
+    (summary.avgErrDistPct || 0) < 8
+      ? 'MÜKEMMEL (< %8 mesafe sapma)'
+      : (summary.avgErrDistPct || 0) < 16
+        ? 'KABUL EDİLEBİLİR (%8–%16 sapma)'
+        : 'SAPMA YÜKSEK (> %16 — Pitch kazancı gözden geçirilmeli)';
+
   return `# Uçuş Adli Raporu — DJI Neo Autonomy
 
 - **Rapor Oluşturma Zamanı:** ${nowIso}
-- **Toplam Kayıtlı Kare:** ${summary.totalFrames} (Aktif Takip: ${summary.activeTrackingFrames || 0})
+- **Toplam Kayıtlı Kare:** ${summary.totalFrames} (Aktif Takip: ${summary.activeTrackingFrames || 0} · Ort. ${(summary.effectiveFps || 0).toFixed(1)} FPS)
 - **Toplam Uçuş / Simülasyon Süresi:** ${summary.totalDurationSec.toFixed(2)} sn
+- **Döngü Gecikmesi (\`dt_ms\`):** P50 \`${(summary.dtP50Ms || 0).toFixed(1)} ms\` · P99 \`${(summary.dtP99Ms || 0).toFixed(1)} ms\`
 
 ## 1. Yönetici Özeti
 
 | Metrik | Değer | Değerlendirme |
 | :--- | :--- | :--- |
 | Ortalama Komut Sarsıntısı (\`cmd_jerk\`) | \`${summary.avgCmdJerk.toFixed(4)}\` (Maks: \`${summary.maxCmdJerk.toFixed(4)}\`) | ${jerkHealth} |
-| Ortalama Merkezleme / Yörünge Sapması | \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Kilitli: \`%${(summary.lockedCenteringDevPct || 0).toFixed(2)}\` · Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`) | ${centeringHealth} |
+| Ortalama Merkezleme (\`err_x\`) | \`%${summary.avgCenteringDevPct.toFixed(2)}\` (Kilitli: \`%${(summary.lockedCenteringDevPct || 0).toFixed(2)}\` · Maks: \`%${(summary.maxCenteringDevPct || 0).toFixed(1)}\`) | ${centeringHealth} |
+| Ortalama Mesafe Hatası (\`err_dist\`) | \`%${(summary.avgErrDistPct || 0).toFixed(2)}\` (Maks: \`%${(summary.maxErrDistPct || 0).toFixed(1)}\`) | ${distHealth} |
 | \`KALMAN_COAST\` Kare Sayısı | \`${summary.kalmanCoastFrames}\` | Engel arkası kestirim süresi |
 | \`LOST\` Kare Sayısı | \`${summary.lostFrames}\` | Hedef kaybı yaşanan kareler |
-
+${modeSection}
 ## 2. İşaretli Zaman Damgaları (Kara Kutu İşaretleri)
 
 ${bookmarkLines}
