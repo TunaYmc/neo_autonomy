@@ -107,6 +107,9 @@ class PDController:
         self._circle_elapsed_sec: float = 0.0
         self._ramping_down: bool = False
         self._ramp_down_elapsed_sec: float = 0.0
+        self._circle_yaw_integral: float = 0.0
+        self._follow_yaw_integral: float = 0.0
+        self._follow_pitch_integral: float = 0.0
 
     def reset(self) -> None:
         """Reset derivative, slew-rate, jerk, and soft-ramp state."""
@@ -129,11 +132,12 @@ class PDController:
         self._last_target_pitch = 0.0
         self._last_target_yaw = 0.0
         self._circle_yaw_integral = 0.0
+        self._follow_yaw_integral = 0.0
+        self._follow_pitch_integral = 0.0
         self._last_pd_out = None
         self._circle_elapsed_sec = 0.0
         self._ramping_down = False
         self._ramp_down_elapsed_sec = 0.0
-        self._circle_yaw_integral = 0.0
 
     def sync_slew_to_zero(self) -> None:
         """Align slew/derivative state to center (0) when entering coasting."""
@@ -152,6 +156,8 @@ class PDController:
         self._last_target_pitch = 0.0
         self._last_target_yaw = 0.0
         self._circle_yaw_integral = 0.0
+        self._follow_yaw_integral = 0.0
+        self._follow_pitch_integral = 0.0
 
     def begin_reacquire_ramp(self, duration_sec: float = 0.45) -> None:
         """Start a smooth 0.45s ramp after reacquiring target from coast."""
@@ -430,6 +436,8 @@ class PDController:
         eff_dist_dz = (
             max(self.deadzone_area_ratio, 0.08)
             if (self.mode == "CIRCLE" and self.min_effective_stick > 1e-6)
+            else min(self.deadzone_area_ratio, 0.06)
+            if (self.mode == "FOLLOW" and self.min_effective_stick > 1e-6)
             else self.deadzone_area_ratio
         )
         norm_area_err = self._soft_deadzone(raw_dist_err, eff_dist_dz)
@@ -534,7 +542,12 @@ class PDController:
             if left_joy_cx is not None and left_joy_cy is not None:
                 p_yaw = (self.kp_yaw * 1.35) * err_x * left_max_offset
                 d_yaw = (self.kd_yaw * 1.15) * d_err_x * left_max_offset
-                yaw_raw = p_yaw + d_yaw
+                if self.min_effective_stick > 1e-6 and abs(err_x) <= 0.40:
+                    self._follow_yaw_integral = self._clamp(
+                        self._follow_yaw_integral + (err_x * 0.65 * safe_dt * left_max_offset),
+                        0.22 * left_max_offset,
+                    )
+                yaw_raw = p_yaw + d_yaw + self._follow_yaw_integral
                 pre_expo_yaw = yaw_raw
                 yaw_expo = (0.70 * self._clamp(yaw_raw, left_max_offset)) + (
                     0.30 * self._apply_expo(yaw_raw, left_max_offset)
@@ -578,7 +591,12 @@ class PDController:
         )
         p_pitch = kp_pitch_eff * norm_area_err * pitch_decouple
         d_pitch = self.kd_pitch * d_norm_area_err * pitch_decouple
-        pitch_raw = p_pitch + d_pitch
+        if self.mode == "FOLLOW" and self.min_effective_stick > 1e-6 and abs(norm_area_err) <= 0.45:
+            self._follow_pitch_integral = self._clamp(
+                self._follow_pitch_integral + (norm_area_err * 0.45 * safe_dt * right_max_offset),
+                0.20 * right_max_offset,
+            )
+        pitch_raw = p_pitch + d_pitch + (self._follow_pitch_integral if self.mode == "FOLLOW" else 0.0)
         pitch_expo = (0.65 * self._clamp(pitch_raw, right_max_offset)) + (
             0.35 * self._apply_expo(pitch_raw, right_max_offset)
         )

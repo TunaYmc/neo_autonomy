@@ -1849,7 +1849,9 @@ class FlightEngine:
                 pd = self._simulation_pd
                 if pd.mode != mode:
                     pd.set_mode(mode)
-                pd.set_min_effective_stick(0.0 if mode == "CIRCLE" else float(pd.config.min_effective_stick))
+                pd.set_min_effective_stick(
+                    0.0 if mode == "CIRCLE" else max(0.14, float(pd.config.min_effective_stick))
+                )
                 pd.set_speed_limit(min(speed, self.pd.speed_limit_pct))
                 pd.set_orbit_speed(orbit)
                 pd.set_orbit_direction(-1 if args.get("direction") == -1 else 1)
@@ -1868,15 +1870,22 @@ class FlightEngine:
                     target_cy=cy,
                     frame_height=576,
                 )
+                roll_out = (float(output.touch_x) - 1003.0) / max(1.0, float(pd.right_max_radius))
+                pitch_out = (434.0 - float(output.touch_y)) / max(1.0, float(pd.right_max_radius))
+                yaw_out = (
+                    (float(output.left_touch_x) - 348.0) / max(1.0, float(pd.left_max_radius))
+                    if output.left_touch_x is not None
+                    else output.post_slew_yaw / max(1.0, float(pd.left_max_radius))
+                )
                 thr = (430.0 - float(output.left_touch_y)) / max(1.0, float(pd.left_max_radius)) if output.left_touch_y is not None else 0.0
                 return CommandAck(
                     cmd.cmd_id,
                     True,
                     "ok",
                     {
-                        "roll": output.post_slew_roll / pd.right_max_radius,
-                        "pitch": output.post_slew_pitch / pd.right_max_radius,
-                        "yaw": output.post_slew_yaw / pd.left_max_radius,
+                        "roll": max(-1.0, min(1.0, roll_out)),
+                        "pitch": max(-1.0, min(1.0, pitch_out)),
+                        "yaw": max(-1.0, min(1.0, yaw_out)),
                         "throttle": max(-1.0, min(1.0, thr)),
                     },
                 )
