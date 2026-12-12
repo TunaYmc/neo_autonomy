@@ -406,6 +406,7 @@ class FlightEngine:
                 if getattr(self._sim_tracker, "model", None) is None:
                     self._sim_tracker.model = model
                 self._sim_tracker.config.yolo_classes = classes
+                self._sim_tracker.config.yolo_conf_threshold = min(conf_thres, 0.18)
                 t0 = time.perf_counter()
                 res = self._sim_tracker.update(frame_bgr)
                 inf_ms = (time.perf_counter() - t0) * 1000.0

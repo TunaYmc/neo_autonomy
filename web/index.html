@@ -208,6 +208,12 @@
           <option value="strong">Rüzgar: Sert (7 m/s)</option>
         </select>
 
+        <select id="sim-detector-select" class="dock-select" aria-label="Simülasyon Algılayıcı Modu">
+          <option value="auto">Algılayıcı: Oto (YOLOv8 → 3D)</option>
+          <option value="yolo_only">Algılayıcı: Sadece YOLOv8</option>
+          <option value="3d_only">Algılayıcı: Sadece 3D</option>
+        </select>
+
         <button type="button" class="dock-btn" id="btn-sim-reset" title="Dronu, hedefleri ve takibi başlangıç konumuna sıfırla">
           <span>Sıfırla</span>
         </button>

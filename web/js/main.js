@@ -47,6 +47,8 @@ const state = {
   simYoloActive: false,
   simYoloDetections: null,
   simYoloInfMs: 0,
+  simYoloReason: 'init',
+  simDetectorMode: 'auto', // 'auto' | 'yolo_only' | '3d_only'
   allowedClasses: new Set(['person', 'bicycle', 'car', 'dog']),
   calibration: {
     left: { ...DEFAULT_CALIBRATION.left },
@@ -169,6 +171,7 @@ const dockDist3d = document.getElementById('dock-dist-3d');
 const dockDetectorEl = document.getElementById('dock-detector');
 const simScenarioSelect = document.getElementById('sim-scenario-select');
 const simWindSelect = document.getElementById('sim-wind-select');
+const simDetectorSelect = document.getElementById('sim-detector-select');
 const btnSimReset = document.getElementById('btn-sim-reset');
 
 const btnToggleTracking = document.getElementById('btn-toggle-tracking');
@@ -1223,6 +1226,21 @@ simWindSelect?.addEventListener('change', () => {
   state.simState.windMode = state.simWindMode;
 });
 
+simDetectorSelect?.addEventListener('change', () => {
+  const mode = simDetectorSelect.value || 'auto';
+  state.simDetectorMode = mode;
+  if (mode === '3d_only') {
+    state.simYoloActive = false;
+    state.simYoloDetections = null;
+    state.simYoloReason = '3d_only';
+    showToast('Simülasyon algılayıcı: Sadece 3D');
+  } else if (mode === 'yolo_only') {
+    showToast('Simülasyon algılayıcı: Sadece YOLOv8');
+  } else {
+    showToast('Simülasyon algılayıcı: Otomatik (YOLOv8 → 3D)');
+  }
+});
+
 btnSimReset?.addEventListener('click', () => {
   state.isTracking = false;
   state.preApproachActive = false;
@@ -1952,14 +1970,21 @@ function updateSimulationController(now) {
 let simYoloInFlight = false;
 let simYoloLastReq = 0;
 const simInferCanvas = document.createElement('canvas');
-simInferCanvas.width = 640;
-simInferCanvas.height = 288;
+simInferCanvas.width = 960;
+simInferCanvas.height = 432;
 const simInferCtx = simInferCanvas.getContext('2d');
 
 function updateSimulationYolo(now) {
-  if (state.operatingMode !== 'simulator' || state.wsStatus !== 'connected') {
+  if (state.operatingMode !== 'simulator' || state.simDetectorMode === '3d_only') {
     state.simYoloActive = false;
     state.simYoloDetections = null;
+    state.simYoloReason = state.simDetectorMode === '3d_only' ? '3d_only' : 'inactive';
+    return;
+  }
+  if (state.wsStatus !== 'connected') {
+    state.simYoloActive = false;
+    state.simYoloDetections = null;
+    state.simYoloReason = 'ws_disconnected';
     return;
   }
   if (simYoloInFlight || now - simYoloLastReq < 50 || !simInferCtx) return;
@@ -1984,26 +2009,30 @@ function updateSimulationYolo(now) {
         if (!res.ok) {
           state.simYoloActive = false;
           state.simYoloDetections = null;
+          state.simYoloReason = `http_${res.status}`;
           return;
         }
         const data = await res.json();
-        if (data?.ok && state.operatingMode === 'simulator') {
+        if (data?.ok && state.operatingMode === 'simulator' && state.simDetectorMode !== '3d_only') {
           state.simYoloActive = true;
           state.simYoloDetections = Array.isArray(data.detections) ? data.detections : [];
+          state.simYoloReason = state.simYoloDetections.length > 0 ? 'matched' : 'zero_detections';
           if (Number.isFinite(data.inf_ms)) state.simYoloInfMs = data.inf_ms;
         } else {
           state.simYoloActive = false;
           state.simYoloDetections = null;
+          state.simYoloReason = data?.reason || 'not_ready';
         }
       } catch {
         state.simYoloActive = false;
         state.simYoloDetections = null;
+        state.simYoloReason = 'network_error';
       } finally {
         simYoloInFlight = false;
       }
     },
     'image/jpeg',
-    0.72,
+    0.8,
   );
 }
 
@@ -2094,8 +2123,8 @@ function loop(now) {
       windMode: state.simWindMode,
       simRthActive: state.simRthActive,
       realisticLink: true,
-      requireRealYolo: false,
-      externalDetections: state.simYoloActive ? state.simYoloDetections : null,
+      requireRealYolo: state.simDetectorMode === 'yolo_only',
+      externalDetections: state.simDetectorMode !== '3d_only' && state.simYoloActive ? state.simYoloDetections : null,
       externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || null,
     };
 
@@ -2239,7 +2268,22 @@ function loop(now) {
       dockDist3d.textContent = `${(state.simState.distance3dM ?? 0).toFixed(1)} m`;
     }
     if (dockDetectorEl && isSim) {
-      dockDetectorEl.textContent = state.simState.activeDetector || (state.simYoloActive ? 'YOLOv8' : '3D-Fallback');
+      if (state.simDetectorMode === '3d_only') {
+        dockDetectorEl.textContent = '3D (Seçili)';
+      } else if (state.simState.activeDetector === 'YOLOv8') {
+        const ms = Number.isFinite(state.simYoloInfMs) ? ` (${Math.round(state.simYoloInfMs)} ms)` : '';
+        dockDetectorEl.textContent = `YOLOv8${ms}`;
+      } else if (state.wsStatus !== 'connected') {
+        dockDetectorEl.textContent = '3D (WS Yok)';
+      } else if (state.simYoloReason === 'model_not_ready') {
+        dockDetectorEl.textContent = '3D (Model Yok)';
+      } else if (state.simYoloReason === 'simulation_interlock_required') {
+        dockDetectorEl.textContent = '3D (Interlock Yok)';
+      } else if (state.simYoloActive) {
+        dockDetectorEl.textContent = '3D (0 Kutu)';
+      } else {
+        dockDetectorEl.textContent = '3D-Fallback';
+      }
     }
     if (isSim) {
       syncRthUi({

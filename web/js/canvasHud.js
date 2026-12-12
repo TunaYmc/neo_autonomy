@@ -59,15 +59,25 @@ export function clientToLogical(canvas, clientX, clientY, inspectorOpen) {
 
 export function renderCleanSimFrame(offCanvas, offCtx, simState, allowedClasses) {
   if (!offCanvas || !offCtx || !simState) return;
-  const w = offCanvas.width || 640;
-  const h = offCanvas.height || 288;
+  const w = offCanvas.width || 960;
+  const h = offCanvas.height || 432;
   const sx = w / VIEWPORT_WIDTH;
   const sy = h / VIEWPORT_HEIGHT;
   offCtx.save();
   offCtx.clearRect(0, 0, w, h);
-  drawFullBleedSimBackground(offCtx, w, h, simState);
+  // High-contrast daylight backdrop ONLY on offscreen YOLOv8 inference frame
+  const horizonY = h * 0.44;
+  const skyGrad = offCtx.createLinearGradient(0, 0, 0, horizonY);
+  skyGrad.addColorStop(0, '#DCE8F5');
+  skyGrad.addColorStop(1, '#F1F6FA');
+  offCtx.fillStyle = skyGrad;
+  offCtx.fillRect(0, 0, w, horizonY);
+  const gndGrad = offCtx.createLinearGradient(0, horizonY, 0, h);
+  gndGrad.addColorStop(0, '#96A891');
+  gndGrad.addColorStop(1, '#6C7D68');
+  offCtx.fillStyle = gndGrad;
+  offCtx.fillRect(0, horizonY, w, h - horizonY);
   offCtx.scale(sx, sy);
-  draw3DWorldGrid(offCtx, simState);
   drawSimulatedHomePad(offCtx, simState);
   draw3DSceneObjects(offCtx, simState, allowedClasses);
   offCtx.restore();
