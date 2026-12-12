@@ -1929,6 +1929,9 @@ class CenterLockTests(unittest.TestCase):
             self.assertTrue(res["ok"], f"Expected ok=True, got {res}")
             self.assertEqual(len(res["detections"]), 1)
             self.assertEqual(res["detections"][0]["className"], "person")
+            prof_res = eng.save_simulation_pilot_profile()
+            self.assertTrue(prof_res["ok"], f"Expected pilot save ok=True, got {prof_res}")
+            self.assertGreater(len(prof_res["colors"]), 0)
         finally:
             eng.shutdown()
 

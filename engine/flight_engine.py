@@ -517,13 +517,19 @@ class FlightEngine:
         if frame is None or not dets:
             return {"ok": False, "reason": "no_pilot_detected"}
         target_det = next((d for d in dets if int(getattr(d, "track_id", -1)) == locked_id), dets[0])
-        from core.pilot_profile import extract_pilot_profile
+        from core.pilot_profile import build_pilot_profile
 
-        prof = extract_pilot_profile(frame, target_det)
+        prof = build_pilot_profile(frame, target_det, int(frame.shape[0]))
         if prof is None:
             return {"ok": False, "reason": "profile_extract_failed"}
         self._sim_rth_profile = prof
-        return {"ok": True, "colors": list(getattr(prof, "dominant_colors", []))}
+        return {
+            "ok": True,
+            "colors": [
+                {"name": name, "pct": round(float(pct), 1)}
+                for name, pct in getattr(prof, "color_distribution", ())
+            ],
+        }
 
     def step_simulation_rth(self, action: str = "step", dt: float = 0.05) -> Dict[str, Any]:
         """Run isolated real RTHController in simulation mode without touching ADB."""
