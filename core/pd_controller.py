@@ -522,7 +522,9 @@ class PDController:
             d_roll = self.kd_roll * d_err_x * right_max_offset
             roll_raw = p_roll + d_roll
             pre_expo_roll = roll_raw
-            roll_expo = self._apply_expo(roll_raw, right_max_offset)
+            roll_expo = (0.70 * self._clamp(roll_raw, right_max_offset)) + (
+                0.30 * self._apply_expo(roll_raw, right_max_offset)
+            )
             self._last_target_roll = roll_expo
             roll_offset = self._apply_slew_limit(
                 roll_expo, self._prev_roll_offset, safe_dt, self.right_max_radius, axis="roll"
@@ -530,11 +532,13 @@ class PDController:
             self._prev_roll_offset = roll_offset
 
             if left_joy_cx is not None and left_joy_cy is not None:
-                p_yaw = self.kp_yaw * err_x * left_max_offset
-                d_yaw = self.kd_yaw * d_err_x * left_max_offset
+                p_yaw = (self.kp_yaw * 1.35) * err_x * left_max_offset
+                d_yaw = (self.kd_yaw * 1.15) * d_err_x * left_max_offset
                 yaw_raw = p_yaw + d_yaw
                 pre_expo_yaw = yaw_raw
-                yaw_expo = self._apply_expo(yaw_raw, left_max_offset)
+                yaw_expo = (0.70 * self._clamp(yaw_raw, left_max_offset)) + (
+                    0.30 * self._apply_expo(yaw_raw, left_max_offset)
+                )
                 self._last_target_yaw = yaw_expo
                 yaw_ai = self._apply_slew_limit(
                     yaw_expo, self._prev_yaw_offset, safe_dt, self.left_max_radius, axis="yaw"
@@ -565,8 +569,8 @@ class PDController:
                 left_touch_x = None
                 left_touch_y = None
 
-        # Yaw-Pitch decoupling: suppress pitch surge while actively yawing
-        pitch_decouple = 1.0 - (0.65 * yaw_activity_ratio)
+        # Yaw-Pitch decoupling: gently soften pitch while actively yawing without freezing distance control
+        pitch_decouple = 1.0 - (0.30 * yaw_activity_ratio)
         kp_pitch_eff = (
             self.kp_pitch * self.backward_pitch_gain_scale
             if norm_area_err < 0.0
@@ -575,7 +579,9 @@ class PDController:
         p_pitch = kp_pitch_eff * norm_area_err * pitch_decouple
         d_pitch = self.kd_pitch * d_norm_area_err * pitch_decouple
         pitch_raw = p_pitch + d_pitch
-        pitch_expo = self._apply_expo(pitch_raw, right_max_offset)
+        pitch_expo = (0.65 * self._clamp(pitch_raw, right_max_offset)) + (
+            0.35 * self._apply_expo(pitch_raw, right_max_offset)
+        )
         self._last_target_pitch = pitch_expo
         pitch_offset = self._apply_slew_limit(
             pitch_expo, self._prev_pitch_offset, safe_dt, self.right_max_radius, axis="pitch"
