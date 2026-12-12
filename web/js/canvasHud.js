@@ -10,6 +10,19 @@ import {
   WORLD_LANDMARKS,
 } from './flightEngine.js';
 
+const targetSprites = {};
+function loadTargetSprite(key, src) {
+  if (typeof Image === 'undefined') return;
+  const img = new Image();
+  img.onload = () => {
+    targetSprites[key] = { img, ready: true };
+  };
+  img.src = src;
+}
+loadTargetSprite('person_1', 'assets/targets/person_1.png');
+loadTargetSprite('person_2', 'assets/targets/person_2.png');
+loadTargetSprite('car_1', 'assets/targets/car_1.png');
+
 /**
  * Computes responsive transform mapping logical 1280x576 HUD coordinates
  * cleanly onto the full-bleed 100vw x 100vh canvas without clipping.
@@ -690,6 +703,30 @@ function draw3DTarget(ctx, sim, tgt) {
       Math.PI * 2,
     );
     ctx.fill();
+  }
+
+  const spriteKey =
+    tgt.id && targetSprites[tgt.id]?.ready
+      ? tgt.id
+      : tgt.className === 'car' && targetSprites.car_1?.ready
+        ? 'car_1'
+        : tgt.className !== 'car' && targetSprites.person_1?.ready
+          ? 'person_1'
+          : null;
+  if (spriteKey) {
+    const baseP = project3DPoint({ x: tp.x, y: tp.y, z: 0 }, sim);
+    const topP = project3DPoint({ x: tp.x, y: tp.y, z: tgt.className === 'car' ? 1.55 : 1.75 }, sim);
+    if (baseP.depth > 0.7 && topP.depth > 0.7) {
+      const img = targetSprites[spriteKey].img;
+      const spriteH = Math.max(12, Math.abs(baseP.y - topP.y));
+      const aspect = (img.naturalWidth || 1) / Math.max(1, img.naturalHeight || 1);
+      const spriteW = spriteH * aspect;
+      ctx.translate(baseP.x, baseP.y);
+      if ((tgt.vx || 0) < -0.25) ctx.scale(-1, 1);
+      ctx.drawImage(img, -spriteW / 2, -spriteH, spriteW, spriteH);
+      ctx.restore();
+      return;
+    }
   }
 
   if (tgt.className === 'car') {
