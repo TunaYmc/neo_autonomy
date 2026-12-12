@@ -2324,6 +2324,29 @@ window.addEventListener('resize', () => {
   }
   updateAllSegmentedSliders();
 });
+let tabHoverSent = false;
+function triggerTabCloseHover() {
+  if (tabHoverSent) return;
+  tabHoverSent = true;
+  state.isTracking = false;
+  state.preApproachActive = false;
+  state.simRthActive = false;
+  if (state.wsStatus === 'connected') {
+    try {
+      wsClient.sendCommand('emergency_stop', {});
+    } catch {}
+  }
+  try {
+    navigator.sendBeacon?.('/api/emergency_hover', '{}');
+  } catch {}
+}
+
+window.addEventListener('pagehide', triggerTabCloseHover);
+window.addEventListener('beforeunload', triggerTabCloseHover);
+window.addEventListener('pageshow', () => {
+  tabHoverSent = false;
+});
+
 syncConnectionUi();
 syncTrackingButtonUi();
 connectLiveWsAndVideo();

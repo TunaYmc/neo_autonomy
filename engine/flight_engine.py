@@ -720,8 +720,17 @@ class FlightEngine:
     def on_controller_disconnected(self) -> None:
         self._controller_connected = False
         self._controller_active = False
+        was_active = self._is_tracking or self._rth_active
+        if self._rth_active:
+            self._stop_rth("DISCONNECT", emergency=True)
         if self._is_tracking:
             self._set_tracking(False, emergency=True)
+        if not was_active:
+            try:
+                self.adb.release_touch(emergency=True)
+            except Exception:
+                pass
+        if was_active:
             msg = "Arayüz bağlantısı koptu. Dron sabitlendi (HOVER)."
             self._critical_overlay = msg
             self._latest_alert = Alert("critical", "Bağlantı Koptu", msg)

@@ -629,6 +629,32 @@ class TestWebServer(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(len(payload["detections"]), 1)
 
+    def test_emergency_hover_beacon_endpoint(self):
+        # Unauthenticated request must fail closed
+        req_unauth = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/emergency_hover",
+            data=b"{}",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_unauth, timeout=2.0)
+        self.assertEqual(ctx.exception.code, 401)
+
+        cookie = self._get_cookie()
+        before_estop = self.engine.estop_calls
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/emergency_hover",
+            data=b"{}",
+            method="POST",
+            headers={"Cookie": cookie, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as r:
+            self.assertEqual(r.status, 200)
+            self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+        self.assertEqual(self.engine.estop_calls, before_estop + 1)
+        self.assertEqual(self.engine.cmds[-1].name, "emergency_stop")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -268,6 +268,18 @@ def create_app(
         engine.enqueue_command(Command(int(time.time() * 1000), "shutdown", {}))
         return JSONResponse({"ok": True})
 
+    @app.post("/api/emergency_hover")
+    async def post_emergency_hover(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        engine.enqueue_command(Command(int(time.time() * 1000), "emergency_stop", {}))
+        adb = getattr(engine, "adb", None)
+        if adb is not None and hasattr(adb, "release_touch"):
+            try:
+                adb.release_touch(emergency=True)
+            except Exception:
+                pass
+        return JSONResponse({"ok": True})
+
     @app.post("/api/calibrate/auto")
     async def post_auto_calibrate(request: Request) -> JSONResponse:
         _require_cookie(request)
