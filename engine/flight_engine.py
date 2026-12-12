@@ -1791,7 +1791,24 @@ class FlightEngine:
         if name in ("simulation_apply_settings", "simulation_reset_settings"):
             if not self._simulation_interlock or self._simulation_pd is None:
                 return CommandAck(cmd.cmd_id, False, "simulation_interlock_required")
-            supported = {"deadzone_x_px", "deadzone_area_ratio", "min_effective_stick", "circle_feedforward_yaw_gain"}
+            supported = {
+                "safe_mode_enabled",
+                "safe_mode_speed_limit",
+                "ego_comp_enabled",
+                "ego_yaw_px_per_unit",
+                "coast_soft_taper_enabled",
+                "yaw_search_enabled",
+                "yaw_search_duration_sec",
+                "yaw_search_speed_pct",
+                "orbit_auto_lead_framing",
+                "circle_feedforward_yaw_gain",
+                "min_effective_stick",
+                "framing_offset_x_ratio",
+                "framing_offset_y_ratio",
+                "target_lost_timeout_sec",
+                "deadzone_x_px",
+                "deadzone_area_ratio",
+            }
             values = ({key: value for key, value in get_default_settings_dict().items() if key in supported}
                       if name == "simulation_reset_settings" else args.get("values"))
             if not isinstance(values, dict) or any(key not in supported for key in values):
@@ -1801,7 +1818,11 @@ class FlightEngine:
                 return CommandAck(cmd.cmd_id, False, "validation_failed", {"errors": errors})
             pd = self._simulation_pd
             for key, value in cleaned.items():
+                if key == "safe_mode_enabled":
+                    continue
                 setattr(pd.config, key, value)
+            if cleaned.get("safe_mode_enabled"):
+                pd.set_speed_limit(float(pd.config.safe_mode_speed_limit))
             pd.deadzone_x_px = min(float(pd.config.deadzone_x_px), 6.0)
             pd.deadzone_area_ratio = float(pd.config.deadzone_area_ratio)
             pd.set_min_effective_stick(float(pd.config.min_effective_stick))

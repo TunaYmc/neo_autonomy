@@ -1692,7 +1692,24 @@ let settingsSchema = [];
 let settingsDraft = {};
 let simSettingsDraft = null;
 let simSettingsInitial = null;
-const simSettingsKeys = ['deadzone_x_px', 'deadzone_area_ratio', 'min_effective_stick', 'circle_feedforward_yaw_gain'];
+const simSettingsKeys = [
+  'safe_mode_enabled',
+  'safe_mode_speed_limit',
+  'ego_comp_enabled',
+  'ego_yaw_px_per_unit',
+  'coast_soft_taper_enabled',
+  'yaw_search_enabled',
+  'yaw_search_duration_sec',
+  'yaw_search_speed_pct',
+  'orbit_auto_lead_framing',
+  'circle_feedforward_yaw_gain',
+  'min_effective_stick',
+  'framing_offset_x_ratio',
+  'framing_offset_y_ratio',
+  'target_lost_timeout_sec',
+  'deadzone_x_px',
+  'deadzone_area_ratio',
+];
 let activeSettingsTab = 'Uçuş & Kontrol';
 
 function renderSettingsModal() {

@@ -1879,6 +1879,16 @@ class CenterLockTests(unittest.TestCase):
                         frame_width=1280, joy_cx=1003, joy_cy=434, left_joy_cx=348, left_joy_cy=430, dt=0.05,
                     )
                 self.assertGreater(abs(later_out.post_slew_yaw), abs(first_out.post_slew_yaw))
+
+                # Verify simulation_apply_settings updates _simulation_pd without mutating real self.pd/self.config
+                import copy
+                orig_ff = eng.pd.config.circle_feedforward_yaw_gain
+                eng._simulation_pd = copy.deepcopy(eng.pd)
+                eng.enqueue_command(Command(99, "simulation_apply_settings", {"values": {"circle_feedforward_yaw_gain": 0.48, "deadzone_x_px": 4.0}}))
+                eng.step_tick()
+                self.assertAlmostEqual(eng._simulation_pd.config.circle_feedforward_yaw_gain, 0.48)
+                self.assertAlmostEqual(eng._simulation_pd.deadzone_x_px, 4.0)
+                self.assertAlmostEqual(eng.pd.config.circle_feedforward_yaw_gain, orig_ff)
             finally:
                 eng.shutdown()
 
