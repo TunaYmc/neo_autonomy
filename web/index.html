@@ -208,10 +208,10 @@
           <option value="strong">Rüzgar: Sert (7 m/s)</option>
         </select>
 
-        <select id="sim-detector-select" class="dock-select" aria-label="Simülasyon Algılayıcı Modu">
-          <option value="auto">Algılayıcı: Oto (YOLOv8 → 3D)</option>
-          <option value="yolo_only">Algılayıcı: Sadece YOLOv8</option>
-          <option value="3d_only">Algılayıcı: Sadece 3D</option>
+        <select id="sim-quality-select" class="dock-select" aria-label="3D görüntü kalitesi">
+          <option value="low">Kalite: Düşük</option>
+          <option value="medium" selected>Kalite: Orta</option>
+          <option value="high">Kalite: Yüksek</option>
         </select>
 
         <button type="button" class="dock-btn" id="btn-sim-reset" title="Dronu, hedefleri ve takibi başlangıç konumuna sıfırla">
@@ -222,7 +222,7 @@
           <span>err_x <strong class="tabular-val" id="dock-err-x">+0.000</strong></span>
           <span>err_dist <strong class="tabular-val" id="dock-err-dist">+0.000</strong></span>
           <span>3D <strong class="tabular-val" id="dock-dist-3d">6.9 m</strong></span>
-          <span>Takip <strong class="tabular-val" id="dock-detector">3D-Fallback</strong></span>
+          <span>Takip <strong class="tabular-val" id="dock-detector">YOLO bekleniyor</strong></span>
         </div>
       </div>
 

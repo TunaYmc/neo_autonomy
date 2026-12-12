@@ -324,7 +324,7 @@ export function createInitialSimState() {
     coastElapsedSec: 0,
     lostElapsedSec: 0,
     emaBbox: null,
-    rawBbox: primary.bbox,
+    rawBbox: null,
     kalmanPredBbox: null,
     kalmanVx: 0,
     kalmanVy: 0,
@@ -684,18 +684,15 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   );
 
   // 4. Detection & class filter check for locked target
-  // Prefer real Python YOLOv8 detections when matched; otherwise fall back to 3D projection unless requireRealYolo is true.
-  let detectedBbox = params.requireRealYolo
-    ? null
-    : activeTgt.bbox
-      ? { ...activeTgt.bbox, detectorSource: '3D-Fallback' }
-      : null;
+  // Track only detections produced from the rendered image by Python YOLO.
+  let detectedBbox = null;
   if (Array.isArray(params.externalDetections)) {
     const refBox = next.emaBbox || next.rawBbox || next.kalmanPredBbox || activeTgt.bbox;
     let best = null;
     let bestScore = -1;
     for (const det of params.externalDetections) {
       if (params.allowedClasses && det.className && !params.allowedClasses.has(det.className)) continue;
+      if (det.className && activeTgt.className && det.className !== activeTgt.className) continue;
       if (!refBox) {
         const score = det.conf || 0.5;
         if (score > bestScore) {
@@ -720,34 +717,20 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
       ? {
           ...best,
           label: CLASS_LABELS_TR[best.className] || best.label || best.className || 'Hedef',
-          hsvScore: 0.94,
           detectorSource: 'YOLOv8',
         }
-      : params.requireRealYolo
-        ? null
-        : activeTgt.bbox
-          ? { ...activeTgt.bbox, detectorSource: '3D-Fallback' }
-          : null;
+      : null;
   }
 
-  next.activeDetector = detectedBbox
-    ? detectedBbox.detectorSource || '3D-Fallback'
-    : Array.isArray(params.externalDetections)
-      ? 'YOLOv8'
-      : '3D-Fallback';
+  next.activeDetector = detectedBbox ? 'YOLOv8' : 'YOLO bulunamadı';
 
   if (!detectedBbox) {
     next.rawBbox = null;
     if (next.trackState === 'LOCKED' || next.trackState === 'KALMAN_COAST') {
       next.trackState = 'KALMAN_COAST';
       next.coastElapsedSec += dtSec;
-      const fallback = computeTargetBbox(
-        activeTgt.screenX,
-        activeTgt.screenY,
-        Math.max(0.45, activeTgt.scale),
-        activeTgt.className,
-      );
-      const basePred = next.kalmanPredBbox || next.emaBbox || fallback;
+      const basePred = next.kalmanPredBbox || next.emaBbox;
+      if (!basePred) { next.trackState = 'LOST'; return { nextState: next, preApproachCompleted }; }
       const predW = basePred.x2 - basePred.x1;
       const predH = basePred.y2 - basePred.y1;
       const predCx = (basePred.x1 + basePred.x2) / 2 + next.kalmanVx * dtSec;
@@ -792,8 +775,7 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
           y2: next.emaBbox.y2 * (1 - alpha) + detectedBbox.y2 * alpha,
           className: detectedBbox.className,
           label: detectedBbox.label,
-          conf: 0.92,
-          hsvScore: 0.98,
+          conf: detectedBbox.conf,
         };
         next.emaBbox = newEma;
         const newCx = (newEma.x1 + newEma.x2) / 2;

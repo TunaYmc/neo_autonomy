@@ -22,7 +22,8 @@ import {
   summarizeBlackbox,
 } from './blackbox.js';
 import { GcsWsClient } from './wsClient.js';
-import { clientToLogical, renderCleanSimFrame, renderHudCanvas } from './canvasHud.js';
+import { clientToLogical, renderHudCanvas } from './canvasHud.js';
+import { Simulator3D } from './simulator3d.js';
 
 // ============================================================================
 // Application State
@@ -48,7 +49,6 @@ const state = {
   simYoloDetections: null,
   simYoloInfMs: 0,
   simYoloReason: 'init',
-  simDetectorMode: 'auto', // 'auto' | 'yolo_only' | '3d_only'
   allowedClasses: new Set(['person', 'bicycle', 'car', 'dog']),
   calibration: {
     left: { ...DEFAULT_CALIBRATION.left },
@@ -171,7 +171,20 @@ const dockDist3d = document.getElementById('dock-dist-3d');
 const dockDetectorEl = document.getElementById('dock-detector');
 const simScenarioSelect = document.getElementById('sim-scenario-select');
 const simWindSelect = document.getElementById('sim-wind-select');
-const simDetectorSelect = document.getElementById('sim-detector-select');
+const simQualitySelect = document.getElementById('sim-quality-select');
+let simulator3d = null;
+let simulator3dLoading = null;
+async function ensureSimulator3D() {
+  if (simulator3d?.available) return true;
+  if (!simulator3dLoading) simulator3dLoading = (async () => {
+    let renderer;
+    try { renderer = new Simulator3D(); renderer.setQuality(simQualitySelect.value); }
+    catch { try { renderer = new Simulator3D(); renderer.setQuality('low'); simQualitySelect.value = 'low'; } catch { showToast('3D başlatılamadı. Tarayıcıda WebGL 2 ve donanım hızlandırmayı kontrol edin.'); return false; } }
+    try { await renderer.load(); simulator3d = renderer; return true; }
+    catch { renderer.renderer.dispose(); showToast('3D modeller yüklenemedi. Uygulama dosyalarını kontrol edin.'); return false; }
+  })();
+  try { return await simulator3dLoading; } finally { simulator3dLoading = null; }
+}
 const btnSimReset = document.getElementById('btn-sim-reset');
 
 const btnToggleTracking = document.getElementById('btn-toggle-tracking');
@@ -726,7 +739,7 @@ function handleBookmark() {
       profile: state.profile || 'CINEMATIC',
       scenario: isSim ? (state.simScenario || 'default') : 'live',
       wind_mode: isSim ? (state.simWindMode || 'off') : 'real',
-      detector: isSim ? (state.simState.activeDetector || (state.simYoloActive ? 'YOLOv8' : '3D-Fallback')) : 'YOLOv8',
+      detector: isSim ? (state.simState.activeDetector || 'YOLO bekleniyor') : 'YOLOv8',
     });
     state.bookmarkCount++;
     valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
@@ -822,8 +835,11 @@ opModeSegment.addEventListener('click', async (e) => {
   if (!btn || !btn.dataset.opmode) return;
   const nextMode = btn.dataset.opmode;
   if (nextMode === state.operatingMode || modeSwitchPending) return;
+  modeSwitchPending = true;
+  if (nextMode === 'simulator' && !(await ensureSimulator3D())) { modeSwitchPending = false; return; }
   if (state.wsStatus !== 'connected') {
     showToast('Mod değiştirmek için sunucu bağlantısı gerekli.');
+    modeSwitchPending = false;
     return;
   }
   {
@@ -916,6 +932,7 @@ function toggleSimulatorTracking() {
     return;
   }
   const next = !state.isTracking;
+  if (next && (!state.simYoloActive || !state.simState.emaBbox || state.simState.trackState !== 'LOCKED')) { showToast('Önce YOLO ile görülen bir hedef seçin.'); return; }
   state.isTracking = next;
   state.preApproachActive = false;
   if (!next) {
@@ -1226,19 +1243,9 @@ simWindSelect?.addEventListener('change', () => {
   state.simState.windMode = state.simWindMode;
 });
 
-simDetectorSelect?.addEventListener('change', () => {
-  const mode = simDetectorSelect.value || 'auto';
-  state.simDetectorMode = mode;
-  if (mode === '3d_only') {
-    state.simYoloActive = false;
-    state.simYoloDetections = null;
-    state.simYoloReason = '3d_only';
-    showToast('Simülasyon algılayıcı: Sadece 3D');
-  } else if (mode === 'yolo_only') {
-    showToast('Simülasyon algılayıcı: Sadece YOLOv8');
-  } else {
-    showToast('Simülasyon algılayıcı: Otomatik (YOLOv8 → 3D)');
-  }
+simQualitySelect?.addEventListener('change', () => {
+  if (!simulator3d) return;
+  try { simulator3d.setQuality(simQualitySelect.value); } catch { simulator3d.setQuality('low'); simQualitySelect.value = 'low'; showToast('Seçilen kalite kullanılamadı; düşük kaliteye geçildi.'); }
 });
 
 btnSimReset?.addEventListener('click', () => {
@@ -1260,9 +1267,9 @@ btnSimReset?.addEventListener('click', () => {
 
 btnOcclusionTest.addEventListener('click', () => {
   if (state.simState.occlusionRemainingSec > 0) return;
-  if (state.simState.trackState === 'IDLE') {
-    state.simState.trackState = 'LOCKED';
-    state.simState.emaBbox = state.simState.rawBbox ? { ...state.simState.rawBbox } : null;
+  if (state.simState.trackState !== 'LOCKED' || !state.simYoloActive || !state.simState.emaBbox) {
+    showToast('Engel testi için önce YOLO ile bir hedef seçin.');
+    return;
   }
   state.simState.occlusionRemainingSec = 1.5;
   state.simState.occlusionObstacleX = state.simState.targetX - 110;
@@ -1389,32 +1396,6 @@ canvas.addEventListener('pointerdown', (e) => {
         showToast(`YOLO hedef kilitlendi: ${hitDet.className || 'hedef'}`);
         return;
       }
-    }
-    const targets = Array.isArray(state.simState.targets) ? state.simState.targets : [];
-    const hitTgt = targets.find(
-      (t) => t.id !== state.simState.lockedTargetId && t.bbox && !t.occluded && isPointInBBox(x, y, t.bbox, 16),
-    );
-    if (hitTgt) {
-      state.simState.lockedTargetId = hitTgt.id;
-      state.simState.targetPos = { ...hitTgt.pos };
-      state.simState.targetClass = hitTgt.className;
-      state.simState.rawBbox = hitTgt.bbox ? { ...hitTgt.bbox } : null;
-      state.simState.emaBbox = hitTgt.bbox ? { ...hitTgt.bbox } : null;
-      state.simState.kalmanPredBbox = null;
-      state.simState.coastElapsedSec = 0;
-      state.simState.lostElapsedSec = 0;
-      state.simState.kalmanVx = 0;
-      state.simState.kalmanVy = 0;
-      state.simState.trackState = 'LOCKED';
-      if (state.simYoloActive) {
-        fetch('/api/sim/select', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fx: x, fy: y }),
-        }).catch(() => {});
-      }
-      showToast(`Hedef kilitlendi: ${hitTgt.label || hitTgt.className}`);
-      return;
     }
     // Clear selection on background click
     state.preApproachActive = false;
@@ -1969,16 +1950,17 @@ function updateSimulationController(now) {
 
 let simYoloInFlight = false;
 let simYoloLastReq = 0;
+let simYoloResultAt = 0;
 const simInferCanvas = document.createElement('canvas');
 simInferCanvas.width = 960;
 simInferCanvas.height = 432;
 const simInferCtx = simInferCanvas.getContext('2d');
 
 function updateSimulationYolo(now) {
-  if (state.operatingMode !== 'simulator' || state.simDetectorMode === '3d_only') {
+  if (state.operatingMode !== 'simulator') {
     state.simYoloActive = false;
     state.simYoloDetections = null;
-    state.simYoloReason = state.simDetectorMode === '3d_only' ? '3d_only' : 'inactive';
+    state.simYoloReason = 'inactive';
     return;
   }
   if (state.wsStatus !== 'connected') {
@@ -1987,10 +1969,17 @@ function updateSimulationYolo(now) {
     state.simYoloReason = 'ws_disconnected';
     return;
   }
+  if (state.simYoloActive && now - simYoloResultAt > 500) {
+    state.simYoloActive = false;
+    state.simYoloDetections = null;
+    state.simYoloReason = 'inference_stale';
+  }
   if (simYoloInFlight || now - simYoloLastReq < 50 || !simInferCtx) return;
   simYoloLastReq = now;
   simYoloInFlight = true;
-  renderCleanSimFrame(simInferCanvas, simInferCtx, state.simState, state.allowedClasses);
+  if (!simulator3d?.available) { simYoloInFlight = false; state.simYoloActive = false; state.simYoloReason = '3d_unavailable'; return; }
+  simInferCtx.clearRect(0, 0, simInferCanvas.width, simInferCanvas.height);
+  simInferCtx.drawImage(simulator3d.canvas, 0, 0, simInferCanvas.width, simInferCanvas.height);
   simInferCanvas.toBlob(
     async (blob) => {
       if (!blob) {
@@ -2013,9 +2002,10 @@ function updateSimulationYolo(now) {
           return;
         }
         const data = await res.json();
-        if (data?.ok && state.operatingMode === 'simulator' && state.simDetectorMode !== '3d_only') {
+        if (data?.ok && state.operatingMode === 'simulator') {
           state.simYoloActive = true;
           state.simYoloDetections = Array.isArray(data.detections) ? data.detections : [];
+          simYoloResultAt = performance.now();
           state.simYoloReason = state.simYoloDetections.length > 0 ? 'matched' : 'zero_detections';
           if (Number.isFinite(data.inf_ms)) state.simYoloInfMs = data.inf_ms;
         } else {
@@ -2075,6 +2065,13 @@ function loop(now) {
   state.fpsSmooth = state.fpsSmooth * 0.9 + (1000 / dtMs) * 0.1;
 
   if (state.operatingMode === 'simulator') {
+    if (simulator3d?.available) {
+      try { simulator3d.render(state.simState); } catch { simulator3d.available = false; state.isTracking = false; showToast('3D görüntü kesildi; takip durduruldu.'); }
+    } else {
+      if (state.isTracking || state.simRthActive) showToast('3D görüntü kullanılamıyor; simülasyon kontrolü durduruldu.');
+      state.isTracking = false;
+      state.simRthActive = false;
+    }
     updateSimulationYolo(now);
     updateSimulationController(now);
     const gp = readSimGamepadInput();
@@ -2123,9 +2120,8 @@ function loop(now) {
       windMode: state.simWindMode,
       simRthActive: state.simRthActive,
       realisticLink: true,
-      requireRealYolo: state.simDetectorMode === 'yolo_only',
-      externalDetections: state.simDetectorMode !== '3d_only' && state.simYoloActive ? state.simYoloDetections : null,
-      externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || null,
+      externalDetections: state.simYoloActive ? state.simYoloDetections : null,
+      externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || { yaw: 0, pitch: 0, roll: 0, throttle: 0 },
     };
 
     const { nextState, preApproachCompleted } = stepSimulator(
@@ -2212,6 +2208,7 @@ function loop(now) {
     operatingMode: state.operatingMode,
     inspectorOpen: state.inspectorOpen,
     simState: state.simState,
+    sim3dCanvas: simulator3d?.available ? simulator3d.canvas : null,
     simYoloActive: state.simYoloActive,
     simYoloDetections: state.simYoloDetections,
     allowedClasses: state.allowedClasses,
@@ -2268,21 +2265,19 @@ function loop(now) {
       dockDist3d.textContent = `${(state.simState.distance3dM ?? 0).toFixed(1)} m`;
     }
     if (dockDetectorEl && isSim) {
-      if (state.simDetectorMode === '3d_only') {
-        dockDetectorEl.textContent = '3D (Seçili)';
-      } else if (state.simState.activeDetector === 'YOLOv8') {
+      if (state.simState.activeDetector === 'YOLOv8') {
         const ms = Number.isFinite(state.simYoloInfMs) ? ` (${Math.round(state.simYoloInfMs)} ms)` : '';
         dockDetectorEl.textContent = `YOLOv8${ms}`;
       } else if (state.wsStatus !== 'connected') {
-        dockDetectorEl.textContent = '3D (WS Yok)';
+        dockDetectorEl.textContent = 'YOLO: Sunucu yok';
       } else if (state.simYoloReason === 'model_not_ready') {
-        dockDetectorEl.textContent = '3D (Model Yok)';
+        dockDetectorEl.textContent = 'YOLO: Model yok';
       } else if (state.simYoloReason === 'simulation_interlock_required') {
-        dockDetectorEl.textContent = '3D (Interlock Yok)';
+        dockDetectorEl.textContent = 'YOLO: Simülasyon kilidi yok';
       } else if (state.simYoloActive) {
-        dockDetectorEl.textContent = '3D (0 Kutu)';
+        dockDetectorEl.textContent = 'YOLO: Hedef yok';
       } else {
-        dockDetectorEl.textContent = '3D-Fallback';
+        dockDetectorEl.textContent = state.simYoloReason === '3d_unavailable' ? '3D kullanılamıyor' : 'YOLO: Bekleniyor';
       }
     }
     if (isSim) {

@@ -586,20 +586,20 @@ class FlightEngine:
         if not self._sim_rth_active:
             return {"ok": True, "active": False, "state": "IDLE"}
         out = self._sim_rth.step(self._sim_last_frame, self._sim_last_detections, dt=max(0.008, min(0.25, float(dt))))
-        if out.should_stop:
+        if out.finished:
             self._sim_rth_active = False
         return {
             "ok": True,
             "active": self._sim_rth_active,
             "state": str(out.state),
-            "should_stop": bool(out.should_stop),
+            "should_stop": bool(out.finished),
             "stop_reason": out.stop_reason,
             "scan_step": int(out.scan_step),
             "total_steps": int(out.total_steps),
             "matched_corr": float(out.matched_corr),
-            "yaw_cmd": float(out.yaw_cmd),
-            "pitch_cmd": float(out.pitch_cmd),
-            "throttle_cmd": float(out.throttle_cmd),
+            "yaw_cmd": float(out.yaw_pct),
+            "pitch_cmd": float(out.pitch_pct),
+            "throttle_cmd": float(out.throttle_pct),
         }
 
     def auto_calibrate_from_frame(self) -> Dict[str, Any]:

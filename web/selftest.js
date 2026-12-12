@@ -99,6 +99,7 @@ test("flightEngine simulated RTH climbs and transitions cleanly", () => {
 test("flightEngine CIRCLE mode holds target smoothly near center without oscillation", () => {
   let s = createInitialSimState();
   s.trackState = "LOCKED";
+  s.emaBbox = { ...s.targets[0].bbox };
   const params = {
     flightMode: "Circle",
     profile: "Dengeli",
@@ -110,6 +111,7 @@ test("flightEngine CIRCLE mode holds target smoothly near center without oscilla
     scenario: "idle",
   };
   for (let i = 0; i < 180; i++) {
+    params.externalDetections = [{ ...s.targets[0].bbox, className: 'person', conf: .9 }];
     s = stepSimulator(s, params, {}, 1 / 60, false).nextState;
   }
   assert(Math.abs(s.errX) < 0.05, `Expected |errX| < 0.05 in CIRCLE, got ${s.errX}`);
@@ -129,6 +131,7 @@ test("flightEngine 3D ray-box occlusion & 3 multi-targets", () => {
 test("flightEngine externalDetections overrides 3D ground-truth bbox when YOLO misses", () => {
   const s = createInitialSimState();
   s.trackState = "LOCKED";
+  s.emaBbox = { ...s.targets[0].bbox };
   const { nextState } = stepSimulator(s, {
     flightMode: "Follow",
     profile: "Dengeli",
@@ -139,6 +142,19 @@ test("flightEngine externalDetections overrides 3D ground-truth bbox when YOLO m
   }, {}, 1 / 60, false);
   assert(nextState.trackState === "KALMAN_COAST", "empty YOLO detections trigger KALMAN_COAST");
   assert(nextState.rawBbox === null, "rawBbox is null when YOLO returns nothing");
+});
+
+test("simulation does not replace a person with a different YOLO class", () => {
+  const s = createInitialSimState();
+  s.trackState = "LOCKED";
+  s.emaBbox = { ...s.targets[0].bbox };
+  const { nextState } = stepSimulator(s, {
+    flightMode: "Follow", profile: "Dengeli", isTracking: true,
+    allowedClasses: new Set(["person", "car"]),
+    externalDetections: [{ ...s.targets[0].bbox, className: "car", conf: 0.9 }],
+  }, {}, 1 / 60, false);
+  assert(nextState.rawBbox === null, "different class must not replace locked person");
+  assert(nextState.trackState === "KALMAN_COAST", "unmatched person enters coast");
 });
 
 test("flightEngine.triggerEmergencyStop zeros sticks and halts tracking", () => {
