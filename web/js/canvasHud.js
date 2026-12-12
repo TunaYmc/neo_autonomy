@@ -675,18 +675,51 @@ function draw3DTarget(ctx, sim, tgt) {
   const heading = speed > 0.25 ? Math.atan2(tgt.vx || 0, tgt.vy || 0) : 0;
 
   ctx.save();
+  const shadowP = project3DPoint({ x: tp.x, y: tp.y, z: 0.02 }, sim);
+  if (shadowP.depth > 0.7) {
+    const shScale = 6.8 / shadowP.depth;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+    ctx.beginPath();
+    ctx.ellipse(
+      shadowP.x,
+      shadowP.y,
+      (tgt.className === 'car' ? 92 : 34) * shScale,
+      (tgt.className === 'car' ? 38 : 12) * shScale,
+      0,
+      0,
+      Math.PI * 2,
+    );
+    ctx.fill();
+  }
+
   if (tgt.className === 'car') {
-    draw3DBox(ctx, sim, tp.x, tp.y, 0.42, 1.85, 3.8, 0.72, heading, {
+    const cosH = Math.cos(heading);
+    const sinH = Math.sin(heading);
+    for (const [wx, wy] of [[-0.86, 1.15], [0.86, 1.15], [-0.86, -1.15], [0.86, -1.15]]) {
+      draw3DBox(
+        ctx,
+        sim,
+        tp.x + wx * cosH - wy * sinH,
+        tp.y + wx * sinH + wy * cosH,
+        0.24,
+        0.28,
+        0.62,
+        0.48,
+        heading,
+        { top: '#18181B', front: '#09090B', side: '#111113' },
+      );
+    }
+    draw3DBox(ctx, sim, tp.x, tp.y, 0.48, 1.85, 3.8, 0.72, heading, {
       top: '#30D158',
       front: '#248A3D',
       side: '#1A6B2E',
-      stroke: 'rgba(255,255,255,0.2)',
+      stroke: 'rgba(255,255,255,0.22)',
     });
-    draw3DBox(ctx, sim, tp.x, tp.y, 1.02, 1.5, 2.0, 0.55, heading, {
+    draw3DBox(ctx, sim, tp.x, tp.y, 1.08, 1.5, 2.0, 0.55, heading, {
       top: '#2C2C2E',
       front: '#1C1C1E',
       side: '#121214',
-      stroke: 'rgba(100,210,255,0.28)',
+      stroke: 'rgba(100,210,255,0.32)',
     });
     ctx.restore();
     return;
@@ -722,6 +755,31 @@ function draw3DTarget(ctx, sim, tgt) {
   );
   const torsoMain = tgt.jacketColor || '#0A84FF';
   const torsoTop = tgt.armColor || '#409CFF';
+  const armOffset = 0.32;
+  draw3DBox(
+    ctx,
+    sim,
+    tp.x - armOffset * cosH - stride * 0.7 * sinH,
+    tp.y - armOffset * sinH - stride * 0.7 * cosH,
+    1.12,
+    0.15,
+    0.18,
+    0.62,
+    heading,
+    { top: torsoTop, front: torsoMain, side: torsoMain },
+  );
+  draw3DBox(
+    ctx,
+    sim,
+    tp.x + armOffset * cosH + stride * 0.7 * sinH,
+    tp.y + armOffset * sinH + stride * 0.7 * cosH,
+    1.12,
+    0.15,
+    0.18,
+    0.62,
+    heading,
+    { top: torsoTop, front: torsoMain, side: torsoMain },
+  );
   draw3DBox(ctx, sim, tp.x, tp.y, 1.15, 0.48, 0.28, 0.68, heading, {
     top: torsoTop,
     front: torsoMain,

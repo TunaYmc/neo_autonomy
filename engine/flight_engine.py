@@ -218,6 +218,7 @@ class FlightEngine:
         self._sim_tracker: Optional[VisionTracker] = None
         self._sim_rth: Optional[RTHController] = None
         self._sim_rth_active: bool = False
+        self._sim_rth_profile: Optional[Any] = None
         self._sim_last_frame: Optional[np.ndarray] = None
         self._sim_last_detections: List[Any] = []
         self._sim_tracker_lock = threading.Lock()
@@ -499,12 +500,31 @@ class FlightEngine:
                 return {"ok": True, "locked_id": None}
             return {"ok": True, "locked_id": int(det.track_id)}
 
+    def save_simulation_pilot_profile(self) -> Dict[str, Any]:
+        """Extract pilot appearance profile from latest clean 3D simulator frame for isolated RTH."""
+        if not self._simulation_interlock or self._sim_tracker is None:
+            return {"ok": False, "reason": "simulation_interlock_required"}
+        with self._sim_tracker_lock:
+            frame = self._sim_last_frame
+            dets = list(self._sim_last_detections)
+            locked_id = getattr(self._sim_tracker, "locked_track_id", None)
+        if frame is None or not dets:
+            return {"ok": False, "reason": "no_pilot_detected"}
+        target_det = next((d for d in dets if int(getattr(d, "track_id", -1)) == locked_id), dets[0])
+        from core.pilot_profile import extract_pilot_profile
+
+        prof = extract_pilot_profile(frame, target_det)
+        if prof is None:
+            return {"ok": False, "reason": "profile_extract_failed"}
+        self._sim_rth_profile = prof
+        return {"ok": True, "colors": list(getattr(prof, "dominant_colors", []))}
+
     def step_simulation_rth(self, action: str = "step", dt: float = 0.05) -> Dict[str, Any]:
         """Run isolated real RTHController in simulation mode without touching ADB."""
         if not self._simulation_interlock or self._sim_rth is None:
             return {"ok": False, "reason": "simulation_interlock_required"}
         if action == "start":
-            self._sim_rth.start(self.rth._profile, self._safe_mode_enabled)
+            self._sim_rth.start(self._sim_rth_profile or self.rth._profile, self._safe_mode_enabled)
             self._sim_rth_active = True
             return {"ok": True, "active": True, "state": str(self._sim_rth.state)}
         if action == "cancel":

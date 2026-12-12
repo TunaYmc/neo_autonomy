@@ -319,6 +319,13 @@ def create_app(
         res = engine.step_simulation_rth(action=action, dt=dt)
         return JSONResponse(res)
 
+    @app.post("/api/sim/pilot_save")
+    async def post_sim_pilot_save(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        if not hasattr(engine, "save_simulation_pilot_profile"):
+            raise HTTPException(status_code=501, detail="not_supported")
+        return JSONResponse(engine.save_simulation_pilot_profile())
+
     @app.get("/video")
     async def get_video(request: Request) -> StreamingResponse:
         _require_cookie(request)

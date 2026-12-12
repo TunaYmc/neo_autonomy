@@ -356,6 +356,7 @@ export function createInitialSimState() {
     yoloInfMs: 11.4,
     frameAgeMs: 4.2,
     manualStickOverride: null,
+    cmdDelayQueue: [],
     lastEmergencyAtMs: null,
   };
 }
@@ -923,14 +924,36 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
 
   const maxHorizMs = preset.maxHorizMs || 6.0;
   const maxVertMs = preset.maxVertMs || 2.0;
-  const thrNorm = Math.abs(next.throttle) <= 0.05 ? 0 : Math.sign(next.throttle) * Math.pow(Math.abs(next.throttle), 1.18);
 
-  next.dronePitchDeg = state.dronePitchDeg * (1 - inertia) + next.pitch * 4.5 * inertia;
+  let linkCmd = { yaw: next.yaw, pitch: next.pitch, roll: next.roll, throttle: next.throttle };
+  if (params.realisticLink) {
+    const q = Array.isArray(state.cmdDelayQueue) ? [...state.cmdDelayQueue] : [];
+    q.push(linkCmd);
+    if (q.length > 3) {
+      linkCmd = q.shift();
+    } else {
+      linkCmd = q[0];
+    }
+    next.cmdDelayQueue = q;
+    const applyDjiDz = (v, dz) => (Math.abs(v) <= dz ? 0 : Math.sign(v) * ((Math.abs(v) - dz) / (1 - dz)));
+    if (params.flightMode !== 'Circle') {
+      linkCmd = {
+        yaw: applyDjiDz(linkCmd.yaw, 0.12),
+        pitch: applyDjiDz(linkCmd.pitch, 0.12),
+        roll: applyDjiDz(linkCmd.roll, 0.12),
+        throttle: applyDjiDz(linkCmd.throttle, 0.08),
+      };
+    }
+  }
+
+  const thrNorm = Math.abs(linkCmd.throttle) <= 0.05 ? 0 : Math.sign(linkCmd.throttle) * Math.pow(Math.abs(linkCmd.throttle), 1.18);
+
+  next.dronePitchDeg = state.dronePitchDeg * (1 - inertia) + linkCmd.pitch * 4.5 * inertia;
   next.droneRollDeg =
     state.droneRollDeg * (1 - inertia) +
-    (next.roll * 5.5 + (windInfo.speedMs > 0 ? Math.sin(next.walkPhase * 2.1) * windInfo.speedMs * 0.22 : 0)) *
+    (linkCmd.roll * 5.5 + (windInfo.speedMs > 0 ? Math.sin(next.walkPhase * 2.1) * windInfo.speedMs * 0.22 : 0)) *
       inertia;
-  next.droneYawRate = (state.droneYawRate || 0) * (1 - inertia) + next.yaw * 72 * inertia;
+  next.droneYawRate = (state.droneYawRate || 0) * (1 - inertia) + linkCmd.yaw * 72 * inertia;
   next.droneYawRad = ((state.droneYawRad || 0) + (next.droneYawRate * Math.PI) / 180 * dtSec + 2 * Math.PI) % (2 * Math.PI);
   next.droneYawDeg = (next.droneYawRad * 180) / Math.PI;
 

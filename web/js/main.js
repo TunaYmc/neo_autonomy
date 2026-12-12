@@ -1128,6 +1128,19 @@ document.getElementById('btn-pilot-capture')?.addEventListener('click', () => {
   sendWs('set_pilot_capture_mode', { active: !state.liveRth?.pilot_capture_mode });
 });
 document.getElementById('btn-pilot-save')?.addEventListener('click', () => {
+  if (state.operatingMode === 'simulator') {
+    if (state.wsStatus === 'connected') {
+      fetch('/api/sim/pilot_save', { method: 'POST' })
+        .then((r) => r.json())
+        .then((res) => {
+          showToast(res?.ok ? 'Simülasyon pilot profili kaydedildi' : 'Önce sahnede bir hedef kilitleyin');
+        })
+        .catch(() => showToast('Pilot profili kaydedilemedi'));
+    } else {
+      showToast('Simülasyon pilot kilidi hazır');
+    }
+    return;
+  }
   sendWs('pilot_save', {});
 });
 document.getElementById('btn-pilot-reset')?.addEventListener('click', () => {
@@ -1843,6 +1856,7 @@ document.getElementById('btn-close-diag')?.addEventListener('click', () => {
 
 let lastFrameTs = performance.now();
 let lastHudDomSyncTs = 0;
+let lastBlackboxPushTs = 0;
 let simPdPending = false;
 let simPdLastRequest = 0;
 let simPdOutput = null;
@@ -2021,6 +2035,7 @@ function loop(now) {
       scenario: state.simScenario,
       windMode: state.simWindMode,
       simRthActive: state.simRthActive,
+      realisticLink: true,
       externalDetections: state.simYoloActive ? state.simYoloDetections : null,
       externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || null,
     };
@@ -2045,7 +2060,8 @@ function loop(now) {
     const lOut = stickToPixelOffset(nextState.yaw, nextState.throttle, state.calibration.left);
     const rOut = stickToPixelOffset(nextState.roll, nextState.pitch, state.calibration.right);
 
-    if (state.isTracking || state.blackboxManualRecording || state.simRthActive) {
+    if ((state.isTracking || state.blackboxManualRecording || state.simRthActive) && now - lastBlackboxPushTs >= 16.0) {
+      lastBlackboxPushTs = now;
       blackbox.push({
         timestamp_ms: Date.now(),
         dt_ms: dtMs,
