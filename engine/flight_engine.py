@@ -1938,7 +1938,7 @@ class FlightEngine:
                     self._sim_tracker._pose_model = getattr(self.tracker, "_pose_model", None)
                     if hasattr(self.tracker, "device"):
                         self._sim_tracker.device = self.tracker.device
-                    self._sim_rth = RTHController(self.config)
+                    self._sim_rth = RTHController(copy.deepcopy(self.config))
                     self._sim_rth_active = False
                 return CommandAck(cmd.cmd_id, bool(ok), "ok" if ok else "release_failed", {"simulation_interlock": True})
             if any(abs(float(axis)) > 0.10 for axis in self._last_ds_sticks[:4]):
@@ -1969,6 +1969,24 @@ class FlightEngine:
                 "target_lost_timeout_sec",
                 "deadzone_x_px",
                 "deadzone_area_ratio",
+                "rth_climb_enabled",
+                "rth_climb_duration_sec",
+                "rth_climb_throttle_pct",
+                "rth_approach_enabled",
+                "rth_approach_speed_pct",
+                "rth_stop_height_ratio",
+                "rth_max_person_height_frame_ratio",
+                "rth_approach_lost_max_frames",
+                "rth_step_scan_steps",
+                "rth_step_scan_turn_sec",
+                "rth_step_scan_dwell_sec",
+                "rth_step_scan_yaw_pct",
+                "rth_scan_direction",
+                "rth_wrist_hold_sec",
+                "rth_max_total_duration_sec",
+                "pilot_home_hsv_min_corr",
+                "pilot_aspect_tolerance",
+                "pilot_max_capture_height_ratio",
             }
             values = ({key: value for key, value in get_default_settings_dict().items() if key in supported}
                       if name == "simulation_reset_settings" else args.get("values"))
@@ -1981,7 +1999,12 @@ class FlightEngine:
             for key, value in cleaned.items():
                 if key == "safe_mode_enabled":
                     continue
-                setattr(pd.config, key, value)
+                if hasattr(pd.config, key):
+                    setattr(pd.config, key, value)
+                if self._sim_rth is not None and hasattr(self._sim_rth.config, key):
+                    setattr(self._sim_rth.config, key, value)
+            if self._sim_rth is not None and "safe_mode_enabled" in cleaned:
+                self._sim_rth._safe_mode_active = bool(cleaned["safe_mode_enabled"])
             if cleaned.get("safe_mode_enabled"):
                 pd.set_speed_limit(float(pd.config.safe_mode_speed_limit))
             pd.deadzone_x_px = min(float(pd.config.deadzone_x_px), 6.0)

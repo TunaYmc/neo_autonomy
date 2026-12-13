@@ -224,6 +224,8 @@ const labelAutoWalk = document.getElementById('label-auto-walk');
 const btnOcclusionTest = document.getElementById('btn-occlusion-test');
 const btnSimWrists = document.getElementById('btn-sim-wrists');
 const labelSimWrists = document.getElementById('label-sim-wrists');
+const btnSimWrists2 = document.getElementById('btn-sim-wrists-2');
+const labelSimWrists2 = document.getElementById('label-sim-wrists-2');
 const labelOcclusionTest = document.getElementById('label-occlusion-test');
 const dockErrX = document.getElementById('dock-err-x');
 const dockErrDist = document.getElementById('dock-err-dist');
@@ -1889,6 +1891,9 @@ btnSimReset?.addEventListener('click', () => {
   labelAutoWalk.textContent = 'Otomatik Yürüyüş: Kapalı';
   if (btnSimWrists) btnSimWrists.setAttribute('aria-pressed', 'false');
   if (labelSimWrists) labelSimWrists.textContent = 'Pilot El Kaldır: Kapalı';
+  if (btnSimWrists2) btnSimWrists2.setAttribute('aria-pressed', 'false');
+  if (labelSimWrists2) labelSimWrists2.textContent = 'Yabancı El Kaldır: Kapalı';
+  simLowBatteryAlerted = false;
   state.simState = createInitialSimState();
   syncTrackingButtonUi();
   showToast('Simülasyon 3D sahnesi sıfırlandı');
@@ -2428,6 +2433,24 @@ const simSettingsKeys = [
   'target_lost_timeout_sec',
   'deadzone_x_px',
   'deadzone_area_ratio',
+  'rth_climb_enabled',
+  'rth_climb_duration_sec',
+  'rth_climb_throttle_pct',
+  'rth_approach_enabled',
+  'rth_approach_speed_pct',
+  'rth_stop_height_ratio',
+  'rth_max_person_height_frame_ratio',
+  'rth_approach_lost_max_frames',
+  'rth_step_scan_steps',
+  'rth_step_scan_turn_sec',
+  'rth_step_scan_dwell_sec',
+  'rth_step_scan_yaw_pct',
+  'rth_scan_direction',
+  'rth_wrist_hold_sec',
+  'rth_max_total_duration_sec',
+  'pilot_home_hsv_min_corr',
+  'pilot_aspect_tolerance',
+  'pilot_max_capture_height_ratio',
 ];
 let activeSettingsTab = 'Uçuş & Kontrol';
 
@@ -2647,6 +2670,17 @@ btnSimWrists?.addEventListener('click', () => {
   if (labelSimWrists) labelSimWrists.textContent = pilot.wristsRaised ? 'Pilot El Kaldır: Açık' : 'Pilot El Kaldır: Kapalı';
   btnSimWrists.blur?.();
 });
+
+btnSimWrists2?.addEventListener('click', () => {
+  const stranger = state.simState?.targets?.find((t) => t.id === 'person_2');
+  if (!stranger) return;
+  stranger.wristsRaised = !stranger.wristsRaised;
+  btnSimWrists2.setAttribute('aria-pressed', stranger.wristsRaised ? 'true' : 'false');
+  if (labelSimWrists2) labelSimWrists2.textContent = stranger.wristsRaised ? 'Yabancı El Kaldır: Açık' : 'Yabancı El Kaldır: Kapalı';
+  btnSimWrists2.blur?.();
+});
+
+let simLowBatteryAlerted = false;
 
 function updateSimulationRth(now) {
   if (state.operatingMode !== 'simulator' || !state.simRthActive || state.wsStatus !== 'connected') {
@@ -2907,6 +2941,12 @@ function loop(now) {
     }
     state.simState = nextState;
     if (preApproachCompleted) state.preApproachActive = false;
+    if (nextState.batteryPct < 15 && !simLowBatteryAlerted) {
+      simLowBatteryAlerted = true;
+      showToast('Kritik Düşük Batarya (<%15) — İniş veya RTH başlatın!');
+    } else if (nextState.batteryPct >= 20) {
+      simLowBatteryAlerted = false;
+    }
     if (state.simRthActive && nextState.simRthState === 'COMPLETE') {
       state.simRthActive = false;
       showToast('Simüle RTH tamamlandı');

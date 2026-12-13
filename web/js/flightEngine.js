@@ -766,7 +766,8 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
     }
 
     if (next.trackState === 'LOCKED') {
-      const alpha = 0.35;
+      // Python VisionTracker already applies Kalman/EMA; avoid double-smoothing lag when externalDetections are active
+      const alpha = Array.isArray(params.externalDetections) ? 1.0 : 0.35;
       if (!next.emaBbox) {
         next.emaBbox = { ...detectedBbox };
       } else {

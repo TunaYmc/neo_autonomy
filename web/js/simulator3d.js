@@ -131,8 +131,10 @@ export class Simulator3D {
       const cloned = mats.map((m) => {
         const mat = m.clone();
         const wristsUniform = { value: target?.wristsRaised ? 1.0 : 0.0 };
-        outfitUniforms.push(wristsUniform);
-        mat.customProgramCacheKey = () => 'sim-person-outfit-v2';
+        const walkPhaseUniform = { value: 0.0 };
+        const walkAmountUniform = { value: 0.0 };
+        outfitUniforms.push({ wrists: wristsUniform, walkPhase: walkPhaseUniform, walkAmount: walkAmountUniform });
+        mat.customProgramCacheKey = () => 'sim-person-outfit-v3';
         mat.onBeforeCompile = (shader) => {
           shader.uniforms.uJacketColor = { value: jacketColor };
           shader.uniforms.uPantsColor = { value: pantsColor };
@@ -140,24 +142,57 @@ export class Simulator3D {
           shader.uniforms.uMinY = { value: minY };
           shader.uniforms.uMaxY = { value: maxY };
           shader.uniforms.uWristsRaised = wristsUniform;
+          shader.uniforms.uWalkPhase = walkPhaseUniform;
+          shader.uniforms.uWalkAmount = walkAmountUniform;
           shader.vertexShader = [
             'varying vec3 vOutfitPos;',
             'uniform float uMinY;',
             'uniform float uMaxY;',
             'uniform float uWristsRaised;',
+            'uniform float uWalkPhase;',
+            'uniform float uWalkAmount;',
           ].join('\n') + '\n' + shader.vertexShader.replace(
             '#include <begin_vertex>',
             `#include <begin_vertex>
             vOutfitPos = position;
             {
-              float yNormV = clamp((position.y - uMinY) / max(uMaxY - uMinY, 0.001), 0.0, 1.0);
+              float hSpan = max(uMaxY - uMinY, 0.001);
+              float yNormV = clamp((position.y - uMinY) / hSpan, 0.0, 1.0);
               float armMask = smoothstep(0.175, 0.205, abs(position.x))
                             * smoothstep(0.36, 0.40, yNormV)
                             * (1.0 - smoothstep(0.79, 0.83, yNormV));
+              float legMask = (1.0 - smoothstep(0.45, 0.50, yNormV))
+                            * smoothstep(0.03, 0.07, abs(position.x));
+              float sideSgn = position.x >= 0.0 ? 1.0 : -1.0;
+
+              if (uWalkAmount > 0.01) {
+                float swing = sin(uWalkPhase) * 0.42 * uWalkAmount * sideSgn;
+                if (legMask > 0.01) {
+                  float hipY = uMinY + hSpan * 0.485;
+                  float dy = transformed.y - hipY;
+                  float dz = transformed.z;
+                  float cL = cos(swing);
+                  float sL = sin(swing);
+                  vec2 rotYZ = vec2(dy * cL - dz * sL, dy * sL + dz * cL);
+                  transformed.y = mix(transformed.y, hipY + rotYZ.x, legMask);
+                  transformed.z = mix(transformed.z, rotYZ.y, legMask);
+                }
+                if (uWristsRaised < 0.05 && armMask > 0.01) {
+                  float shY = uMinY + hSpan * 0.785;
+                  float armSwing = -swing * 0.75;
+                  float dyA = transformed.y - shY;
+                  float dzA = transformed.z;
+                  float cA = cos(armSwing);
+                  float sA = sin(armSwing);
+                  vec2 rotArmYZ = vec2(dyA * cA - dzA * sA, dyA * sA + dzA * cA);
+                  transformed.y = mix(transformed.y, shY + rotArmYZ.x, armMask);
+                  transformed.z = mix(transformed.z, rotArmYZ.y, armMask);
+                }
+              }
+
               if (uWristsRaised > 0.01 && armMask > 0.01) {
-                float sgn = position.x >= 0.0 ? 1.0 : -1.0;
-                vec2 pivot = vec2(sgn * 0.19, uMinY + (uMaxY - uMinY) * 0.785);
-                float theta = sgn * 2.45 * uWristsRaised;
+                vec2 pivot = vec2(sideSgn * 0.19, uMinY + hSpan * 0.785);
+                float theta = sideSgn * 2.45 * uWristsRaised;
                 float c = cos(theta);
                 float s = sin(theta);
                 vec2 rel = transformed.xy - pivot;
@@ -213,7 +248,14 @@ export class Simulator3D {
       if (speed > .05) group.rotation.y = -Math.atan2(target.vx || 0, target.vy || 0);
       if (group.userData?.outfitUniforms) {
         const raisedVal = target.wristsRaised ? 1.0 : 0.0;
-        for (const u of group.userData.outfitUniforms) u.value = raisedVal;
+        const walkAmt = speed > 0.05 ? Math.min(1.0, speed / 1.6) : 0.0;
+        if (!group.userData.walkPhase) group.userData.walkPhase = 0;
+        if (speed > 0.05) group.userData.walkPhase += dt * (2.6 + speed * 2.2);
+        for (const u of group.userData.outfitUniforms) {
+          u.wrists.value = raisedVal;
+          u.walkAmount.value = walkAmt;
+          u.walkPhase.value = group.userData.walkPhase;
+        }
       }
       const anim = this.mixers.find((m) => m.targetId === target.id);
       if (anim) { anim.action.paused = speed < .05; anim.mixer.update(dt); }
