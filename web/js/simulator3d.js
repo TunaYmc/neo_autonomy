@@ -9,6 +9,13 @@ const QUALITY = {
   high: { width: 1280, shadows: true, ratio: 1 },
 };
 
+const OUTFIT_FALLBACKS = [
+  { jacket: '#0A84FF', pants: '#1B365D', shoes: '#E5E7EB' },
+  { jacket: '#FF9F0A', pants: '#272A30', shoes: '#E5E7EB' },
+  { jacket: '#30D158', pants: '#1F2937', shoes: '#E5E7EB' },
+  { jacket: '#FF375F', pants: '#1E293B', shoes: '#E5E7EB' },
+];
+
 export class Simulator3D {
   constructor() {
     this.canvas = document.createElement('canvas');
@@ -88,14 +95,109 @@ export class Simulator3D {
     const scale = height / Math.max(size.y, .01);
     model.scale.setScalar(scale);
     model.position.set(-(bounds.min.x + bounds.max.x) * scale / 2, -bounds.min.y * scale, -(bounds.min.z + bounds.max.z) * scale / 2);
-    model.traverse((v) => { if (v.isMesh) { v.castShadow = true; v.receiveShadow = true; } });
+    model.traverse((v) => {
+      if (v.isMesh) {
+        v.castShadow = true;
+        v.receiveShadow = true;
+      }
+    });
     const group = new THREE.Group(); group.add(model); this.scene.add(group);
+    if (target.className !== 'car') {
+      group.userData.outfitUniforms = this._applyPersonOutfit(model, target);
+    }
     if (target.className !== 'car' && asset.animations.length) {
       const mixer = new THREE.AnimationMixer(model); const action = mixer.clipAction(asset.animations[0]); action.play();
       this.mixers.push({ mixer, targetId: target.id, action });
     }
     this.groups.set(target.id, group);
     return group;
+  }
+
+  _applyPersonOutfit(model, target) {
+    const idx = Math.max(0, (parseInt(String(target?.id || '').replace(/\D+/g, ''), 10) || 1) - 1) % OUTFIT_FALLBACKS.length;
+    const palette = OUTFIT_FALLBACKS[idx];
+    const jacketColor = new THREE.Color(target?.jacketColor || palette.jacket);
+    const pantsColor = new THREE.Color(target?.pantsColor || palette.pants);
+    const shoeColor = new THREE.Color(target?.shoeColor || palette.shoes);
+    const outfitUniforms = [];
+
+    model.traverse((v) => {
+      if (!v.isMesh || !v.material || !v.geometry) return;
+      if (!v.geometry.boundingBox) v.geometry.computeBoundingBox();
+      const bb = v.geometry.boundingBox;
+      const minY = bb ? bb.min.y : -0.95;
+      const maxY = bb ? bb.max.y : 0.95;
+      const mats = Array.isArray(v.material) ? v.material : [v.material];
+      const cloned = mats.map((m) => {
+        const mat = m.clone();
+        const wristsUniform = { value: target?.wristsRaised ? 1.0 : 0.0 };
+        outfitUniforms.push(wristsUniform);
+        mat.customProgramCacheKey = () => 'sim-person-outfit-v2';
+        mat.onBeforeCompile = (shader) => {
+          shader.uniforms.uJacketColor = { value: jacketColor };
+          shader.uniforms.uPantsColor = { value: pantsColor };
+          shader.uniforms.uShoeColor = { value: shoeColor };
+          shader.uniforms.uMinY = { value: minY };
+          shader.uniforms.uMaxY = { value: maxY };
+          shader.uniforms.uWristsRaised = wristsUniform;
+          shader.vertexShader = [
+            'varying vec3 vOutfitPos;',
+            'uniform float uMinY;',
+            'uniform float uMaxY;',
+            'uniform float uWristsRaised;',
+          ].join('\n') + '\n' + shader.vertexShader.replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            vOutfitPos = position;
+            {
+              float yNormV = clamp((position.y - uMinY) / max(uMaxY - uMinY, 0.001), 0.0, 1.0);
+              float armMask = smoothstep(0.175, 0.205, abs(position.x))
+                            * smoothstep(0.36, 0.40, yNormV)
+                            * (1.0 - smoothstep(0.79, 0.83, yNormV));
+              if (uWristsRaised > 0.01 && armMask > 0.01) {
+                float sgn = position.x >= 0.0 ? 1.0 : -1.0;
+                vec2 pivot = vec2(sgn * 0.19, uMinY + (uMaxY - uMinY) * 0.785);
+                float theta = sgn * 2.45 * uWristsRaised;
+                float c = cos(theta);
+                float s = sin(theta);
+                vec2 rel = transformed.xy - pivot;
+                vec2 rot = vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
+                transformed.xy = mix(transformed.xy, pivot + rot, armMask);
+              }
+            }`
+          );
+          shader.fragmentShader = [
+            'varying vec3 vOutfitPos;',
+            'uniform vec3 uJacketColor;',
+            'uniform vec3 uPantsColor;',
+            'uniform vec3 uShoeColor;',
+            'uniform float uMinY;',
+            'uniform float uMaxY;',
+          ].join('\n') + '\n' + shader.fragmentShader.replace(
+            '#include <map_fragment>',
+            `#include <map_fragment>
+            {
+              float yNorm = clamp((vOutfitPos.y - uMinY) / max(uMaxY - uMinY, 0.001), 0.0, 1.0);
+              float luma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+              float shade = mix(0.62, 1.18, clamp(luma * 1.4, 0.0, 1.0));
+              float shoeMask = 1.0 - smoothstep(0.065, 0.085, yNorm);
+              float pantsMask = smoothstep(0.065, 0.085, yNorm) * (1.0 - smoothstep(0.48, 0.505, yNorm));
+              float handMask = smoothstep(0.39, 0.42, yNorm) * (1.0 - smoothstep(0.51, 0.54, yNorm)) * smoothstep(0.18, 0.22, abs(vOutfitPos.x));
+              float jacketMask = smoothstep(0.48, 0.505, yNorm) * (1.0 - smoothstep(0.825, 0.848, yNorm)) * (1.0 - handMask);
+              vec3 outfitCol = diffuseColor.rgb;
+              outfitCol = mix(outfitCol, uShoeColor * shade, shoeMask);
+              outfitCol = mix(outfitCol, uPantsColor * shade, pantsMask);
+              outfitCol = mix(outfitCol, uJacketColor * shade, jacketMask);
+              diffuseColor.rgb = outfitCol;
+            }`
+          );
+        };
+        mat.needsUpdate = true;
+        return mat;
+      });
+      v.material = Array.isArray(v.material) ? cloned : cloned[0];
+    });
+    return outfitUniforms;
   }
 
   render(sim) {
@@ -109,6 +211,10 @@ export class Simulator3D {
       group.position.set(-target.pos.x, 0, target.pos.y);
       const speed = Math.hypot(target.vx || 0, target.vy || 0);
       if (speed > .05) group.rotation.y = -Math.atan2(target.vx || 0, target.vy || 0);
+      if (group.userData?.outfitUniforms) {
+        const raisedVal = target.wristsRaised ? 1.0 : 0.0;
+        for (const u of group.userData.outfitUniforms) u.value = raisedVal;
+      }
       const anim = this.mixers.find((m) => m.targetId === target.id);
       if (anim) { anim.action.paused = speed < .05; anim.mixer.update(dt); }
     }

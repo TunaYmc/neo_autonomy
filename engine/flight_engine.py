@@ -575,19 +575,110 @@ class FlightEngine:
         """Run isolated real RTHController in simulation mode without touching ADB."""
         if not self._simulation_interlock or self._sim_rth is None:
             return {"ok": False, "reason": "simulation_interlock_required"}
+        if action == "reset_profile":
+            self._sim_rth_profile = None
+            return {"ok": True, "pilot_locked": False}
         if action == "start":
+            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_model_mode"):
+                self._sim_tracker.set_model_mode("pose")
+            if self._simulation_pd is not None:
+                self._simulation_pd.reset()
             self._sim_rth.start(self._sim_rth_profile or self.rth._profile, self._safe_mode_enabled)
             self._sim_rth_active = True
-            return {"ok": True, "active": True, "state": str(self._sim_rth.state)}
+            return {
+                "ok": True,
+                "active": True,
+                "state": str(self._sim_rth.state),
+                "pilot_locked": (self._sim_rth_profile is not None or self.rth._profile is not None),
+            }
         if action == "cancel":
             self._sim_rth.cancel("USER_CANCEL", is_emergency=False)
             self._sim_rth_active = False
+            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_model_mode"):
+                self._sim_tracker.set_model_mode("detect")
             return {"ok": True, "active": False, "state": str(self._sim_rth.state)}
         if not self._sim_rth_active:
             return {"ok": True, "active": False, "state": "IDLE"}
-        out = self._sim_rth.step(self._sim_last_frame, self._sim_last_detections, dt=max(0.008, min(0.25, float(dt))))
+
+        with self._sim_tracker_lock:
+            frame = self._sim_last_frame
+            dets = list(self._sim_last_detections)
+
+        safe_dt = max(0.008, min(0.25, float(dt)))
+        out = self._sim_rth.step(frame, dets, dt=safe_dt)
         if out.finished:
             self._sim_rth_active = False
+            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_model_mode"):
+                self._sim_tracker.set_model_mode("detect")
+
+        yaw_cmd = 0.0
+        pitch_cmd = 0.0
+        roll_cmd = 0.0
+        throttle_cmd = 0.0
+        fw = int(frame.shape[1]) if frame is not None and getattr(frame, "ndim", 0) >= 2 else 1280
+        fh = int(frame.shape[0]) if frame is not None and getattr(frame, "ndim", 0) >= 2 else 576
+        if not out.finished:
+            if out.state == "VISUAL_APPROACH" and out.matched_det is not None and self._simulation_pd is not None:
+                pd_out = self._simulation_pd.compute_approach_step(
+                    target_cx=out.matched_det.cx,
+                    frame_width=fw,
+                    pitch_pct=out.pitch_pct,
+                    dt=safe_dt,
+                    joy_cx=1003.0,
+                    joy_cy=434.0,
+                    left_joy_cx=348.0,
+                    left_joy_cy=430.0,
+                )
+                yaw_cmd = (
+                    (float(pd_out.left_touch_x) - 348.0) / max(1.0, float(self._simulation_pd.left_max_radius))
+                    if pd_out.left_touch_x is not None
+                    else float(pd_out.post_slew_yaw) / max(1.0, float(self._simulation_pd.left_max_radius))
+                )
+                pitch_cmd = (434.0 - float(pd_out.touch_y)) / max(1.0, float(self._simulation_pd.right_max_radius))
+            elif out.state == "VISUAL_APPROACH" and out.matched_det is None:
+                if self._simulation_pd is not None:
+                    self._simulation_pd.reset()
+            elif self._simulation_pd is not None:
+                pd_out = self._simulation_pd.apply_open_loop_slew(
+                    out.roll_pct,
+                    out.pitch_pct,
+                    out.yaw_pct,
+                    out.throttle_pct,
+                    safe_dt,
+                    1003.0,
+                    434.0,
+                    348.0,
+                    430.0,
+                )
+                roll_cmd = (float(pd_out.touch_x) - 1003.0) / max(1.0, float(self._simulation_pd.right_max_radius))
+                pitch_cmd = (434.0 - float(pd_out.touch_y)) / max(1.0, float(self._simulation_pd.right_max_radius))
+                yaw_cmd = (
+                    (float(pd_out.left_touch_x) - 348.0) / max(1.0, float(self._simulation_pd.left_max_radius))
+                    if pd_out.left_touch_x is not None
+                    else float(pd_out.post_slew_yaw) / max(1.0, float(self._simulation_pd.left_max_radius))
+                )
+                throttle_cmd = (
+                    (430.0 - float(pd_out.left_touch_y)) / max(1.0, float(self._simulation_pd.left_max_radius))
+                    if pd_out.left_touch_y is not None
+                    else 0.0
+                )
+            else:
+                yaw_cmd = float(out.yaw_pct)
+                pitch_cmd = float(out.pitch_pct)
+                roll_cmd = float(out.roll_pct)
+                throttle_cmd = float(out.throttle_pct)
+
+        cand_bbox = None
+        if out.matched_det is not None:
+            sx = 1280.0 / max(1.0, float(fw))
+            sy = 576.0 / max(1.0, float(fh))
+            cand_bbox = [
+                round(float(out.matched_det.x1) * sx, 2),
+                round(float(out.matched_det.y1) * sy, 2),
+                round(float(out.matched_det.x2) * sx, 2),
+                round(float(out.matched_det.y2) * sy, 2),
+            ]
+
         return {
             "ok": True,
             "active": self._sim_rth_active,
@@ -596,10 +687,16 @@ class FlightEngine:
             "stop_reason": out.stop_reason,
             "scan_step": int(out.scan_step),
             "total_steps": int(out.total_steps),
-            "matched_corr": float(out.matched_corr),
-            "yaw_cmd": float(out.yaw_pct),
-            "pitch_cmd": float(out.pitch_pct),
-            "throttle_cmd": float(out.throttle_pct),
+            "matched_corr": round(float(out.matched_corr), 3),
+            "selection_reason": out.selection_reason,
+            "pilot_confirmed": bool(out.pilot_confirmed),
+            "pilot_locked": (self._sim_rth_profile is not None or self.rth._profile is not None),
+            "reject_reason": out.reject_reason,
+            "candidate_bbox": cand_bbox,
+            "yaw_cmd": max(-1.0, min(1.0, float(yaw_cmd))),
+            "pitch_cmd": max(-1.0, min(1.0, float(pitch_cmd))),
+            "roll_cmd": max(-1.0, min(1.0, float(roll_cmd))),
+            "throttle_cmd": max(-1.0, min(1.0, float(throttle_cmd))),
         }
 
     def auto_calibrate_from_frame(self) -> Dict[str, Any]:

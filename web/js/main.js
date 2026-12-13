@@ -222,6 +222,8 @@ const simQuickDock = document.getElementById('sim-quick-dock');
 const btnAutoWalk = document.getElementById('btn-auto-walk');
 const labelAutoWalk = document.getElementById('label-auto-walk');
 const btnOcclusionTest = document.getElementById('btn-occlusion-test');
+const btnSimWrists = document.getElementById('btn-sim-wrists');
+const labelSimWrists = document.getElementById('label-sim-wrists');
 const labelOcclusionTest = document.getElementById('label-occlusion-test');
 const dockErrX = document.getElementById('dock-err-x');
 const dockErrDist = document.getElementById('dock-err-dist');
@@ -1782,6 +1784,7 @@ document.getElementById('btn-pilot-save')?.addEventListener('click', () => {
       fetch('/api/sim/pilot_save', { method: 'POST' })
         .then((r) => r.json())
         .then((res) => {
+          if (res?.ok) state.simPilotLocked = true;
           showToast(res?.ok ? 'Simülasyon pilot profili kaydedildi' : 'Önce sahnede bir hedef kilitleyin');
         })
         .catch(() => showToast('Pilot profili kaydedilemedi'));
@@ -1793,19 +1796,23 @@ document.getElementById('btn-pilot-save')?.addEventListener('click', () => {
   sendWs('pilot_save', {});
 });
 document.getElementById('btn-pilot-reset')?.addEventListener('click', () => {
-  sendWs('pilot_reset', {});
-});
-document.getElementById('btn-rth-start')?.addEventListener('click', () => {
   if (state.operatingMode === 'simulator') {
-    state.simRthActive = !state.simRthActive;
+    state.simPilotLocked = false;
     if (state.wsStatus === 'connected') {
       fetch('/api/sim/rth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: state.simRthActive ? 'start' : 'cancel' }),
+        body: JSON.stringify({ action: 'reset_profile' }),
       }).catch(() => {});
     }
-    showToast(state.simRthActive ? 'Simüle RTH başlatıldı' : 'Simüle RTH iptal edildi');
+    showToast('Simülasyon pilot profili sıfırlandı');
+    return;
+  }
+  sendWs('pilot_reset', {});
+});
+document.getElementById('btn-rth-start')?.addEventListener('click', () => {
+  if (state.operatingMode === 'simulator') {
+    toggleSimRth();
     return;
   }
   sendWs('toggle_rth', {});
@@ -1870,6 +1877,8 @@ btnSimReset?.addEventListener('click', () => {
   state.isTracking = false;
   state.preApproachActive = false;
   state.simRthActive = false;
+  simRthData = null;
+  simRthInFlight = false;
   state.blackboxManualRecording = false;
   state.autoWalk = false;
   state.simScenario = 'idle';
@@ -1878,6 +1887,8 @@ btnSimReset?.addEventListener('click', () => {
   if (simWindSelect) simWindSelect.value = 'off';
   btnAutoWalk.setAttribute('aria-pressed', 'false');
   labelAutoWalk.textContent = 'Otomatik Yürüyüş: Kapalı';
+  if (btnSimWrists) btnSimWrists.setAttribute('aria-pressed', 'false');
+  if (labelSimWrists) labelSimWrists.textContent = 'Pilot El Kaldır: Kapalı';
   state.simState = createInitialSimState();
   syncTrackingButtonUi();
   showToast('Simülasyon 3D sahnesi sıfırlandı');
@@ -2242,15 +2253,7 @@ window.addEventListener('keydown', (e) => {
   if ((e.key === 'r' || e.key === 'R') && !e.repeat) {
     e.preventDefault();
     if (state.operatingMode === 'simulator') {
-      state.simRthActive = !state.simRthActive;
-      if (state.wsStatus === 'connected') {
-        fetch('/api/sim/rth', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: state.simRthActive ? 'start' : 'cancel' }),
-        }).catch(() => {});
-      }
-      showToast(state.simRthActive ? 'Simüle RTH başlatıldı' : 'Simüle RTH iptal edildi');
+      toggleSimRth();
     } else {
       sendWs('toggle_rth', {});
     }
@@ -2596,6 +2599,87 @@ let simPdOutput = null;
 let simPdOutputAt = 0;
 let simPdWasActive = false;
 
+let simRthData = null;
+let simRthInFlight = false;
+let simRthLastReq = 0;
+let simRthResultAt = 0;
+
+function toggleSimRth(forceCancel = false) {
+  const nextActive = forceCancel ? false : !state.simRthActive;
+  if (nextActive === state.simRthActive && forceCancel) return;
+  state.simRthActive = nextActive;
+  if (nextActive) {
+    state.isTracking = false;
+    state.preApproachActive = false;
+    if (state.flightMode === 'Manual') setFlightModeUi('Follow', false);
+    syncTrackingButtonUi();
+  } else {
+    simRthData = null;
+    state.simState.simRthState = 'INACTIVE';
+  }
+  if (state.wsStatus === 'connected') {
+    fetch('/api/sim/rth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: nextActive ? 'start' : 'cancel' }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok && nextActive) {
+          simRthData = res;
+          simRthResultAt = performance.now();
+          if (typeof res.pilot_locked === 'boolean') state.simPilotLocked = res.pilot_locked;
+        }
+      })
+      .catch(() => {});
+  }
+  if (!forceCancel) {
+    showToast(nextActive ? 'Simülasyon RTH başlatıldı (gerçek RTHController)' : 'Simülasyon RTH iptal edildi');
+  }
+}
+
+btnSimWrists?.addEventListener('click', () => {
+  const pilot = state.simState?.targets?.find((t) => t.id === 'person_1') || state.simState?.targets?.find((t) => t.className === 'person');
+  if (!pilot) return;
+  pilot.wristsRaised = !pilot.wristsRaised;
+  btnSimWrists.setAttribute('aria-pressed', pilot.wristsRaised ? 'true' : 'false');
+  if (labelSimWrists) labelSimWrists.textContent = pilot.wristsRaised ? 'Pilot El Kaldır: Açık' : 'Pilot El Kaldır: Kapalı';
+  btnSimWrists.blur?.();
+});
+
+function updateSimulationRth(now) {
+  if (state.operatingMode !== 'simulator' || !state.simRthActive || state.wsStatus !== 'connected') {
+    if (!state.simRthActive) simRthData = null;
+    return;
+  }
+  if (simRthInFlight || now - simRthLastReq < 50) return;
+  const dt = Math.min(0.25, Math.max(0.008, (now - (simRthLastReq || now - 50)) / 1000));
+  simRthLastReq = now;
+  simRthInFlight = true;
+  fetch('/api/sim/rth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'step', dt }),
+  })
+    .then((r) => r.json())
+    .then((res) => {
+      simRthInFlight = false;
+      if (!res?.ok) return;
+      simRthData = res;
+      simRthResultAt = performance.now();
+      if (typeof res.pilot_locked === 'boolean') state.simPilotLocked = res.pilot_locked;
+      if (res.should_stop || !res.active) {
+        state.simRthActive = false;
+        state.simState.simRthState = res.state || 'INACTIVE';
+        const reason = res.stop_reason ? ` (${res.stop_reason})` : '';
+        showToast(`Simülasyon RTH tamamlandı${reason}`);
+      }
+    })
+    .catch(() => {
+      simRthInFlight = false;
+    });
+}
+
 function updateSimulationController(now) {
   const box = state.simState.emaBbox || state.simState.rawBbox;
   const active = state.isTracking && state.flightMode !== 'Manual' && state.simState.trackState === 'LOCKED' && box && state.wsStatus === 'connected';
@@ -2752,6 +2836,7 @@ function loop(now) {
     }
     updateSimulationYolo(now);
     updateSimulationController(now);
+    updateSimulationRth(now);
     const gp = readSimGamepadInput();
     if (gp?.estopPressed) {
       handleEmergencyStop();
@@ -2764,8 +2849,7 @@ function loop(now) {
       if (stickMoved && (state.isTracking || state.preApproachActive || state.simRthActive || state.flightMode !== 'Manual')) {
         state.isTracking = false;
         state.preApproachActive = false;
-        state.simRthActive = false;
-        state.simState.simRthState = 'INACTIVE';
+        toggleSimRth(true);
         setFlightModeUi('Manual', false);
         syncTrackingButtonUi();
         showToast('Kumanda müdahalesi: Manuel kontrole geçildi');
@@ -2776,14 +2860,21 @@ function loop(now) {
     } else if ((dragCtx.type === 'left_stick' || dragCtx.type === 'right_stick') && (state.isTracking || state.preApproachActive || state.simRthActive)) {
       state.isTracking = false;
       state.preApproachActive = false;
-      state.simRthActive = false;
-      state.simState.simRthState = 'INACTIVE';
+      toggleSimRth(true);
       setFlightModeUi('Manual', false);
       syncTrackingButtonUi();
       showToast('Sanal kol müdahalesi: Manuel kontrole geçildi');
     } else if (state.flightMode === 'Manual' && !dragCtx.type) {
       state.simState.manualStickOverride = null;
     }
+    const simRthStick = (state.simRthActive && simRthData && now - simRthResultAt < 400)
+      ? {
+          yaw: Number(simRthData.yaw_cmd) || 0,
+          pitch: Number(simRthData.pitch_cmd) || 0,
+          roll: Number(simRthData.roll_cmd) || 0,
+          throttle: Number(simRthData.throttle_cmd) || 0,
+        }
+      : null;
     const params = {
       flightMode: state.flightMode,
       profile: state.profile,
@@ -2797,9 +2888,10 @@ function loop(now) {
       scenario: state.simScenario,
       windMode: state.simWindMode,
       simRthActive: state.simRthActive,
+      simRthState: simRthData?.state || null,
       realisticLink: true,
       externalDetections: state.simYoloActive ? state.simYoloDetections : null,
-      externalControl: (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || { yaw: 0, pitch: 0, roll: 0, throttle: 0 },
+      externalControl: simRthStick || (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || { yaw: 0, pitch: 0, roll: 0, throttle: 0 },
     };
 
     const { nextState, preApproachCompleted } = stepSimulator(
@@ -2997,9 +3089,15 @@ function loop(now) {
         active: state.simRthActive,
         ready: true,
         pilot_capture_mode: false,
-        pilot_locked: true,
-        state: state.simState.simRthState,
-        matched_corr: state.simState.simRthState === 'COMPLETE' ? 0.94 : 0,
+        pilot_locked: Boolean(state.simPilotLocked || simRthData?.pilot_locked),
+        state: simRthData?.state || state.simState.simRthState,
+        scan_step: simRthData?.scan_step || 0,
+        total_steps: simRthData?.total_steps || 10,
+        matched_corr: simRthData?.matched_corr || 0,
+        selection_reason: simRthData?.selection_reason || '',
+        pilot_confirmed: Boolean(simRthData?.pilot_confirmed),
+        stop_reason: simRthData?.stop_reason || '',
+        candidate_bbox: simRthData?.candidate_bbox || null,
       });
     }
 

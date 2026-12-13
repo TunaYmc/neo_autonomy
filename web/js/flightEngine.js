@@ -257,6 +257,8 @@ export function createInitialSimState() {
       className: 'person',
       label: 'İnsan #1',
       jacketColor: '#0A84FF',
+      pantsColor: '#1B365D',
+      shoeColor: '#E5E7EB',
       armColor: '#409CFF',
       pos: { x: 0, y: 6.5, z: 0.875 },
       vx: 0,
@@ -267,6 +269,8 @@ export function createInitialSimState() {
       className: 'person',
       label: 'İnsan #2',
       jacketColor: '#FF9F0A',
+      pantsColor: '#272A30',
+      shoeColor: '#E5E7EB',
       armColor: '#FFD60A',
       pos: { x: -4.2, y: 9.5, z: 0.875 },
       vx: 0,
@@ -821,6 +825,13 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
     rawThrottle = next.manualStickOverride?.leftY ?? 0;
     rawRoll = next.manualStickOverride?.rightX ?? 0;
     rawPitch = next.manualStickOverride?.rightY ?? 0;
+  } else if (params.simRthActive && params.externalControl) {
+    rthDriving = true;
+    next.simRthState = params.simRthState || next.simRthState || 'STEP_SCAN';
+    rawYaw = params.externalControl.yaw || 0;
+    rawPitch = params.externalControl.pitch || 0;
+    rawRoll = params.externalControl.roll || 0;
+    rawThrottle = params.externalControl.throttle || 0;
   } else if (params.simRthActive) {
     rthDriving = true;
     const rthAlt = 10.0;
