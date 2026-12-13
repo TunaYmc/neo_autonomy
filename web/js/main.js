@@ -2675,7 +2675,6 @@ async function ensureSceneViewLoaded() {
       setViewMode('live');
       return;
     }
-  try {
     sceneViewCtrl = await mod.createSceneViewController(sceneViewCanvas, {
       onWarning: (msg) => showToast(msg),
     });
