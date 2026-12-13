@@ -920,12 +920,25 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   const useExternal = rthDriving && Boolean(params.externalControl) && params.flightMode !== 'Manual';
   const hoverBrake = !params.isTracking && !params.preApproachActive && !rthDriving && params.flightMode !== 'Manual';
   const effDecelSlew = hoverBrake ? preset.decelSlew * 2.5 : preset.decelSlew;
-  next.yaw = useExternal ? rawYaw : applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, effDecelSlew);
-  next.pitch = useExternal ? rawPitch : applyAsymmetricSlew(state.pitch, rawPitch, dtSec, preset.accelSlew, effDecelSlew);
-  next.roll = useExternal ? rawRoll : applyAsymmetricSlew(state.roll, rawRoll, dtSec, preset.accelSlew, effDecelSlew);
-  next.throttle = useExternal
+  const slewedYaw = useExternal ? rawYaw : applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, effDecelSlew);
+  const slewedPitch = useExternal ? rawPitch : applyAsymmetricSlew(state.pitch, rawPitch, dtSec, preset.accelSlew, effDecelSlew);
+  const slewedRoll = useExternal ? rawRoll : applyAsymmetricSlew(state.roll, rawRoll, dtSec, preset.accelSlew, effDecelSlew);
+  const slewedThr = useExternal
     ? rawThrottle
     : applyAsymmetricSlew(state.throttle, rawThrottle, dtSec, preset.accelSlew, effDecelSlew);
+
+  if (!rthDriving && Boolean(params.externalControl) && params.flightMode !== 'Manual') {
+    const stickSmooth = clamp(dtSec * 18.0, 0.18, 0.52);
+    next.yaw = state.yaw + (slewedYaw - state.yaw) * stickSmooth;
+    next.pitch = state.pitch + (slewedPitch - state.pitch) * stickSmooth;
+    next.roll = state.roll + (slewedRoll - state.roll) * stickSmooth;
+    next.throttle = state.throttle + (slewedThr - state.throttle) * stickSmooth;
+  } else {
+    next.yaw = slewedYaw;
+    next.pitch = slewedPitch;
+    next.roll = slewedRoll;
+    next.throttle = slewedThr;
+  }
 
   const dYaw = next.yaw - next.prevYaw;
   const dPitch = next.pitch - next.prevPitch;
@@ -952,7 +965,7 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
     }
     next.cmdDelayQueue = q;
     const applyDjiDz = (v, dz) =>
-      Math.abs(v) <= dz ? 0 : Math.sign(v) * (dz * 0.85 + ((Math.abs(v) - dz) / (1 - dz)) * (1 - dz * 0.85));
+      Math.abs(v) <= dz ? 0 : Math.sign(v) * ((Math.abs(v) - dz) / (1 - dz));
     if (params.flightMode !== 'Circle' && !rthDriving) {
       linkCmd = {
         yaw: applyDjiDz(linkCmd.yaw, 0.09),

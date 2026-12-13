@@ -2735,8 +2735,8 @@ function updateSimulationController(now) {
     return;
   }
   simPdWasActive = true;
-  if (simPdPending || now - simPdLastRequest < 50) return;
-  const dt = Math.min(0.25, Math.max(0.008, (now - (simPdLastRequest || now - 50)) / 1000));
+  if (simPdPending || now - simPdLastRequest < 16) return;
+  const dt = Math.min(0.25, Math.max(0.008, (now - (simPdLastRequest || now - 16)) / 1000));
   simPdLastRequest = now;
   simPdPending = true;
   wsClient.sendCommand('simulation_pd_step', {
