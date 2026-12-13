@@ -69,6 +69,10 @@ export class SceneViewRenderer {
     // White low-poly drone model
     this.rotors = [];
     this.rotorPhase = 0;
+    this.gridScrollX = 0;
+    this.gridScrollZ = 0;
+    this.prevDroneWorld = null;
+    this.droneMotion = { pitch: 0, roll: 0, yaw: 0, sx: 0, sy: 0, sz: 0 };
     this.droneGroup = this._buildDroneModel();
     this.scene.add(this.droneGroup);
 
@@ -239,16 +243,51 @@ export class SceneViewRenderer {
     const focalPx = clamp(Number(camCfg?.focalPx) || 816, 220, 2400);
     const crop = camCfg?.cropRect || { x: 0, y: 0, w: 1, h: 1 };
 
-    // Drone sits at origin (0, camH, 0) and reflects live pitch/roll/yaw & spinning rotors
-    this.droneGroup.position.set(0, camH, 0);
+    // Drone sits around (0, camH, 0) with smooth spring surge/sway & pitch/roll/yaw banking
+    const sPitch = clamp(Number(telemetry.stickPitch) || 0, -1, 1);
+    const sRoll = clamp(Number(telemetry.stickRoll) || 0, -1, 1);
+    const sYaw = clamp(Number(telemetry.stickYaw) || 0, -1, 1);
+    const sThr = clamp(Number(telemetry.stickThrottle) || 0, -1, 1);
+
     const dPitchRad = clamp(((Number(telemetry.dronePitchDeg) || 0) * Math.PI) / 180, -0.45, 0.45);
     const dRollRad = clamp(((Number(telemetry.droneRollDeg) || 0) * Math.PI) / 180, -0.45, 0.45);
-    const dYawNudge = clamp((Number(telemetry.stickYaw) || 0) * 0.28, -0.35, 0.35);
-    this.droneGroup.rotation.set(dPitchRad, -dYawNudge, -dRollRad);
-    this.rotorPhase = (this.rotorPhase + dtSec * 28.0) % (Math.PI * 2);
+    const targetTiltPitch = clamp(dPitchRad + sPitch * 0.34, -0.48, 0.48);
+    const targetTiltRoll = clamp(dRollRad + sRoll * 0.38, -0.48, 0.48);
+    const targetTiltYaw = clamp(sYaw * 0.32, -0.38, 0.38);
+
+    const mLerp = clamp(dtSec * 11.0, 0.12, 0.48);
+    this.droneMotion.pitch += (targetTiltPitch - this.droneMotion.pitch) * mLerp;
+    this.droneMotion.roll += (targetTiltRoll - this.droneMotion.roll) * mLerp;
+    this.droneMotion.yaw += (targetTiltYaw - this.droneMotion.yaw) * mLerp;
+    this.droneMotion.sx += (sRoll * 0.52 - this.droneMotion.sx) * mLerp;
+    this.droneMotion.sy += (sThr * 0.34 - this.droneMotion.sy) * mLerp;
+    this.droneMotion.sz += (sPitch * 0.58 - this.droneMotion.sz) * mLerp;
+
+    this.droneGroup.position.set(this.droneMotion.sx, camH + this.droneMotion.sy, this.droneMotion.sz);
+    this.droneGroup.rotation.set(this.droneMotion.pitch, -this.droneMotion.yaw, -this.droneMotion.roll);
+    this.rotorPhase = (this.rotorPhase + dtSec * 32.0) % (Math.PI * 2);
     for (let ri = 0; ri < this.rotors.length; ri++) {
       this.rotors[ri].rotation.y = ri % 2 === 0 ? this.rotorPhase : -this.rotorPhase;
     }
+
+    // Scroll ground grid (cell = 2.5 m) from real 3D drone displacement or live stick velocity
+    const gridCell = 2.5;
+    if (telemetry.dronePos && Number.isFinite(telemetry.dronePos.x) && Number.isFinite(telemetry.dronePos.y)) {
+      if (this.prevDroneWorld) {
+        const dx = telemetry.dronePos.x - this.prevDroneWorld.x;
+        const dy = telemetry.dronePos.y - this.prevDroneWorld.y;
+        const yawR = Number(telemetry.droneYawRad) || 0;
+        const fwd = dx * Math.sin(yawR) + dy * Math.cos(yawR);
+        const right = dx * Math.cos(yawR) - dy * Math.sin(yawR);
+        this.gridScrollX = ((this.gridScrollX - right) % gridCell + gridCell) % gridCell;
+        this.gridScrollZ = ((this.gridScrollZ - fwd) % gridCell + gridCell) % gridCell;
+      }
+      this.prevDroneWorld = { x: telemetry.dronePos.x, y: telemetry.dronePos.y };
+    } else {
+      this.gridScrollX = ((this.gridScrollX - sRoll * 4.5 * dtSec) % gridCell + gridCell) % gridCell;
+      this.gridScrollZ = ((this.gridScrollZ - sPitch * 4.5 * dtSec) % gridCell + gridCell) % gridCell;
+    }
+    this.gridHelper.position.set(this.gridScrollX - gridCell * 0.5, 0.01, this.gridScrollZ - gridCell * 0.5);
 
     // Camera pose targets: Hybrid = aligned with real pinhole camera, Scene = virtual chase cam
     const targetFov = (2 * Math.atan((576 * crop.h) / (2 * focalPx * crop.h)) * 180) / Math.PI;

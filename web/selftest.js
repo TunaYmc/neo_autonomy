@@ -282,6 +282,8 @@ test("sceneview.tracker prevents cloning on ID switch and highlights lockedBox",
   // ByteTrack switches ID 1 -> 4 at almost same position: must adopt instead of cloning
   out = tr.update([{ track_id: 4, cls_id: 0, bbox: [612, 200, 672, 380] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1050, null, { x1: 612, y1: 200, x2: 672, y2: 380 });
   assert(out.length === 1 && out[0].trackId === 4 && out[0].isLocked === true, "ID switch must not clone person");
+  const pred = tr.predictStep(0.016);
+  assert(pred.length === 1 && Number.isFinite(pred[0].x) && Number.isFinite(pred[0].z), "predictStep keeps valid coordinates");
 });
 
 test("sceneview manifest fallback, warmup window & SCENE_VIEW_ENABLED flag", () => {

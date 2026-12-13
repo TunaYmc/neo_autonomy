@@ -2934,9 +2934,12 @@ function loop(now) {
       dronePitchDeg: isSim ? (state.simState.dronePitchDeg || 0) : ((state.liveRightStick?.y || 0) * 18),
       droneRollDeg: isSim ? (state.simState.droneRollDeg || 0) : ((state.liveRightStick?.x || 0) * 18),
       stickYaw: isSim ? (state.simState.yaw || 0) : (state.liveLeftStick?.x || 0),
+      stickPitch: isSim ? (state.simState.pitch || 0) : (state.liveRightStick?.y || 0),
+      stickRoll: isSim ? (state.simState.roll || 0) : (state.liveRightStick?.x || 0),
+      stickThrottle: isSim ? (state.simState.throttle || 0) : (state.liveLeftStick?.y || 0),
       landmarks: WORLD_LANDMARKS,
-      dronePos: state.simState.dronePos,
-      droneYawRad: state.simState.droneYawRad,
+      dronePos: isSim ? state.simState.dronePos : null,
+      droneYawRad: isSim ? state.simState.droneYawRad : 0,
       showLandmarks: isSim && scenePrefs.showLandmarks,
     });
   }

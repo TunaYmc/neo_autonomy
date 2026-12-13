@@ -173,6 +173,23 @@ export class SceneObjectTracker {
     }
 
     // Prioritize closest objects up to MAX_RENDER_OBJECTS
+    return this.getSortedTracks();
+  }
+
+  predictStep(dtSec = 0.016) {
+    const dt = clamp(Number(dtSec) || 0.016, 0.004, 0.05);
+    const damp = Math.pow(0.92, dt * 60);
+    for (const tr of this.tracks.values()) {
+      tr.x += tr.vx * dt;
+      tr.z += tr.vz * dt;
+      tr.vx *= damp;
+      tr.vz *= damp;
+      tr.distM = Math.hypot(tr.x, tr.z);
+    }
+    return this.getSortedTracks();
+  }
+
+  getSortedTracks() {
     const out = Array.from(this.tracks.values());
     out.sort((a, b) => (a.isLocked === b.isLocked ? a.distM - b.distM : a.isLocked ? -1 : 1));
     return out.slice(0, MAX_RENDER_OBJECTS);
