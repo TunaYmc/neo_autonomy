@@ -27,14 +27,31 @@ export class SceneViewRenderer {
     this.lastRenderAt = 0;
     this.drawCalls = 0;
     this.disposed = false;
+    this.contextLost = false;
 
-    this.renderer = new THREE.WebGLRenderer({
-      canvas: this.canvas,
-      antialias: true,
-      alpha: true,
-      powerPreference: 'low-power',
-    });
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    try {
+      this.renderer = new THREE.WebGLRenderer({
+        canvas: this.canvas,
+        antialias: true,
+        alpha: true,
+        powerPreference: 'low-power',
+      });
+      this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+      this.canvas.addEventListener('webglcontextlost', (ev) => {
+        ev.preventDefault();
+        this.contextLost = true;
+      });
+      this.canvas.addEventListener('webglcontextrestored', () => {
+        this.contextLost = false;
+      });
+    } catch (err) {
+      this.renderer = null;
+      this.contextLost = true;
+      if (typeof this.onWarning === 'function') {
+        this.onWarning('WebGL bağlamı başlatılamadı; Sahne Görünümü devre dışı.');
+      }
+      throw err;
+    }
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#050608');
@@ -154,9 +171,11 @@ export class SceneViewRenderer {
 
     for (const [clsName, entry] of Object.entries(resolved)) {
       const im = new THREE.InstancedMesh(entry.geometry, entry.material, 40);
+      im.setColorAt(0, new THREE.Color(entry.spec?.color || '#8E949E'));
       im.count = 0;
       im.frustumCulled = false;
       im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      if (im.instanceColor) im.instanceColor.setUsage(THREE.DynamicDrawUsage);
       this.scene.add(im);
       this.instancedPools.set(clsName, { mesh: im, entry });
     }
@@ -219,7 +238,7 @@ export class SceneViewRenderer {
   }
 
   render(tracks, camCfg, dtSec = 0.016, nowMs = performance.now(), telemetry = {}) {
-    if (this.disposed || this.viewMode === 'live' || !this.assetsReady) return false;
+    if (this.disposed || this.contextLost || !this.renderer || this.viewMode === 'live' || !this.assetsReady) return false;
     const q = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
     if (nowMs - this.lastRenderAt < 1000 / q.fpsCap - 1) return false;
     this.lastRenderAt = nowMs;

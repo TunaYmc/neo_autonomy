@@ -92,6 +92,8 @@ export async function loadSceneAssets(THREE, GLTFLoader, manifest, onWarning = n
         clone.traverse((child) => {
           if (child.isMesh && !geom && child.geometry) {
             geom = child.geometry.clone();
+            if (geom.attributes?.color) geom.deleteAttribute('color');
+            if (!geom.attributes?.normal) geom.computeVertexNormals();
             geom.translate(-(box.min.x + box.max.x) * 0.5, -box.min.y, -(box.min.z + box.max.z) * 0.5);
             geom.scale(normScale, normScale, normScale);
           }
