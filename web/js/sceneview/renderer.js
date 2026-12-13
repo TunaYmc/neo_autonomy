@@ -52,7 +52,7 @@ export class SceneViewRenderer {
 
     // Decorative ground grid & horizon ring (clearly decorative, toggleable)
     this.decorGroup = new THREE.Group();
-    this.gridHelper = new THREE.GridHelper(120, 48, '#262C36', '#161A22');
+    this.gridHelper = new THREE.GridHelper(160, 64, '#262C36', '#161A22');
     this.gridHelper.position.y = 0.01;
     const horizonGeo = new THREE.RingGeometry(68, 68.35, 64);
     horizonGeo.rotateX(-Math.PI / 2);
@@ -277,27 +277,29 @@ export class SceneViewRenderer {
       this.rotors[ri].rotation.y = ri % 2 === 0 ? this.rotorPhase : -this.rotorPhase;
     }
 
-    // Scroll ground grid (cell = 2.5 m) from real 3D drone displacement or live stick velocity
+    // World-locked ground grid (cell = 2.5 m): stationary targets never slide on the grid during Circle/Yaw
     const gridCell = 2.5;
     if (telemetry.dronePos && Number.isFinite(telemetry.dronePos.x) && Number.isFinite(telemetry.dronePos.y)) {
-      if (this.prevDroneWorld) {
-        const dx = telemetry.dronePos.x - this.prevDroneWorld.x;
-        const dy = telemetry.dronePos.y - this.prevDroneWorld.y;
-        const yawR = Number(telemetry.droneYawRad) || 0;
-        const fwd = dx * Math.sin(yawR) + dy * Math.cos(yawR);
-        const right = dx * Math.cos(yawR) - dy * Math.sin(yawR);
-        this.gridScrollX = ((this.gridScrollX - right) % gridCell + gridCell) % gridCell;
-        this.gridScrollZ = ((this.gridScrollZ - fwd) % gridCell + gridCell) % gridCell;
-        this.gridYaw = yawR;
-      }
-      this.prevDroneWorld = { x: telemetry.dronePos.x, y: telemetry.dronePos.y };
+      const yawR = Number(telemetry.droneYawRad) || 0;
+      const gx = Math.round(telemetry.dronePos.x / gridCell) * gridCell;
+      const gy = Math.round(telemetry.dronePos.y / gridCell) * gridCell;
+      const dx = gx - telemetry.dronePos.x;
+      const dy = gy - telemetry.dronePos.y;
+      const right = dx * Math.cos(yawR) - dy * Math.sin(yawR);
+      const fwd = dx * Math.sin(yawR) + dy * Math.cos(yawR);
+      this.gridHelper.position.set(right, 0.01, fwd);
+      this.gridHelper.rotation.y = yawR;
     } else {
       this.gridScrollX = ((this.gridScrollX - sRoll * 4.5 * dtSec) % gridCell + gridCell) % gridCell;
       this.gridScrollZ = ((this.gridScrollZ - sPitch * 4.5 * dtSec) % gridCell + gridCell) % gridCell;
       this.gridYaw += sYaw * 1.45 * dtSec;
+      const c = Math.cos(this.gridYaw);
+      const s = Math.sin(this.gridYaw);
+      const ox = this.gridScrollX - gridCell * 0.5;
+      const oz = this.gridScrollZ - gridCell * 0.5;
+      this.gridHelper.position.set(ox * c - oz * s, 0.01, ox * s + oz * c);
+      this.gridHelper.rotation.y = this.gridYaw;
     }
-    this.gridHelper.position.set(this.gridScrollX - gridCell * 0.5, 0.01, this.gridScrollZ - gridCell * 0.5);
-    this.gridHelper.rotation.y = this.gridYaw % (Math.PI * 0.5);
 
     // Camera pose targets: Hybrid = aligned with real pinhole camera, Scene = virtual chase cam
     const targetFov = (2 * Math.atan((576 * crop.h) / (2 * focalPx * crop.h)) * 180) / Math.PI;
