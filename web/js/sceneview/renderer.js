@@ -214,7 +214,7 @@ export class SceneViewRenderer {
       const dy = m.userData.wy - (dronePos?.y || 0);
       const forward = dx * sinY + dy * cosY;
       const right = dx * cosY - dy * sinY;
-      m.position.set(right, m.userData.h * 0.5, forward);
+      m.position.set(-right, m.userData.h * 0.5, forward);
     }
   }
 
@@ -224,31 +224,45 @@ export class SceneViewRenderer {
     if (nowMs - this.lastRenderAt < 1000 / q.fpsCap - 1) return false;
     this.lastRenderAt = nowMs;
 
+    const w = Math.max(240, window.innerWidth);
+    const h = Math.max(180, window.innerHeight);
+    const camH = clamp(Number(camCfg?.camHeightM) || 3.5, 0.5, 60);
+    const pitchRad = clamp(Number(camCfg?.pitchRad ?? -0.34), -1.35, 0.45);
+    const focalPx = clamp(Number(camCfg?.focalPx) || 816, 220, 2400);
+    const crop = camCfg?.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+
     // Hybrid mode uses transparent background over darkened video; Scene mode uses black + fog
     if (this.viewMode === 'hybrid') {
       this.scene.background = null;
       this.scene.fog = null;
       this.renderer.setClearColor('#000000', 0);
       this.droneGroup.visible = false;
-      this.camera.clearViewOffset();
+      const vr = telemetry.videoRect;
+      if (vr && vr.scale > 0) {
+        const vw = 1280 * vr.scale;
+        const vh = 576 * vr.scale;
+        const cvx = vr.offsetX + (crop.x || 0) * vw;
+        const cvy = vr.offsetY + (crop.y || 0) * vh;
+        const cvw = Math.max(10, (crop.w || 1) * vw);
+        const cvh = Math.max(10, (crop.h || 1) * vh);
+        this.camera.aspect = cvw / cvh;
+        this.camera.setViewOffset(cvw, cvh, -cvx, -cvy, w, h);
+      } else {
+        this.camera.aspect = w / h;
+        this.camera.clearViewOffset();
+      }
     } else {
       this.scene.background = new THREE.Color('#050608');
       this.scene.fog = new THREE.Fog('#050608', 22, 85);
       this.renderer.setClearColor('#050608', 1);
       this.droneGroup.visible = true;
-      const w = Math.max(240, window.innerWidth);
-      const h = Math.max(180, window.innerHeight);
+      this.camera.aspect = w / h;
       if (telemetry.inspectorOpen && w >= 1100) {
         this.camera.setViewOffset(w, h, 180, 0, w, h);
       } else {
         this.camera.clearViewOffset();
       }
     }
-
-    const camH = clamp(Number(camCfg?.camHeightM) || 3.5, 0.5, 60);
-    const pitchRad = clamp(Number(camCfg?.pitchRad ?? -0.34), -1.35, 0.45);
-    const focalPx = clamp(Number(camCfg?.focalPx) || 816, 220, 2400);
-    const crop = camCfg?.cropRect || { x: 0, y: 0, w: 1, h: 1 };
 
     // Drone sits around (0, camH, 0) with smooth spring surge/sway & pitch/roll/yaw banking
     const sPitch = clamp(Number(telemetry.stickPitch) || 0, -1, 1);
@@ -266,7 +280,7 @@ export class SceneViewRenderer {
     this.droneMotion.pitch += (targetTiltPitch - this.droneMotion.pitch) * mLerp;
     this.droneMotion.roll += (targetTiltRoll - this.droneMotion.roll) * mLerp;
     this.droneMotion.yaw += (targetTiltYaw - this.droneMotion.yaw) * mLerp;
-    this.droneMotion.sx += (sRoll * 0.52 - this.droneMotion.sx) * mLerp;
+    this.droneMotion.sx += (-sRoll * 0.52 - this.droneMotion.sx) * mLerp;
     this.droneMotion.sy += (sThr * 0.34 - this.droneMotion.sy) * mLerp;
     this.droneMotion.sz += (sPitch * 0.58 - this.droneMotion.sz) * mLerp;
 
@@ -287,7 +301,7 @@ export class SceneViewRenderer {
       const dy = gy - telemetry.dronePos.y;
       const right = dx * Math.cos(yawR) - dy * Math.sin(yawR);
       const fwd = dx * Math.sin(yawR) + dy * Math.cos(yawR);
-      this.gridHelper.position.set(right, 0.01, fwd);
+      this.gridHelper.position.set(-right, 0.01, fwd);
       this.gridHelper.rotation.y = yawR;
     } else {
       this.gridScrollX = ((this.gridScrollX - sRoll * 4.5 * dtSec) % gridCell + gridCell) % gridCell;
@@ -302,7 +316,7 @@ export class SceneViewRenderer {
     }
 
     // Camera pose targets: Hybrid = aligned with real pinhole camera, Scene = virtual chase cam
-    const targetFov = (2 * Math.atan((576 * crop.h) / (2 * focalPx * crop.h)) * 180) / Math.PI;
+    const targetFov = (2 * Math.atan(576 / (2 * focalPx)) * 180) / Math.PI;
     this.camera.fov = clamp(targetFov, 24, 90);
     this.camera.updateProjectionMatrix();
 
@@ -339,7 +353,7 @@ export class SceneViewRenderer {
 
       const distFade = clamp(1 - (tr.distM - 18) / 55, 0.32, 1.0);
       const alpha = clamp(tr.fadeAlpha * distFade * (tr.confidence < 0.7 ? 0.72 : 1.0), 0.18, 1.0);
-      this._dummy.position.set(tr.x, pool.entry.spec.yOffset || 0, tr.z);
+      this._dummy.position.set(-tr.x, pool.entry.spec.yOffset || 0, tr.z);
       this._dummy.rotation.set(0, tr.yawRad + (pool.entry.spec.yawOffset || 0), 0);
       this._dummy.scale.setScalar(1.0);
       this._dummy.updateMatrix();
@@ -348,7 +362,7 @@ export class SceneViewRenderer {
       if (tr.isLocked) {
         this._colorTmp.set('#3B9BFF');
         this.lockedHighlight.visible = true;
-        this.lockedHighlight.position.set(tr.x, 0.03, tr.z);
+        this.lockedHighlight.position.set(-tr.x, 0.03, tr.z);
         this.lockedHighlight.scale.setScalar(tr.className === 'car' ? 2.2 : 1.0);
       } else {
         this._colorTmp.set(pool.entry.spec.color || '#8E949E').multiplyScalar(0.55 + 0.45 * alpha);

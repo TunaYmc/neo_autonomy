@@ -3064,6 +3064,7 @@ function loop(now) {
       lockedTrackId: isSim ? null : state.liveLockedId,
       lockedBox: isSim ? (state.simState.emaBbox || state.simState.rawBbox) : null,
       inspectorOpen: state.inspectorOpen,
+      videoRect: computeHudTransform(window.innerWidth, window.innerHeight, state.inspectorOpen),
       dronePitchDeg: isSim ? (state.simState.dronePitchDeg || 0) : ((state.liveRightStick?.y || 0) * 18),
       droneRollDeg: isSim ? (state.simState.droneRollDeg || 0) : ((state.liveRightStick?.x || 0) * 18),
       stickYaw: isSim ? (state.simState.yaw || 0) : (state.liveLeftStick?.x || 0),

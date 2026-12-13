@@ -43,6 +43,7 @@ export async function createSceneViewController(canvasEl, options = {}) {
       renderer.setLandmarks(opts.landmarks, opts.dronePos, opts.droneYawRad, opts.showLandmarks);
       return renderer.render(tracks, camCfg, dtSec, nowMs, {
         inspectorOpen: Boolean(opts.inspectorOpen),
+        videoRect: opts.videoRect || null,
         dronePitchDeg: opts.dronePitchDeg ?? 0,
         droneRollDeg: opts.droneRollDeg ?? 0,
         stickYaw: opts.stickYaw ?? 0,
