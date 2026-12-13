@@ -13,6 +13,7 @@ import {
   triggerEmergencyStop,
   VIEWPORT_HEIGHT,
   VIEWPORT_WIDTH,
+  WORLD_LANDMARKS,
 } from './flightEngine.js';
 import {
   BlackboxBuffer,
@@ -29,8 +30,65 @@ import { Simulator3D } from './simulator3d.js';
 // Application State
 // ============================================================================
 
+const SCENE_PREFS_KEY = 'neo_autonomy_scene_view_v1';
+const DEFAULT_SCENE_PREFS = {
+  viewMode: 'live', // 'live' | 'hybrid' | 'scene'
+  hybridOpacity: 45,
+  camHeightM: 3.5,
+  pitchRad: -0.34,
+  focalPx: 816,
+  k1: 0.0,
+  syncOffsetMs: 0,
+  camPreset: 'medium',
+  quality: 'medium',
+  showGrid: true,
+  showLandmarks: false,
+  cropRect: { x: 0, y: 0, w: 1, h: 1 },
+  hudExclusionZones: [],
+};
+
+function loadScenePrefs() {
+  try {
+    const raw = localStorage.getItem(SCENE_PREFS_KEY);
+    if (!raw) return { ...DEFAULT_SCENE_PREFS, cropRect: { ...DEFAULT_SCENE_PREFS.cropRect }, hudExclusionZones: [] };
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_SCENE_PREFS,
+      ...parsed,
+      cropRect: { ...DEFAULT_SCENE_PREFS.cropRect, ...(parsed?.cropRect || {}) },
+      hudExclusionZones: Array.isArray(parsed?.hudExclusionZones) ? parsed.hudExclusionZones : [],
+    };
+  } catch {
+    return { ...DEFAULT_SCENE_PREFS, cropRect: { ...DEFAULT_SCENE_PREFS.cropRect }, hudExclusionZones: [] };
+  }
+}
+
+const scenePrefs = loadScenePrefs();
+function saveScenePrefs() {
+  try {
+    localStorage.setItem(SCENE_PREFS_KEY, JSON.stringify(scenePrefs));
+  } catch {}
+}
+
+let sceneViewCtrl = null;
+let sceneViewLoading = false;
+let sceneViewDisabled = false;
+let mjpegWarmupUntilMs = 0;
+let drawingHudZone = false;
+let hudZoneDraft = null;
+let cropGuideVisible = false;
+
+const viewModeSegment = document.getElementById('view-mode-segment');
+const viewModeSlider = document.getElementById('view-mode-slider');
+const hybridVideoDimmer = document.getElementById('hybrid-video-dimmer');
+const sceneViewCanvas = document.getElementById('scene-view-canvas');
+const sceneEstimateBadge = document.getElementById('scene-estimate-badge');
+const sceneClickHint = document.getElementById('scene-click-hint');
+const sceneViewPanel = document.getElementById('scene-view-panel');
+
 const state = {
   operatingMode: 'live_ws', // 'live_ws' | 'simulator'
+  viewMode: scenePrefs.viewMode || 'live',
   wsStatus: 'disconnected', // 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
   inspectorOpen: true,
   isTracking: false,
@@ -234,7 +292,191 @@ const wsClient = new GcsWsClient({
     state.wsStatus = status;
     if (status !== 'connected') state.phoneConnected = null;
     if (status !== 'connected') state.simGamepad = null;
-    syncConnectionUi();
+    async function ensureSceneViewLoaded() {
+  if (sceneViewCtrl || sceneViewLoading || sceneViewDisabled) return;
+  sceneViewLoading = true;
+  try {
+    const mod = await import('./sceneview/index.js');
+    if (!mod.SCENE_VIEW_ENABLED) {
+      sceneViewDisabled = true;
+      if (viewModeSegment) viewModeSegment.hidden = true;
+      if (sceneViewPanel) sceneViewPanel.hidden = true;
+      setViewMode('live');
+      return;
+    }
+    sceneViewCtrl = await mod.createSceneViewController(sceneViewCanvas, {
+      onWarning: (msg) => showToast(msg),
+    });
+    if (sceneViewCtrl) {
+      sceneViewCtrl.renderer.setQuality(scenePrefs.quality);
+      sceneViewCtrl.renderer.camPreset = scenePrefs.camPreset;
+      sceneViewCtrl.renderer.setShowGrid(scenePrefs.showGrid);
+      sceneViewCtrl.renderer.setMode(state.viewMode);
+    }
+  } catch (err) {
+    console.warn('[SceneView] Yüklenemedi:', err);
+  } finally {
+    sceneViewLoading = false;
+  }
+}
+
+function setViewMode(mode) {
+  const prev = state.viewMode;
+  const next = ['live', 'hybrid', 'scene'].includes(mode) ? mode : 'live';
+  state.viewMode = next;
+  scenePrefs.viewMode = next;
+  saveScenePrefs();
+
+  if (viewModeSegment) {
+    viewModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
+      const active = btn.getAttribute('data-view-mode') === next;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    positionSegmentedSlider(viewModeSegment, viewModeSlider);
+  }
+
+  if (sceneViewCanvas) sceneViewCanvas.hidden = next === 'live';
+  if (hybridVideoDimmer) {
+    hybridVideoDimmer.hidden = next !== 'hybrid';
+    hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
+  }
+  if (sceneEstimateBadge) sceneEstimateBadge.hidden = next === 'live';
+  if (sceneClickHint) sceneClickHint.hidden = next !== 'scene';
+
+  if (next === 'scene') {
+    state.mjpegReady = false;
+    state.mjpegImg.removeAttribute('src');
+  } else if (prev === 'scene') {
+    mjpegWarmupUntilMs = performance.now() + 1500;
+    connectLiveWsAndVideo();
+  }
+
+  if (next !== 'live') {
+    ensureSceneViewLoaded();
+  }
+  sceneViewCtrl?.renderer?.setMode(next);
+}
+
+viewModeSegment?.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLElement | null} */ (e.target)?.closest('.seg-btn');
+  const m = btn?.getAttribute('data-view-mode');
+  if (m) {
+    setViewMode(m);
+    btn.blur();
+  }
+});
+
+(() => {
+  const opIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-hybrid-opacity'));
+  const opVal = document.getElementById('val-hybrid-opacity');
+  const hIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-height'));
+  const pIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-pitch'));
+  const fIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-focal'));
+  const kIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-k1'));
+  const sIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-sync'));
+  const camSel = /** @type {HTMLSelectElement | null} */ (document.getElementById('select-scene-cam-preset'));
+  const qSel = /** @type {HTMLSelectElement | null} */ (document.getElementById('select-scene-quality'));
+  const gChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-scene-grid'));
+  const lChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-scene-landmarks'));
+  const cxIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-x'));
+  const cyIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-y'));
+  const cwIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-w'));
+  const chIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-h'));
+  const cgChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-crop-guide'));
+  const cntEl = document.getElementById('hud-zone-count');
+
+  if (opIn) opIn.value = String(scenePrefs.hybridOpacity);
+  if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
+  if (hIn) hIn.value = String(scenePrefs.camHeightM);
+  if (pIn) pIn.value = String(Math.round((scenePrefs.pitchRad * 180) / Math.PI));
+  if (fIn) fIn.value = String(scenePrefs.focalPx);
+  if (kIn) kIn.value = String(scenePrefs.k1);
+  if (sIn) sIn.value = String(scenePrefs.syncOffsetMs);
+  if (camSel) camSel.value = scenePrefs.camPreset;
+  if (qSel) qSel.value = scenePrefs.quality;
+  if (gChk) gChk.checked = Boolean(scenePrefs.showGrid);
+  if (lChk) lChk.checked = Boolean(scenePrefs.showLandmarks);
+  if (cxIn) cxIn.value = String(scenePrefs.cropRect.x);
+  if (cyIn) cyIn.value = String(scenePrefs.cropRect.y);
+  if (cwIn) cwIn.value = String(scenePrefs.cropRect.w);
+  if (chIn) chIn.value = String(scenePrefs.cropRect.h);
+  if (cntEl) cntEl.textContent = String(scenePrefs.hudExclusionZones.length);
+
+  opIn?.addEventListener('input', () => {
+    scenePrefs.hybridOpacity = clamp(Number(opIn.value) || 45, 0, 100);
+    if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
+    if (hybridVideoDimmer && state.viewMode === 'hybrid') {
+      hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
+    }
+    saveScenePrefs();
+  });
+  document.querySelectorAll('.scene-h-preset').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = Number(btn.getAttribute('data-height')) || 3.5;
+      scenePrefs.camHeightM = v;
+      if (hIn) hIn.value = String(v);
+      saveScenePrefs();
+      /** @type {HTMLElement} */ (btn).blur();
+    });
+  });
+  hIn?.addEventListener('change', () => { scenePrefs.camHeightM = clamp(Number(hIn.value) || 3.5, 0.5, 60); saveScenePrefs(); });
+  pIn?.addEventListener('change', () => { scenePrefs.pitchRad = (clamp(Number(pIn.value) || -19, -75, 20) * Math.PI) / 180; saveScenePrefs(); });
+  fIn?.addEventListener('change', () => { scenePrefs.focalPx = clamp(Number(fIn.value) || 816, 240, 2000); saveScenePrefs(); });
+  kIn?.addEventListener('change', () => { scenePrefs.k1 = clamp(Number(kIn.value) || 0, -0.5, 0.5); saveScenePrefs(); });
+  sIn?.addEventListener('change', () => { scenePrefs.syncOffsetMs = clamp(Number(sIn.value) || 0, -500, 500); saveScenePrefs(); });
+  camSel?.addEventListener('change', () => {
+    scenePrefs.camPreset = camSel.value || 'medium';
+    if (sceneViewCtrl) sceneViewCtrl.renderer.camPreset = scenePrefs.camPreset;
+    saveScenePrefs();
+    camSel.blur();
+  });
+  qSel?.addEventListener('change', () => {
+    scenePrefs.quality = qSel.value || 'medium';
+    sceneViewCtrl?.renderer?.setQuality(scenePrefs.quality);
+    saveScenePrefs();
+    qSel.blur();
+  });
+  gChk?.addEventListener('change', () => {
+    scenePrefs.showGrid = gChk.checked;
+    sceneViewCtrl?.renderer?.setShowGrid(scenePrefs.showGrid);
+    saveScenePrefs();
+  });
+  lChk?.addEventListener('change', () => { scenePrefs.showLandmarks = lChk.checked; saveScenePrefs(); });
+  const syncCrop = () => {
+    scenePrefs.cropRect = {
+      x: clamp(Number(cxIn?.value) || 0, 0, 0.8),
+      y: clamp(Number(cyIn?.value) || 0, 0, 0.8),
+      w: clamp(Number(cwIn?.value) || 1, 0.2, 1),
+      h: clamp(Number(chIn?.value) || 1, 0.2, 1),
+    };
+    saveScenePrefs();
+  };
+  [cxIn, cyIn, cwIn, chIn].forEach((el) => el?.addEventListener('change', syncCrop));
+  cgChk?.addEventListener('change', () => { cropGuideVisible = cgChk.checked; });
+  document.getElementById('btn-draw-hud-zone')?.addEventListener('click', (ev) => {
+    drawingHudZone = true;
+    cropGuideVisible = true;
+    if (cgChk) cgChk.checked = true;
+    showToast('Video üzerinde dışlanacak HUD bölgesini sürükleyip çizin');
+    /** @type {HTMLElement} */ (ev.currentTarget).blur();
+  });
+  document.getElementById('btn-clear-hud-zones')?.addEventListener('click', (ev) => {
+    scenePrefs.hudExclusionZones = [];
+    saveScenePrefs();
+    if (cntEl) cntEl.textContent = '0';
+    showToast('HUD dışlama bölgeleri temizlendi');
+    /** @type {HTMLElement} */ (ev.currentTarget).blur();
+  });
+  window.__neoScenePerf = () => ({
+    viewMode: state.viewMode,
+    fpsSmooth: Number(state.fpsSmooth.toFixed(1)),
+    sceneDrawCalls: sceneViewCtrl?.renderer?.drawCalls ?? 0,
+  });
+})();
+
+setViewMode(state.viewMode);
+syncConnectionUi();
   },
   onRtt(rttMs) {
     state.liveWsMs = rttMs;
@@ -278,7 +520,191 @@ const wsClient = new GcsWsClient({
       syncTrackingButtonUi();
       positionSegmentedSlider(opModeSegment, opModeSlider);
     }
-    syncConnectionUi();
+    async function ensureSceneViewLoaded() {
+  if (sceneViewCtrl || sceneViewLoading || sceneViewDisabled) return;
+  sceneViewLoading = true;
+  try {
+    const mod = await import('./sceneview/index.js');
+    if (!mod.SCENE_VIEW_ENABLED) {
+      sceneViewDisabled = true;
+      if (viewModeSegment) viewModeSegment.hidden = true;
+      if (sceneViewPanel) sceneViewPanel.hidden = true;
+      setViewMode('live');
+      return;
+    }
+    sceneViewCtrl = await mod.createSceneViewController(sceneViewCanvas, {
+      onWarning: (msg) => showToast(msg),
+    });
+    if (sceneViewCtrl) {
+      sceneViewCtrl.renderer.setQuality(scenePrefs.quality);
+      sceneViewCtrl.renderer.camPreset = scenePrefs.camPreset;
+      sceneViewCtrl.renderer.setShowGrid(scenePrefs.showGrid);
+      sceneViewCtrl.renderer.setMode(state.viewMode);
+    }
+  } catch (err) {
+    console.warn('[SceneView] Yüklenemedi:', err);
+  } finally {
+    sceneViewLoading = false;
+  }
+}
+
+function setViewMode(mode) {
+  const prev = state.viewMode;
+  const next = ['live', 'hybrid', 'scene'].includes(mode) ? mode : 'live';
+  state.viewMode = next;
+  scenePrefs.viewMode = next;
+  saveScenePrefs();
+
+  if (viewModeSegment) {
+    viewModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
+      const active = btn.getAttribute('data-view-mode') === next;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    positionSegmentedSlider(viewModeSegment, viewModeSlider);
+  }
+
+  if (sceneViewCanvas) sceneViewCanvas.hidden = next === 'live';
+  if (hybridVideoDimmer) {
+    hybridVideoDimmer.hidden = next !== 'hybrid';
+    hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
+  }
+  if (sceneEstimateBadge) sceneEstimateBadge.hidden = next === 'live';
+  if (sceneClickHint) sceneClickHint.hidden = next !== 'scene';
+
+  if (next === 'scene') {
+    state.mjpegReady = false;
+    state.mjpegImg.removeAttribute('src');
+  } else if (prev === 'scene') {
+    mjpegWarmupUntilMs = performance.now() + 1500;
+    connectLiveWsAndVideo();
+  }
+
+  if (next !== 'live') {
+    ensureSceneViewLoaded();
+  }
+  sceneViewCtrl?.renderer?.setMode(next);
+}
+
+viewModeSegment?.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLElement | null} */ (e.target)?.closest('.seg-btn');
+  const m = btn?.getAttribute('data-view-mode');
+  if (m) {
+    setViewMode(m);
+    btn.blur();
+  }
+});
+
+(() => {
+  const opIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-hybrid-opacity'));
+  const opVal = document.getElementById('val-hybrid-opacity');
+  const hIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-height'));
+  const pIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-pitch'));
+  const fIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-focal'));
+  const kIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-k1'));
+  const sIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-sync'));
+  const camSel = /** @type {HTMLSelectElement | null} */ (document.getElementById('select-scene-cam-preset'));
+  const qSel = /** @type {HTMLSelectElement | null} */ (document.getElementById('select-scene-quality'));
+  const gChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-scene-grid'));
+  const lChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-scene-landmarks'));
+  const cxIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-x'));
+  const cyIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-y'));
+  const cwIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-w'));
+  const chIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-h'));
+  const cgChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-crop-guide'));
+  const cntEl = document.getElementById('hud-zone-count');
+
+  if (opIn) opIn.value = String(scenePrefs.hybridOpacity);
+  if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
+  if (hIn) hIn.value = String(scenePrefs.camHeightM);
+  if (pIn) pIn.value = String(Math.round((scenePrefs.pitchRad * 180) / Math.PI));
+  if (fIn) fIn.value = String(scenePrefs.focalPx);
+  if (kIn) kIn.value = String(scenePrefs.k1);
+  if (sIn) sIn.value = String(scenePrefs.syncOffsetMs);
+  if (camSel) camSel.value = scenePrefs.camPreset;
+  if (qSel) qSel.value = scenePrefs.quality;
+  if (gChk) gChk.checked = Boolean(scenePrefs.showGrid);
+  if (lChk) lChk.checked = Boolean(scenePrefs.showLandmarks);
+  if (cxIn) cxIn.value = String(scenePrefs.cropRect.x);
+  if (cyIn) cyIn.value = String(scenePrefs.cropRect.y);
+  if (cwIn) cwIn.value = String(scenePrefs.cropRect.w);
+  if (chIn) chIn.value = String(scenePrefs.cropRect.h);
+  if (cntEl) cntEl.textContent = String(scenePrefs.hudExclusionZones.length);
+
+  opIn?.addEventListener('input', () => {
+    scenePrefs.hybridOpacity = clamp(Number(opIn.value) || 45, 0, 100);
+    if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
+    if (hybridVideoDimmer && state.viewMode === 'hybrid') {
+      hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
+    }
+    saveScenePrefs();
+  });
+  document.querySelectorAll('.scene-h-preset').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = Number(btn.getAttribute('data-height')) || 3.5;
+      scenePrefs.camHeightM = v;
+      if (hIn) hIn.value = String(v);
+      saveScenePrefs();
+      /** @type {HTMLElement} */ (btn).blur();
+    });
+  });
+  hIn?.addEventListener('change', () => { scenePrefs.camHeightM = clamp(Number(hIn.value) || 3.5, 0.5, 60); saveScenePrefs(); });
+  pIn?.addEventListener('change', () => { scenePrefs.pitchRad = (clamp(Number(pIn.value) || -19, -75, 20) * Math.PI) / 180; saveScenePrefs(); });
+  fIn?.addEventListener('change', () => { scenePrefs.focalPx = clamp(Number(fIn.value) || 816, 240, 2000); saveScenePrefs(); });
+  kIn?.addEventListener('change', () => { scenePrefs.k1 = clamp(Number(kIn.value) || 0, -0.5, 0.5); saveScenePrefs(); });
+  sIn?.addEventListener('change', () => { scenePrefs.syncOffsetMs = clamp(Number(sIn.value) || 0, -500, 500); saveScenePrefs(); });
+  camSel?.addEventListener('change', () => {
+    scenePrefs.camPreset = camSel.value || 'medium';
+    if (sceneViewCtrl) sceneViewCtrl.renderer.camPreset = scenePrefs.camPreset;
+    saveScenePrefs();
+    camSel.blur();
+  });
+  qSel?.addEventListener('change', () => {
+    scenePrefs.quality = qSel.value || 'medium';
+    sceneViewCtrl?.renderer?.setQuality(scenePrefs.quality);
+    saveScenePrefs();
+    qSel.blur();
+  });
+  gChk?.addEventListener('change', () => {
+    scenePrefs.showGrid = gChk.checked;
+    sceneViewCtrl?.renderer?.setShowGrid(scenePrefs.showGrid);
+    saveScenePrefs();
+  });
+  lChk?.addEventListener('change', () => { scenePrefs.showLandmarks = lChk.checked; saveScenePrefs(); });
+  const syncCrop = () => {
+    scenePrefs.cropRect = {
+      x: clamp(Number(cxIn?.value) || 0, 0, 0.8),
+      y: clamp(Number(cyIn?.value) || 0, 0, 0.8),
+      w: clamp(Number(cwIn?.value) || 1, 0.2, 1),
+      h: clamp(Number(chIn?.value) || 1, 0.2, 1),
+    };
+    saveScenePrefs();
+  };
+  [cxIn, cyIn, cwIn, chIn].forEach((el) => el?.addEventListener('change', syncCrop));
+  cgChk?.addEventListener('change', () => { cropGuideVisible = cgChk.checked; });
+  document.getElementById('btn-draw-hud-zone')?.addEventListener('click', (ev) => {
+    drawingHudZone = true;
+    cropGuideVisible = true;
+    if (cgChk) cgChk.checked = true;
+    showToast('Video üzerinde dışlanacak HUD bölgesini sürükleyip çizin');
+    /** @type {HTMLElement} */ (ev.currentTarget).blur();
+  });
+  document.getElementById('btn-clear-hud-zones')?.addEventListener('click', (ev) => {
+    scenePrefs.hudExclusionZones = [];
+    saveScenePrefs();
+    if (cntEl) cntEl.textContent = '0';
+    showToast('HUD dışlama bölgeleri temizlendi');
+    /** @type {HTMLElement} */ (ev.currentTarget).blur();
+  });
+  window.__neoScenePerf = () => ({
+    viewMode: state.viewMode,
+    fpsSmooth: Number(state.fpsSmooth.toFixed(1)),
+    sceneDrawCalls: sceneViewCtrl?.renderer?.drawCalls ?? 0,
+  });
+})();
+
+setViewMode(state.viewMode);
+syncConnectionUi();
     if (state.operatingMode !== 'live_ws') return;
     const fw = snap.frame_w > 0 ? snap.frame_w : VIEWPORT_WIDTH;
     const fh = snap.frame_h > 0 ? snap.frame_h : VIEWPORT_HEIGHT;
@@ -510,6 +936,9 @@ function updateAllSegmentedSliders() {
   }
   positionSegmentedSlider(opModeSegment, opModeSlider);
   positionSegmentedSlider(profileSegment, profileSlider);
+  if (viewModeSegment && viewModeSlider && !viewModeSegment.hidden) {
+    positionSegmentedSlider(viewModeSegment, viewModeSlider);
+  }
   if (!blackboxModal.hidden) {
     positionSegmentedSlider(reportTabSegment, reportTabSlider);
   }
@@ -880,11 +1309,200 @@ opModeSegment.addEventListener('click', async (e) => {
     wsDropBanner.hidden = true;
     connectLiveWsAndVideo();
   }
-  syncConnectionUi();
+  async function ensureSceneViewLoaded() {
+  if (sceneViewCtrl || sceneViewLoading || sceneViewDisabled) return;
+  sceneViewLoading = true;
+  try {
+    const mod = await import('./sceneview/index.js');
+    if (!mod.SCENE_VIEW_ENABLED) {
+      sceneViewDisabled = true;
+      if (viewModeSegment) viewModeSegment.hidden = true;
+      if (sceneViewPanel) sceneViewPanel.hidden = true;
+      setViewMode('live');
+      return;
+    }
+    sceneViewCtrl = await mod.createSceneViewController(sceneViewCanvas, {
+      onWarning: (msg) => showToast(msg),
+    });
+    if (sceneViewCtrl) {
+      sceneViewCtrl.renderer.setQuality(scenePrefs.quality);
+      sceneViewCtrl.renderer.camPreset = scenePrefs.camPreset;
+      sceneViewCtrl.renderer.setShowGrid(scenePrefs.showGrid);
+      sceneViewCtrl.renderer.setMode(state.viewMode);
+    }
+  } catch (err) {
+    console.warn('[SceneView] Yüklenemedi:', err);
+  } finally {
+    sceneViewLoading = false;
+  }
+}
+
+function setViewMode(mode) {
+  const prev = state.viewMode;
+  const next = ['live', 'hybrid', 'scene'].includes(mode) ? mode : 'live';
+  state.viewMode = next;
+  scenePrefs.viewMode = next;
+  saveScenePrefs();
+
+  if (viewModeSegment) {
+    viewModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
+      const active = btn.getAttribute('data-view-mode') === next;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    positionSegmentedSlider(viewModeSegment, viewModeSlider);
+  }
+
+  if (sceneViewCanvas) sceneViewCanvas.hidden = next === 'live';
+  if (hybridVideoDimmer) {
+    hybridVideoDimmer.hidden = next !== 'hybrid';
+    hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
+  }
+  if (sceneEstimateBadge) sceneEstimateBadge.hidden = next === 'live';
+  if (sceneClickHint) sceneClickHint.hidden = next !== 'scene';
+
+  if (next === 'scene') {
+    state.mjpegReady = false;
+    state.mjpegImg.removeAttribute('src');
+  } else if (prev === 'scene') {
+    mjpegWarmupUntilMs = performance.now() + 1500;
+    connectLiveWsAndVideo();
+  }
+
+  if (next !== 'live') {
+    ensureSceneViewLoaded();
+  }
+  sceneViewCtrl?.renderer?.setMode(next);
+}
+
+viewModeSegment?.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLElement | null} */ (e.target)?.closest('.seg-btn');
+  const m = btn?.getAttribute('data-view-mode');
+  if (m) {
+    setViewMode(m);
+    btn.blur();
+  }
+});
+
+(() => {
+  const opIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-hybrid-opacity'));
+  const opVal = document.getElementById('val-hybrid-opacity');
+  const hIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-height'));
+  const pIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-pitch'));
+  const fIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-focal'));
+  const kIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-k1'));
+  const sIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-sync'));
+  const camSel = /** @type {HTMLSelectElement | null} */ (document.getElementById('select-scene-cam-preset'));
+  const qSel = /** @type {HTMLSelectElement | null} */ (document.getElementById('select-scene-quality'));
+  const gChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-scene-grid'));
+  const lChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-scene-landmarks'));
+  const cxIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-x'));
+  const cyIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-y'));
+  const cwIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-w'));
+  const chIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-h'));
+  const cgChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-crop-guide'));
+  const cntEl = document.getElementById('hud-zone-count');
+
+  if (opIn) opIn.value = String(scenePrefs.hybridOpacity);
+  if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
+  if (hIn) hIn.value = String(scenePrefs.camHeightM);
+  if (pIn) pIn.value = String(Math.round((scenePrefs.pitchRad * 180) / Math.PI));
+  if (fIn) fIn.value = String(scenePrefs.focalPx);
+  if (kIn) kIn.value = String(scenePrefs.k1);
+  if (sIn) sIn.value = String(scenePrefs.syncOffsetMs);
+  if (camSel) camSel.value = scenePrefs.camPreset;
+  if (qSel) qSel.value = scenePrefs.quality;
+  if (gChk) gChk.checked = Boolean(scenePrefs.showGrid);
+  if (lChk) lChk.checked = Boolean(scenePrefs.showLandmarks);
+  if (cxIn) cxIn.value = String(scenePrefs.cropRect.x);
+  if (cyIn) cyIn.value = String(scenePrefs.cropRect.y);
+  if (cwIn) cwIn.value = String(scenePrefs.cropRect.w);
+  if (chIn) chIn.value = String(scenePrefs.cropRect.h);
+  if (cntEl) cntEl.textContent = String(scenePrefs.hudExclusionZones.length);
+
+  opIn?.addEventListener('input', () => {
+    scenePrefs.hybridOpacity = clamp(Number(opIn.value) || 45, 0, 100);
+    if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
+    if (hybridVideoDimmer && state.viewMode === 'hybrid') {
+      hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
+    }
+    saveScenePrefs();
+  });
+  document.querySelectorAll('.scene-h-preset').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = Number(btn.getAttribute('data-height')) || 3.5;
+      scenePrefs.camHeightM = v;
+      if (hIn) hIn.value = String(v);
+      saveScenePrefs();
+      /** @type {HTMLElement} */ (btn).blur();
+    });
+  });
+  hIn?.addEventListener('change', () => { scenePrefs.camHeightM = clamp(Number(hIn.value) || 3.5, 0.5, 60); saveScenePrefs(); });
+  pIn?.addEventListener('change', () => { scenePrefs.pitchRad = (clamp(Number(pIn.value) || -19, -75, 20) * Math.PI) / 180; saveScenePrefs(); });
+  fIn?.addEventListener('change', () => { scenePrefs.focalPx = clamp(Number(fIn.value) || 816, 240, 2000); saveScenePrefs(); });
+  kIn?.addEventListener('change', () => { scenePrefs.k1 = clamp(Number(kIn.value) || 0, -0.5, 0.5); saveScenePrefs(); });
+  sIn?.addEventListener('change', () => { scenePrefs.syncOffsetMs = clamp(Number(sIn.value) || 0, -500, 500); saveScenePrefs(); });
+  camSel?.addEventListener('change', () => {
+    scenePrefs.camPreset = camSel.value || 'medium';
+    if (sceneViewCtrl) sceneViewCtrl.renderer.camPreset = scenePrefs.camPreset;
+    saveScenePrefs();
+    camSel.blur();
+  });
+  qSel?.addEventListener('change', () => {
+    scenePrefs.quality = qSel.value || 'medium';
+    sceneViewCtrl?.renderer?.setQuality(scenePrefs.quality);
+    saveScenePrefs();
+    qSel.blur();
+  });
+  gChk?.addEventListener('change', () => {
+    scenePrefs.showGrid = gChk.checked;
+    sceneViewCtrl?.renderer?.setShowGrid(scenePrefs.showGrid);
+    saveScenePrefs();
+  });
+  lChk?.addEventListener('change', () => { scenePrefs.showLandmarks = lChk.checked; saveScenePrefs(); });
+  const syncCrop = () => {
+    scenePrefs.cropRect = {
+      x: clamp(Number(cxIn?.value) || 0, 0, 0.8),
+      y: clamp(Number(cyIn?.value) || 0, 0, 0.8),
+      w: clamp(Number(cwIn?.value) || 1, 0.2, 1),
+      h: clamp(Number(chIn?.value) || 1, 0.2, 1),
+    };
+    saveScenePrefs();
+  };
+  [cxIn, cyIn, cwIn, chIn].forEach((el) => el?.addEventListener('change', syncCrop));
+  cgChk?.addEventListener('change', () => { cropGuideVisible = cgChk.checked; });
+  document.getElementById('btn-draw-hud-zone')?.addEventListener('click', (ev) => {
+    drawingHudZone = true;
+    cropGuideVisible = true;
+    if (cgChk) cgChk.checked = true;
+    showToast('Video üzerinde dışlanacak HUD bölgesini sürükleyip çizin');
+    /** @type {HTMLElement} */ (ev.currentTarget).blur();
+  });
+  document.getElementById('btn-clear-hud-zones')?.addEventListener('click', (ev) => {
+    scenePrefs.hudExclusionZones = [];
+    saveScenePrefs();
+    if (cntEl) cntEl.textContent = '0';
+    showToast('HUD dışlama bölgeleri temizlendi');
+    /** @type {HTMLElement} */ (ev.currentTarget).blur();
+  });
+  window.__neoScenePerf = () => ({
+    viewMode: state.viewMode,
+    fpsSmooth: Number(state.fpsSmooth.toFixed(1)),
+    sceneDrawCalls: sceneViewCtrl?.renderer?.drawCalls ?? 0,
+  });
+})();
+
+setViewMode(state.viewMode);
+syncConnectionUi();
   if (settingsPanel.open) loadSettingsSchema();
 });
 
 function connectLiveWsAndVideo() {
+  if (state.viewMode === 'scene') {
+    state.mjpegReady = false;
+    state.mjpegImg.removeAttribute('src');
+    return;
+  }
   const mjpegUrl = '/video';
   if (mjpegUrl) {
     state.mjpegReady = false;
@@ -1292,6 +1910,24 @@ const dragCtx = {
 canvas.addEventListener('pointerdown', (e) => {
   const { x, y } = clientToLogical(canvas, e.clientX, e.clientY, state.inspectorOpen);
 
+  if (state.viewMode === 'scene') {
+    sceneClickHint.hidden = false;
+    showToast('Kalibrasyon ve hedef seçimi için Canlı veya Hibrit moda geçin (V)');
+    return;
+  }
+
+  if (drawingHudZone) {
+    const crop = scenePrefs.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+    const nx = clamp((x / VIEWPORT_WIDTH - crop.x) / Math.max(0.05, crop.w), 0, 1);
+    const ny = clamp((y / VIEWPORT_HEIGHT - crop.y) / Math.max(0.05, crop.h), 0, 1);
+    dragCtx.type = 'hud_zone';
+    dragCtx.startX = nx;
+    dragCtx.startY = ny;
+    hudZoneDraft = { x: crop.x + nx * crop.w, y: crop.y + ny * crop.h, w: 0, h: 0 };
+    canvas.setPointerCapture(e.pointerId);
+    return;
+  }
+
   if (state.calibrationPickMode) {
     const side = state.calibrationPickMode;
     const lx = Math.round(clamp(x, 40, VIEWPORT_WIDTH - 40));
@@ -1423,6 +2059,18 @@ canvas.addEventListener('pointermove', (e) => {
     dragCtx.moved = true;
   }
 
+  if (dragCtx.type === 'hud_zone') {
+    const crop = scenePrefs.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+    const nx = clamp((x / VIEWPORT_WIDTH - crop.x) / Math.max(0.05, crop.w), 0, 1);
+    const ny = clamp((y / VIEWPORT_HEIGHT - crop.y) / Math.max(0.05, crop.h), 0, 1);
+    const zx = Math.min(dragCtx.startX, nx);
+    const zy = Math.min(dragCtx.startY, ny);
+    const zw = Math.abs(nx - dragCtx.startX);
+    const zh = Math.abs(ny - dragCtx.startY);
+    hudZoneDraft = { x: crop.x + zx * crop.w, y: crop.y + zy * crop.h, w: zw * crop.w, h: zh * crop.h };
+    return;
+  }
+
   if (dragCtx.type === 'target') {
     state.targetDragging = true;
     state.simState.targetX = clamp(x, 60, VIEWPORT_WIDTH - 60);
@@ -1450,6 +2098,26 @@ canvas.addEventListener('pointermove', (e) => {
 
 function handleCanvasPointerUp(e) {
   if (!dragCtx.type) return;
+  if (dragCtx.type === 'hud_zone') {
+    const crop = scenePrefs.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+    if (hudZoneDraft && hudZoneDraft.w > 0.02 && hudZoneDraft.h > 0.02) {
+      scenePrefs.hudExclusionZones.push({
+        x: clamp((hudZoneDraft.x - crop.x) / Math.max(0.05, crop.w), 0, 1),
+        y: clamp((hudZoneDraft.y - crop.y) / Math.max(0.05, crop.h), 0, 1),
+        w: clamp(hudZoneDraft.w / Math.max(0.05, crop.w), 0.01, 1),
+        h: clamp(hudZoneDraft.h / Math.max(0.05, crop.h), 0.01, 1),
+      });
+      saveScenePrefs();
+      const cntEl = document.getElementById('hud-zone-count');
+      if (cntEl) cntEl.textContent = String(scenePrefs.hudExclusionZones.length);
+      showToast('HUD dışlama bölgesi eklendi');
+    }
+    hudZoneDraft = null;
+    drawingHudZone = false;
+    dragCtx.type = null;
+    try { canvas.releasePointerCapture(e.pointerId); } catch {}
+    return;
+  }
   if (dragCtx.type === 'target') {
     if (!dragCtx.moved) {
       state.simState.trackState = 'LOCKED';
@@ -1542,16 +2210,26 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Global Flight Controls (Ignore only when typing in text inputs)
+  // Global Flight Controls (Ignore only when typing in text/number/select inputs)
   const tag = /** @type {HTMLElement | null} */ (e.target)?.tagName;
   const isTextInput = tag === 'INPUT' && /** @type {HTMLInputElement} */ (e.target).type !== 'range';
-  if (isTextInput || tag === 'TEXTAREA') {
+  if (isTextInput || tag === 'TEXTAREA' || tag === 'SELECT' || /** @type {HTMLElement | null} */ (e.target)?.isContentEditable) {
     return;
   }
 
   if (e.key === 'Escape') {
     e.preventDefault();
     handleEmergencyStop();
+    return;
+  }
+
+  if ((e.key === 'v' || e.key === 'V') && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (!sceneViewDisabled) {
+      e.preventDefault();
+      const order = ['live', 'hybrid', 'scene'];
+      const next = order[(order.indexOf(state.viewMode) + 1) % order.length];
+      setViewMode(next);
+    }
     return;
   }
 
@@ -2206,6 +2884,12 @@ function loop(now) {
 
   renderHudCanvas(canvas, ctx, {
     operatingMode: state.operatingMode,
+    viewMode: state.viewMode,
+    hideBoxesInHud: state.viewMode === 'scene',
+    suppressWaitingBackdrop: state.viewMode === 'scene' || (now < mjpegWarmupUntilMs),
+    cropGuideVisible,
+    sceneCamera: scenePrefs,
+    hudZoneDraft,
     inspectorOpen: state.inspectorOpen,
     simState: state.simState,
     sim3dCanvas: simulator3d?.available ? simulator3d.canvas : null,
@@ -2232,6 +2916,25 @@ function loop(now) {
     calibration: state.calibration,
     calibrationPickMode: state.calibrationPickMode,
   });
+
+  if (sceneViewCtrl && state.viewMode !== 'live' && !document.hidden) {
+    const fw = isSim ? VIEWPORT_WIDTH : (state.liveFrameW || VIEWPORT_WIDTH);
+    const fh = isSim ? VIEWPORT_HEIGHT : (state.liveFrameH || VIEWPORT_HEIGHT);
+    const dets = isSim
+      ? (state.simDetectorMode !== '3d_only' && state.simYoloActive && Array.isArray(state.simYoloDetections)
+          ? state.simYoloDetections
+          : (state.simState.targets || []).filter((t) => t.bbox && !t.occluded).map((t) => ({ track_id: t.id === 'person_1' ? 1 : t.id === 'person_2' ? 2 : 3, className: t.className, bbox: [t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2] })))
+      : (state.liveDetections || []).map((d) => ({ track_id: d.track_id, label: d.label, conf: d.conf, bbox: [d.box.x1 * (fw / VIEWPORT_WIDTH), d.box.y1 * (fh / VIEWPORT_HEIGHT), d.box.x2 * (fw / VIEWPORT_WIDTH), d.box.y2 * (fh / VIEWPORT_HEIGHT)] }));
+    sceneViewCtrl.updateAndRender(dets, fw, fh, scenePrefs, {
+      nowMs: now,
+      dtSec,
+      lockedTrackId: isSim ? null : state.liveLockedId,
+      landmarks: WORLD_LANDMARKS,
+      dronePos: state.simState.dronePos,
+      droneYawRad: state.simState.droneYawRad,
+      showLandmarks: isSim && scenePrefs.showLandmarks,
+    });
+  }
 
   // Update DOM tabular HUD metrics at ~20 Hz to eliminate layout thrashing
   if (now - lastHudDomSyncTs >= 50) {
@@ -2318,6 +3021,7 @@ window.addEventListener('resize', () => {
     setInspectorOpen(!isMobileNow);
   }
   updateAllSegmentedSliders();
+  sceneViewCtrl?.renderer?.resize();
 });
 let tabHoverSent = false;
 function triggerTabCloseHover() {
@@ -2342,6 +3046,190 @@ window.addEventListener('pageshow', () => {
   tabHoverSent = false;
 });
 
+async function ensureSceneViewLoaded() {
+  if (sceneViewCtrl || sceneViewLoading || sceneViewDisabled) return;
+  sceneViewLoading = true;
+  try {
+    const mod = await import('./sceneview/index.js');
+    if (!mod.SCENE_VIEW_ENABLED) {
+      sceneViewDisabled = true;
+      if (viewModeSegment) viewModeSegment.hidden = true;
+      if (sceneViewPanel) sceneViewPanel.hidden = true;
+      setViewMode('live');
+      return;
+    }
+    sceneViewCtrl = await mod.createSceneViewController(sceneViewCanvas, {
+      onWarning: (msg) => showToast(msg),
+    });
+    if (sceneViewCtrl) {
+      sceneViewCtrl.renderer.setQuality(scenePrefs.quality);
+      sceneViewCtrl.renderer.camPreset = scenePrefs.camPreset;
+      sceneViewCtrl.renderer.setShowGrid(scenePrefs.showGrid);
+      sceneViewCtrl.renderer.setMode(state.viewMode);
+    }
+  } catch (err) {
+    console.warn('[SceneView] Yüklenemedi:', err);
+  } finally {
+    sceneViewLoading = false;
+  }
+}
+
+function setViewMode(mode) {
+  const prev = state.viewMode;
+  const next = ['live', 'hybrid', 'scene'].includes(mode) ? mode : 'live';
+  state.viewMode = next;
+  scenePrefs.viewMode = next;
+  saveScenePrefs();
+
+  if (viewModeSegment) {
+    viewModeSegment.querySelectorAll('.seg-btn').forEach((btn) => {
+      const active = btn.getAttribute('data-view-mode') === next;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    positionSegmentedSlider(viewModeSegment, viewModeSlider);
+  }
+
+  if (sceneViewCanvas) sceneViewCanvas.hidden = next === 'live';
+  if (hybridVideoDimmer) {
+    hybridVideoDimmer.hidden = next !== 'hybrid';
+    hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
+  }
+  if (sceneEstimateBadge) sceneEstimateBadge.hidden = next === 'live';
+  if (sceneClickHint) sceneClickHint.hidden = next !== 'scene';
+
+  if (next === 'scene') {
+    state.mjpegReady = false;
+    state.mjpegImg.removeAttribute('src');
+  } else if (prev === 'scene') {
+    mjpegWarmupUntilMs = performance.now() + 1500;
+    connectLiveWsAndVideo();
+  }
+
+  if (next !== 'live') {
+    ensureSceneViewLoaded();
+  }
+  sceneViewCtrl?.renderer?.setMode(next);
+}
+
+viewModeSegment?.addEventListener('click', (e) => {
+  const btn = /** @type {HTMLElement | null} */ (e.target)?.closest('.seg-btn');
+  const m = btn?.getAttribute('data-view-mode');
+  if (m) {
+    setViewMode(m);
+    btn.blur();
+  }
+});
+
+(() => {
+  const opIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-hybrid-opacity'));
+  const opVal = document.getElementById('val-hybrid-opacity');
+  const hIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-height'));
+  const pIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-pitch'));
+  const fIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-focal'));
+  const kIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-k1'));
+  const sIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-scene-sync'));
+  const camSel = /** @type {HTMLSelectElement | null} */ (document.getElementById('select-scene-cam-preset'));
+  const qSel = /** @type {HTMLSelectElement | null} */ (document.getElementById('select-scene-quality'));
+  const gChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-scene-grid'));
+  const lChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-scene-landmarks'));
+  const cxIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-x'));
+  const cyIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-y'));
+  const cwIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-w'));
+  const chIn = /** @type {HTMLInputElement | null} */ (document.getElementById('input-crop-h'));
+  const cgChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-crop-guide'));
+  const cntEl = document.getElementById('hud-zone-count');
+
+  if (opIn) opIn.value = String(scenePrefs.hybridOpacity);
+  if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
+  if (hIn) hIn.value = String(scenePrefs.camHeightM);
+  if (pIn) pIn.value = String(Math.round((scenePrefs.pitchRad * 180) / Math.PI));
+  if (fIn) fIn.value = String(scenePrefs.focalPx);
+  if (kIn) kIn.value = String(scenePrefs.k1);
+  if (sIn) sIn.value = String(scenePrefs.syncOffsetMs);
+  if (camSel) camSel.value = scenePrefs.camPreset;
+  if (qSel) qSel.value = scenePrefs.quality;
+  if (gChk) gChk.checked = Boolean(scenePrefs.showGrid);
+  if (lChk) lChk.checked = Boolean(scenePrefs.showLandmarks);
+  if (cxIn) cxIn.value = String(scenePrefs.cropRect.x);
+  if (cyIn) cyIn.value = String(scenePrefs.cropRect.y);
+  if (cwIn) cwIn.value = String(scenePrefs.cropRect.w);
+  if (chIn) chIn.value = String(scenePrefs.cropRect.h);
+  if (cntEl) cntEl.textContent = String(scenePrefs.hudExclusionZones.length);
+
+  opIn?.addEventListener('input', () => {
+    scenePrefs.hybridOpacity = clamp(Number(opIn.value) || 45, 0, 100);
+    if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
+    if (hybridVideoDimmer && state.viewMode === 'hybrid') {
+      hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
+    }
+    saveScenePrefs();
+  });
+  document.querySelectorAll('.scene-h-preset').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = Number(btn.getAttribute('data-height')) || 3.5;
+      scenePrefs.camHeightM = v;
+      if (hIn) hIn.value = String(v);
+      saveScenePrefs();
+      /** @type {HTMLElement} */ (btn).blur();
+    });
+  });
+  hIn?.addEventListener('change', () => { scenePrefs.camHeightM = clamp(Number(hIn.value) || 3.5, 0.5, 60); saveScenePrefs(); });
+  pIn?.addEventListener('change', () => { scenePrefs.pitchRad = (clamp(Number(pIn.value) || -19, -75, 20) * Math.PI) / 180; saveScenePrefs(); });
+  fIn?.addEventListener('change', () => { scenePrefs.focalPx = clamp(Number(fIn.value) || 816, 240, 2000); saveScenePrefs(); });
+  kIn?.addEventListener('change', () => { scenePrefs.k1 = clamp(Number(kIn.value) || 0, -0.5, 0.5); saveScenePrefs(); });
+  sIn?.addEventListener('change', () => { scenePrefs.syncOffsetMs = clamp(Number(sIn.value) || 0, -500, 500); saveScenePrefs(); });
+  camSel?.addEventListener('change', () => {
+    scenePrefs.camPreset = camSel.value || 'medium';
+    if (sceneViewCtrl) sceneViewCtrl.renderer.camPreset = scenePrefs.camPreset;
+    saveScenePrefs();
+    camSel.blur();
+  });
+  qSel?.addEventListener('change', () => {
+    scenePrefs.quality = qSel.value || 'medium';
+    sceneViewCtrl?.renderer?.setQuality(scenePrefs.quality);
+    saveScenePrefs();
+    qSel.blur();
+  });
+  gChk?.addEventListener('change', () => {
+    scenePrefs.showGrid = gChk.checked;
+    sceneViewCtrl?.renderer?.setShowGrid(scenePrefs.showGrid);
+    saveScenePrefs();
+  });
+  lChk?.addEventListener('change', () => { scenePrefs.showLandmarks = lChk.checked; saveScenePrefs(); });
+  const syncCrop = () => {
+    scenePrefs.cropRect = {
+      x: clamp(Number(cxIn?.value) || 0, 0, 0.8),
+      y: clamp(Number(cyIn?.value) || 0, 0, 0.8),
+      w: clamp(Number(cwIn?.value) || 1, 0.2, 1),
+      h: clamp(Number(chIn?.value) || 1, 0.2, 1),
+    };
+    saveScenePrefs();
+  };
+  [cxIn, cyIn, cwIn, chIn].forEach((el) => el?.addEventListener('change', syncCrop));
+  cgChk?.addEventListener('change', () => { cropGuideVisible = cgChk.checked; });
+  document.getElementById('btn-draw-hud-zone')?.addEventListener('click', (ev) => {
+    drawingHudZone = true;
+    cropGuideVisible = true;
+    if (cgChk) cgChk.checked = true;
+    showToast('Video üzerinde dışlanacak HUD bölgesini sürükleyip çizin');
+    /** @type {HTMLElement} */ (ev.currentTarget).blur();
+  });
+  document.getElementById('btn-clear-hud-zones')?.addEventListener('click', (ev) => {
+    scenePrefs.hudExclusionZones = [];
+    saveScenePrefs();
+    if (cntEl) cntEl.textContent = '0';
+    showToast('HUD dışlama bölgeleri temizlendi');
+    /** @type {HTMLElement} */ (ev.currentTarget).blur();
+  });
+  window.__neoScenePerf = () => ({
+    viewMode: state.viewMode,
+    fpsSmooth: Number(state.fpsSmooth.toFixed(1)),
+    sceneDrawCalls: sceneViewCtrl?.renderer?.drawCalls ?? 0,
+  });
+})();
+
+setViewMode(state.viewMode);
 syncConnectionUi();
 syncTrackingButtonUi();
 connectLiveWsAndVideo();

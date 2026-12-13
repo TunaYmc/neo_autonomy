@@ -27,6 +27,10 @@
 
       <!-- Hidden MJPEG stream source image (same-origin /video) -->
       <img id="mjpeg-stream-img" alt="" hidden />
+      <div id="hybrid-video-dimmer" class="hybrid-video-dimmer" hidden aria-hidden="true"></div>
+      <canvas id="scene-view-canvas" class="scene-view-canvas" hidden aria-hidden="true"></canvas>
+      <div id="scene-estimate-badge" class="scene-estimate-badge" hidden>Tahmini görünüm</div>
+      <div id="scene-click-hint" class="scene-click-hint" hidden>Kalibrasyon ve hedef seçimi için Canlı veya Hibrit moda geçin (V)</div>
 
       <!-- Top Floating Liquid Glass Status Bar -->
       <header class="top-floating-bar liquid-glass" id="top-floating-bar">
@@ -87,6 +91,12 @@
             <button type="button" class="seg-btn" data-mode="Manual" aria-pressed="false">
               Manual
             </button>
+          </div>
+          <div class="segmented-control" id="view-mode-segment" role="group" aria-label="Görünüm Modu (V)">
+            <div class="segmented-slider" id="view-mode-slider" aria-hidden="true"></div>
+            <button type="button" class="seg-btn is-active" data-view-mode="live" aria-pressed="true">Canlı</button>
+            <button type="button" class="seg-btn" data-view-mode="hybrid" aria-pressed="false">Hibrit</button>
+            <button type="button" class="seg-btn" data-view-mode="scene" aria-pressed="false">Sahne</button>
           </div>
         </div>
 
@@ -521,6 +531,45 @@
               </button>
             </div>
           </section>
+
+          <!-- Sahne Görünümü (3B) Tercihleri (localStorage) -->
+          <details class="glass-card settings-panel" id="scene-view-panel">
+            <summary class="settings-summary"><span><strong>Sahne Görünümü (3B)</strong><small>Kırpma, kamera, HUD maskesi ve kalite (V)</small></span><span class="settings-chevron">⌄</span></summary>
+            <div class="settings-content scene-settings-grid">
+              <label class="scene-field"><span>Video Opaklığı (Hibrit): <strong id="val-hybrid-opacity">45%</strong></span><input type="range" id="input-hybrid-opacity" min="0" max="100" value="45" /></label>
+              <div class="scene-field">
+                <span>Kamera Yüksekliği (m)</span>
+                <div class="btn-row-3">
+                  <button type="button" class="secondary-btn scene-h-preset" data-height="2">2 m</button>
+                  <button type="button" class="secondary-btn scene-h-preset" data-height="4">4 m</button>
+                  <button type="button" class="secondary-btn scene-h-preset" data-height="8">8 m</button>
+                </div>
+                <input type="number" id="input-scene-height" min="0.5" max="60" step="0.5" value="3.5" class="dock-select" />
+              </div>
+              <label class="scene-field"><span>Kamera Eğimi (°)</span><input type="number" id="input-scene-pitch" min="-75" max="20" step="1" value="-19" class="dock-select" /></label>
+              <label class="scene-field"><span>Odak (px)</span><input type="number" id="input-scene-focal" min="240" max="2000" step="10" value="816" class="dock-select" /></label>
+              <label class="scene-field"><span>Radyal Düzeltme (k1)</span><input type="number" id="input-scene-k1" min="-0.5" max="0.5" step="0.02" value="0" class="dock-select" /></label>
+              <label class="scene-field"><span>Senkron Ofseti (ms)</span><input type="number" id="input-scene-sync" min="-500" max="500" step="10" value="0" class="dock-select" /></label>
+              <label class="scene-field"><span>Sahne Kamerası</span><select id="select-scene-cam-preset" class="dock-select"><option value="near">Yakın</option><option value="medium" selected>Orta</option><option value="far">Uzak</option></select></label>
+              <label class="scene-field"><span>Sahne Kalitesi</span><select id="select-scene-quality" class="dock-select"><option value="low">Düşük (30 FPS)</option><option value="medium" selected>Orta</option><option value="high">Yüksek</option></select></label>
+              <label class="scene-check"><input type="checkbox" id="chk-scene-grid" checked /><span>Zemin ızgarası &amp; ufuk (dekor)</span></label>
+              <label class="scene-check"><input type="checkbox" id="chk-scene-landmarks" /><span>Simülasyon dünya verisi (yalnızca simülasyon)</span></label>
+              <div class="scene-field">
+                <span>Kırpma Dikdörtgeni (0..1)</span>
+                <div class="btn-row-4">
+                  <input type="number" id="input-crop-x" min="0" max="0.8" step="0.02" value="0" class="dock-select" title="Kırpma X" />
+                  <input type="number" id="input-crop-y" min="0" max="0.8" step="0.02" value="0" class="dock-select" title="Kırpma Y" />
+                  <input type="number" id="input-crop-w" min="0.2" max="1" step="0.02" value="1" class="dock-select" title="Kırpma W" />
+                  <input type="number" id="input-crop-h" min="0.2" max="1" step="0.02" value="1" class="dock-select" title="Kırpma H" />
+                </div>
+                <label class="scene-check"><input type="checkbox" id="chk-crop-guide" /><span>Video üzerinde kırpma &amp; maske kılavuzu</span></label>
+              </div>
+              <div class="btn-row-2">
+                <button type="button" class="secondary-btn" id="btn-draw-hud-zone">HUD Maskesi Çiz</button>
+                <button type="button" class="secondary-btn" id="btn-clear-hud-zones">Maskeleri Temizle (<span id="hud-zone-count">0</span>)</button>
+              </div>
+            </div>
+          </details>
 
           <!-- Advanced Settings (Bottom for beginner safety) -->
           <details class="glass-card settings-panel" id="settings-panel">

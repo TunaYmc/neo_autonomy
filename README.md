@@ -93,6 +93,25 @@ Simülatörde FOLLOW/CIRCLE için sentetik hedef ölçümleri, canlı sistemde k
 
 ---
 
+## Sahne Görünümü (`Canlı | Hibrit | Sahne`)
+
+Tarayıcıda çalışan, kontrol/uçuş mantığına dokunmayan üç boyutlu düşük poligonlu görüntüleme katmanıdır.
+
+- **Modlar & `V` Kısayolu:** Üst çubuktaki **Canlı | Hibrit | Sahne** seçicisi veya `V` tuşu (metin/sayı/seçim kutusuna yazarken ve `Ctrl`/`Alt`/`Meta` ile tetiklenmez) modlar arasında geçiş yapar:
+  - **Canlı:** Mevcut kamera + 2B HUD görünümüdür; 3B Sahne render döngüsü (`rAF`) tamamen durur.
+  - **Hibrit:** Gerçek kamera perspektifiyle hizalanmış 3B modelleri karartılmış video üzerine bindirir (**Video Opaklığı** `0–100%` ile ayarlanır).
+  - **Sahne:** Koyu zemin, ufuk sisi, beyaz dron modeli ve sanal takip kamerası (**Yakın / Orta / Uzak**) gösterir; MJPEG akışı kapatılarak sunucu kodlama yükü düşürülür.
+- **Kamera, Kırpma & HUD Dışlama Bölgeleri:**
+  - Sağ paneldeki **Sahne Görünümü (3B)** bölümünden **Kamera Yüksekliği** (`2 m / 4 m / 8 m` ön ayarları veya serbest giriş), **Kamera Eğimi**, **Odak (px)**, opsiyonel **Radyal Düzeltme (`k1`)**, **Senkron Ofseti (ms)**, **Kalite (`Düşük / Orta / Yüksek`)** ve **Zemin Izgarası** ayarlanabilir; tüm kozmetik tercihler tarayıcı `localStorage` içinde saklanır.
+  - **Kırpma Dikdörtgeni (`0..1`):** Telefon ekranındaki siyah bantları/arayüzü dışlamak için projeksiyon alanı kırpılabilir ve video üzerinde kılavuzla önizlenebilir.
+  - **HUD Maskesi Çiz:** DJI Fly simge/butonlarının üzerine düşen yanlış tespitleri yalnızca Sahne Görünümünde gizler (takip/kontrol hattını etkilemez).
+  - **Hedef Seçimi & Kalibrasyon:** `Sahne` modunda tıklama devre dışıdır; hedef seçmek veya kalibrasyon yapmak için `V` ile `Canlı` veya `Hibrit` moda geçin.
+- **Model Değiştirme (`manifest.json`):** `web/assets/sceneview/manifest.json` düzenlenerek sınıflar GLB veya ilkel şekillere yönlendirilebilir; yüklenemeyen modeller otomatik ilkel şekle düşer.
+- **Çevre Algısı Altyapısı (Çıkarılabilir):** `engine/scene_context/` ve `web/js/sceneview/sceneContext.js` yalnızca opsiyonel sağlayıcı arayüzüdür (`NullProvider`); klasör/dosya silinse bile uygulama ve testler çalışmaya devam eder.
+- **Bilinen Sınırlar:** Konum tahmini yaklaşıktır (`Tahmini görünüm`); dron yüksekliği ve eğimi telemetriyle bilinmediği için mesafeler kayabilir, yön (heading) zemin hızından tahmin edilir, DJI Neo `117.6°` geniş açısı kenarlarda radyal bozulma yaratabilir ve tespitler MJPEG görüntüsüne göre kısa gecikme gösterebilir.
+
+---
+
 ## Testleri Çalıştırma
 
 ```bash

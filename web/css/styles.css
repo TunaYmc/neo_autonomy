@@ -1498,3 +1498,94 @@ input[type="range"].apple-slider::-webkit-slider-thumb:hover {
 .dock-select:focus-visible {
   border-color: rgba(10, 132, 255, 0.65);
 }
+
+/* Sahne Görünümü Layering & Safety z-index Guarantees */
+#drone-hud-canvas {
+  position: relative;
+  z-index: 0;
+}
+
+.hybrid-video-dimmer {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.scene-view-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.scene-estimate-badge,
+.scene-click-hint {
+  position: absolute;
+  left: 16px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(245, 245, 247, 0.9);
+  background: rgba(20, 22, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+  z-index: 18;
+}
+
+.scene-estimate-badge {
+  top: 74px;
+}
+
+.scene-click-hint {
+  top: 108px;
+  color: #FFD60A;
+}
+
+.top-floating-bar,
+.floating-banner,
+.bottom-floating-dock,
+.inspector-drawer,
+.modal-backdrop {
+  z-index: 24;
+}
+
+.scene-settings-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.scene-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: rgba(235, 235, 245, 0.82);
+}
+
+.scene-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: rgba(235, 235, 245, 0.86);
+  cursor: pointer;
+}
+
+.btn-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.btn-row-4 {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}

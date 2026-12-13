@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "classes": {
+    "person": {
+      "source": "glb:/static/assets/models/person.glb",
+      "scale": 1.0,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#9AA0AA",
+      "priorHeightM": 1.72,
+      "priorWidthM": 0.55
+    },
+    "car": {
+      "source": "glb:/static/assets/models/car.glb",
+      "scale": 1.0,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#8E949E",
+      "priorHeightM": 1.52,
+      "priorWidthM": 1.85
+    },
+    "bus": {
+      "source": "glb:/static/assets/models/car.glb",
+      "scale": 1.65,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#848B96",
+      "priorHeightM": 2.95,
+      "priorWidthM": 2.50
+    },
+    "truck": {
+      "source": "glb:/static/assets/models/car.glb",
+      "scale": 1.45,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#878D97",
+      "priorHeightM": 2.60,
+      "priorWidthM": 2.35
+    },
+    "bicycle": {
+      "source": "primitive:bicycle",
+      "scale": 1.0,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#969CA6",
+      "priorHeightM": 1.10,
+      "priorWidthM": 0.65
+    },
+    "motorcycle": {
+      "source": "primitive:motorcycle",
+      "scale": 1.0,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#9298A2",
+      "priorHeightM": 1.18,
+      "priorWidthM": 0.80
+    },
+    "boat": {
+      "source": "primitive:boat",
+      "scale": 1.0,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#8C939E",
+      "priorHeightM": 1.35,
+      "priorWidthM": 2.10
+    },
+    "chair": {
+      "source": "primitive:chair",
+      "scale": 1.0,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#9096A0",
+      "priorHeightM": 0.90,
+      "priorWidthM": 0.60
+    },
+    "default": {
+      "source": "primitive:box",
+      "scale": 1.0,
+      "yawOffset": 0.0,
+      "yOffset": 0.0,
+      "color": "#8A909A",
+      "priorHeightM": 1.40,
+      "priorWidthM": 1.00
+    }
+  }
+}

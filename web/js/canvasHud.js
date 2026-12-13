@@ -69,7 +69,7 @@ export function renderHudCanvas(canvas, ctx, frameState) {
       ctx.fillStyle = '#05070B';
       ctx.fillRect(0, 0, cssW, cssH);
       ctx.drawImage(activeImg, offsetX, offsetY, VIEWPORT_WIDTH * scale, VIEWPORT_HEIGHT * scale);
-    } else {
+    } else if (!frameState.suppressWaitingBackdrop) {
       const stageCenterX = offsetX + (VIEWPORT_WIDTH * scale) / 2;
       const stageCenterY = offsetY + (VIEWPORT_HEIGHT * scale) * 0.42;
       drawLiveWaitingBackdrop(ctx, cssW, cssH, stageCenterX, stageCenterY);
@@ -107,7 +107,7 @@ export function renderHudCanvas(canvas, ctx, frameState) {
 
   const tState = frameState.trackState;
 
-  if (frameState.operatingMode === 'simulator') {
+  if (!frameState.hideBoxesInHud && frameState.operatingMode === 'simulator') {
     if (frameState.simYoloActive && Array.isArray(frameState.simYoloDetections)) {
       for (const det of frameState.simYoloDetections) {
         const isLocked =
@@ -139,7 +139,7 @@ export function renderHudCanvas(canvas, ctx, frameState) {
     }
   }
 
-  if (frameState.operatingMode === 'live_ws' && Array.isArray(frameState.liveDetections)) {
+  if (!frameState.hideBoxesInHud && frameState.operatingMode === 'live_ws' && Array.isArray(frameState.liveDetections)) {
     for (const det of frameState.liveDetections) {
       if (det.track_id === frameState.liveLockedId) continue;
       drawFocusBrackets(
@@ -159,7 +159,7 @@ export function renderHudCanvas(canvas, ctx, frameState) {
     }
   }
 
-  if (tState === 'IDLE' && rawBox) {
+  if (!frameState.hideBoxesInHud && tState === 'IDLE' && rawBox) {
     drawFocusBrackets(
       ctx,
       rawBox,
@@ -167,7 +167,7 @@ export function renderHudCanvas(canvas, ctx, frameState) {
       `${rawBox.label || 'İnsan'} ${(rawBox.conf ?? 0.92).toFixed(2)} · Kilitle`,
       true,
     );
-  } else if (tState === 'LOCKED' && (emaBox || rawBox)) {
+  } else if (!frameState.hideBoxesInHud && tState === 'LOCKED' && (emaBox || rawBox)) {
     const box = emaBox || rawBox;
     const conf = (box.conf ?? 0.92).toFixed(2);
     const hsv = Number.isFinite(box.hsvScore) ? ` · HSV ${box.hsvScore.toFixed(2)}` : '';
@@ -179,14 +179,41 @@ export function renderHudCanvas(canvas, ctx, frameState) {
       false,
     );
     drawErrorVector(ctx, box, frameState.errX, frameState.errDist, '#30D158');
-  } else if (tState === 'KALMAN_COAST' && kalmanBox) {
+  } else if (!frameState.hideBoxesInHud && tState === 'KALMAN_COAST' && kalmanBox) {
     drawFocusBrackets(ctx, kalmanBox, '#FFD60A', 'KALMAN TAHMİNİ', true);
     drawErrorVector(ctx, kalmanBox, frameState.errX, frameState.errDist, '#FFD60A');
     if (frameState.operatingMode === 'simulator') {
       drawVelocityArrow(ctx, kalmanBox, frameState.simState.kalmanVx, frameState.simState.kalmanVy);
     }
-  } else if (tState === 'LOST') {
+  } else if (!frameState.hideBoxesInHud && tState === 'LOST') {
     drawLostBanner(ctx);
+  }
+
+  if (frameState.cropGuideVisible && frameState.sceneCamera) {
+    const c = frameState.sceneCamera.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+    ctx.save();
+    ctx.strokeStyle = '#64D2FF';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(c.x * VIEWPORT_WIDTH, c.y * VIEWPORT_HEIGHT, c.w * VIEWPORT_WIDTH, c.h * VIEWPORT_HEIGHT);
+    const zones = frameState.sceneCamera.hudExclusionZones || [];
+    ctx.fillStyle = 'rgba(255, 69, 58, 0.25)';
+    ctx.strokeStyle = '#FF453A';
+    ctx.setLineDash([]);
+    for (const z of zones) {
+      const zx = (c.x + z.x * c.w) * VIEWPORT_WIDTH;
+      const zy = (c.y + z.y * c.h) * VIEWPORT_HEIGHT;
+      const zw = z.w * c.w * VIEWPORT_WIDTH;
+      const zh = z.h * c.h * VIEWPORT_HEIGHT;
+      ctx.fillRect(zx, zy, zw, zh);
+      ctx.strokeRect(zx, zy, zw, zh);
+    }
+    if (frameState.hudZoneDraft) {
+      const d = frameState.hudZoneDraft;
+      ctx.strokeStyle = '#FFD60A';
+      ctx.strokeRect(d.x * VIEWPORT_WIDTH, d.y * VIEWPORT_HEIGHT, d.w * VIEWPORT_WIDTH, d.h * VIEWPORT_HEIGHT);
+    }
+    ctx.restore();
   }
 
   // Dual Liquid Glass Virtual Joysticks

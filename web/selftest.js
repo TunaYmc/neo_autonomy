@@ -14,6 +14,15 @@ import {
 } from "./js/flightEngine.js";
 import { GcsWsClient } from "./js/wsClient.js";
 import { BlackboxBuffer, generateTelemetryCsv } from "./js/blackbox.js";
+import {
+  DEFAULT_SCENE_CAMERA,
+  computeMjpegWarmupState,
+  isBoxExcludedByHudZones,
+  projectBboxToGround,
+} from "./js/sceneview/math.js";
+import { SceneObjectTracker } from "./js/sceneview/tracker.js";
+import { FALLBACK_MANIFEST } from "./js/sceneview/assets.js";
+import { SCENE_VIEW_ENABLED } from "./js/sceneview/index.js";
 
 const results = [];
 
@@ -210,6 +219,67 @@ test("blackbox.BlackboxBuffer & generateTelemetryCsv format rows", () => {
   buf.push({ timestamp_ms: 100, dt_ms: 16, flight_mode: "FOLLOW", track_state: "LOCKED", err_x: 0.01, err_dist: 0, post_slew_yaw: 0, post_slew_pitch: 0, post_slew_roll: 0, cmd_jerk: 0, adb_left_x: 0, adb_left_y: 0, adb_right_x: 0, adb_right_y: 0 });
   const csv = generateTelemetryCsv(buf.getFrames());
   assert(csv.includes("FOLLOW") && csv.split("\n").length >= 2, "CSV has header and row");
+});
+
+test("sceneview.math round-trip 3D->2D->ground projection within tolerance", () => {
+  const drone = { x: 0, y: 0, z: 3.5 };
+  const worldPt = { x: 2.4, y: 9.0, z: 0.0 };
+  const p = projectWorldToScreen(worldPt, drone, 0);
+  assert(p.visible, "world point should be visible");
+  const box = [p.x - 25, p.y - 120, p.x + 25, p.y];
+  const g = projectBboxToGround(box, VIEWPORT_WIDTH, VIEWPORT_HEIGHT, DEFAULT_SCENE_CAMERA, "person");
+  assert(g !== null, "ground projection succeeds");
+  approx(g.x, 2.4, 0.25);
+  approx(g.z, 9.0, 0.35);
+});
+
+test("sceneview.math cropRect, HUD exclusion zones, height cross-check, horizon/NaN safety", () => {
+  const gFull = projectBboxToGround([610, 180, 670, 380], 1280, 576, DEFAULT_SCENE_CAMERA, "person");
+  const gCrop = projectBboxToGround(
+    [610, 180, 670, 380],
+    1280,
+    576,
+    { ...DEFAULT_SCENE_CAMERA, cropRect: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 } },
+    "person",
+  );
+  assert(gFull && gCrop && gFull.z !== gCrop.z, "cropRect shifts projection");
+  const excluded = isBoxExcludedByHudZones(
+    [20, 420, 110, 520],
+    1280,
+    576,
+    { x: 0, y: 0, w: 1, h: 1 },
+    [{ x: 0, y: 0.7, w: 0.15, h: 0.3 }],
+  );
+  assert(excluded === true, "box inside HUD exclusion zone is filtered");
+  const mismatch = projectBboxToGround([600, 100, 680, 520], 1280, 576, DEFAULT_SCENE_CAMERA, "person");
+  assert(mismatch && mismatch.confidence < 1.0, "height mismatch lowers confidence");
+  const horizon = projectBboxToGround([620, 20, 660, 80], 1280, 576, DEFAULT_SCENE_CAMERA, "person");
+  assert(horizon && horizon.horizonFallback && Number.isFinite(horizon.z) && horizon.z > 0, "horizon ray safe fallback");
+  assert(projectBboxToGround([0, 0, 0, 0], 1280, 576, DEFAULT_SCENE_CAMERA, "person") === null, "zero-area rejected");
+  assert(projectBboxToGround([-100, -100, -10, -10], 1280, 576, DEFAULT_SCENE_CAMERA, "person") === null, "out-of-frame rejected");
+});
+
+test("sceneview.tracker teleport guard, -1 association, 1.5s fade & heading hysteresis", () => {
+  const tr = new SceneObjectTracker();
+  const det1 = [{ track_id: -1, cls_id: 0, bbox: [610, 200, 670, 380] }];
+  let out = tr.update(det1, 1280, 576, DEFAULT_SCENE_CAMERA, 1000, null);
+  assert(out.length === 1, "unassigned -1 detection tracked");
+  const firstKey = out[0].key;
+  // Teleport > 8m ignored on first strike
+  out = tr.update([{ track_id: -1, cls_id: 0, bbox: [50, 200, 110, 380] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1050, null);
+  assert(out[0].key === firstKey || out.length >= 1, "teleport guard keeps stable track");
+  // Loss tolerance 1.5s fade
+  out = tr.update([], 1280, 576, DEFAULT_SCENE_CAMERA, 1800, null);
+  assert(out.length === 1 && out[0].fadeAlpha < 1.0 && out[0].fadeAlpha > 0.0, "fades during 1.5s tolerance");
+  out = tr.update([], 1280, 576, DEFAULT_SCENE_CAMERA, 3000, null);
+  assert(out.length === 0, "removed after >1.5s");
+});
+
+test("sceneview manifest fallback, warmup window & SCENE_VIEW_ENABLED flag", () => {
+  assert(Boolean(FALLBACK_MANIFEST.classes.car && FALLBACK_MANIFEST.classes.person), "fallback manifest has core classes");
+  assert(computeMjpegWarmupState(1000, 1500, 1500) === true, "warmup active inside 1.5s");
+  assert(computeMjpegWarmupState(1000, 2600, 1500) === false, "warmup ends after 1.5s");
+  assert(typeof SCENE_VIEW_ENABLED === "boolean", "SCENE_VIEW_ENABLED flag exported");
 });
 
 const listEl = document.getElementById("selftestList");

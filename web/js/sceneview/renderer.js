@@ -1,0 +1,300 @@
+import * as THREE from '../../vendor/three/build/three.module.min.js';
+import { GLTFLoader } from '../../vendor/three/examples/jsm/loaders/GLTFLoader.js';
+import { loadSceneAssets, loadSceneManifest } from './assets.js';
+import { clamp } from './math.js';
+
+const QUALITY_PRESETS = {
+  low: { ratioCap: 1.0, shadows: false, fpsCap: 30, scale: 0.65 },
+  medium: { ratioCap: 1.5, shadows: false, fpsCap: 60, scale: 0.85 },
+  high: { ratioCap: 2.0, shadows: true, fpsCap: 60, scale: 1.0 },
+};
+
+const SCENE_CAM_PRESETS = {
+  near: { backM: 4.5, upM: 2.8, lookAheadM: 9.0 },
+  medium: { backM: 7.5, upM: 4.6, lookAheadM: 12.0 },
+  far: { backM: 12.0, upM: 7.0, lookAheadM: 16.0 },
+};
+
+export class SceneViewRenderer {
+  constructor(canvasEl, options = {}) {
+    this.canvas = canvasEl;
+    this.onWarning = options.onWarning || null;
+    this.quality = 'medium';
+    this.camPreset = 'medium';
+    this.showGrid = true;
+    this.viewMode = 'live'; // 'live' | 'hybrid' | 'scene'
+    this.hybridOpacity = 0.45;
+    this.lastRenderAt = 0;
+    this.drawCalls = 0;
+    this.disposed = false;
+
+    this.renderer = new THREE.WebGLRenderer({
+      canvas: this.canvas,
+      antialias: true,
+      alpha: true,
+      powerPreference: 'low-power',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#050608');
+    this.scene.fog = new THREE.Fog('#050608', 22, 85);
+
+    this.camera = new THREE.PerspectiveCamera(42, 1280 / 576, 0.2, 140);
+    this.curCamPos = new THREE.Vector3(0, 3.5, 0);
+    this.curLookAt = new THREE.Vector3(0, 0, 10);
+    this.transitionProgress = 1.0;
+
+    this.scene.add(new THREE.HemisphereLight('#DCE6F5', '#2A303B', 1.35));
+    this.keyLight = new THREE.DirectionalLight('#FFFFFF', 1.25);
+    this.keyLight.position.set(-8, 18, -6);
+    this.scene.add(this.keyLight);
+
+    // Decorative ground grid & horizon ring (clearly decorative, toggleable)
+    this.decorGroup = new THREE.Group();
+    this.gridHelper = new THREE.GridHelper(120, 48, '#262C36', '#161A22');
+    this.gridHelper.position.y = 0.01;
+    const horizonGeo = new THREE.RingGeometry(68, 68.35, 64);
+    horizonGeo.rotateX(-Math.PI / 2);
+    const horizonMat = new THREE.MeshBasicMaterial({
+      color: '#2A313D',
+      transparent: true,
+      opacity: 0.45,
+      side: THREE.DoubleSide,
+    });
+    this.horizonRing = new THREE.Mesh(horizonGeo, horizonMat);
+    this.decorGroup.add(this.gridHelper, this.horizonRing);
+    this.scene.add(this.decorGroup);
+
+    // White low-poly drone model
+    this.droneGroup = this._buildDroneModel();
+    this.scene.add(this.droneGroup);
+
+    // Optional simulator landmarks group
+    this.landmarksGroup = new THREE.Group();
+    this.landmarksGroup.visible = false;
+    this.scene.add(this.landmarksGroup);
+
+    // Instanced pools per class (max 40 objects total)
+    this.instancedPools = new Map();
+    this.lockedHighlight = this._buildHighlightRing();
+    this.scene.add(this.lockedHighlight);
+
+    this._dummy = new THREE.Object3D();
+    this._colorTmp = new THREE.Color();
+    this.assetsReady = false;
+    this.setQuality(this.quality);
+  }
+
+  _buildDroneModel() {
+    const group = new THREE.Group();
+    const whiteMat = new THREE.MeshStandardMaterial({ color: '#F2F4F8', roughness: 0.42, metalness: 0.15 });
+    const accentMat = new THREE.MeshStandardMaterial({ color: '#4A5260', roughness: 0.65, metalness: 0.2 });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.09, 0.36), whiteMat);
+    group.add(body);
+    const armGeo = new THREE.BoxGeometry(0.68, 0.03, 0.05);
+    const arm1 = new THREE.Mesh(armGeo, whiteMat);
+    arm1.rotation.y = Math.PI / 4;
+    const arm2 = new THREE.Mesh(armGeo, whiteMat);
+    arm2.rotation.y = -Math.PI / 4;
+    group.add(arm1, arm2);
+    const ringGeo = new THREE.TorusGeometry(0.12, 0.015, 6, 16);
+    ringGeo.rotateX(Math.PI / 2);
+    for (const [rx, rz] of [[-0.24, 0.24], [0.24, 0.24], [-0.24, -0.24], [0.24, -0.24]]) {
+      const r = new THREE.Mesh(ringGeo, accentMat);
+      r.position.set(rx, 0.02, rz);
+      group.add(r);
+    }
+    return group;
+  }
+
+  _buildHighlightRing() {
+    const geo = new THREE.RingGeometry(0.75, 0.92, 28);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      color: '#0A84FF',
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.visible = false;
+    mesh.position.y = 0.03;
+    return mesh;
+  }
+
+  async initAssets() {
+    const manifest = await loadSceneManifest();
+    const { resolved } = await loadSceneAssets(THREE, GLTFLoader, manifest, this.onWarning);
+    if (this.disposed) return;
+
+    for (const [clsName, entry] of Object.entries(resolved)) {
+      const im = new THREE.InstancedMesh(entry.geometry, entry.material, 40);
+      im.count = 0;
+      im.frustumCulled = false;
+      im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.scene.add(im);
+      this.instancedPools.set(clsName, { mesh: im, entry });
+    }
+    this.assetsReady = true;
+  }
+
+  setQuality(quality) {
+    const q = QUALITY_PRESETS[quality] || QUALITY_PRESETS.medium;
+    this.quality = quality in QUALITY_PRESETS ? quality : 'medium';
+    const dpr = Math.min(window.devicePixelRatio || 1, q.ratioCap) * q.scale;
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.shadowMap.enabled = q.shadows;
+    this.keyLight.castShadow = q.shadows;
+    this.resize();
+  }
+
+  resize() {
+    if (!this.canvas || this.disposed) return;
+    const w = Math.max(240, window.innerWidth);
+    const h = Math.max(180, window.innerHeight);
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+  }
+
+  setMode(mode) {
+    if (mode !== this.viewMode) {
+      this.viewMode = mode;
+      this.transitionProgress = 0;
+    }
+  }
+
+  setShowGrid(show) {
+    this.showGrid = Boolean(show);
+    this.decorGroup.visible = this.showGrid;
+  }
+
+  setLandmarks(landmarks, dronePos, droneYawRad, enabled) {
+    this.landmarksGroup.visible = Boolean(enabled);
+    if (!enabled || !Array.isArray(landmarks)) return;
+    if (this.landmarksGroup.children.length === 0) {
+      const treeMat = new THREE.MeshStandardMaterial({ color: '#454B55', roughness: 0.9 });
+      const bldMat = new THREE.MeshStandardMaterial({ color: '#393F48', roughness: 0.9 });
+      for (const item of landmarks) {
+        const geo = new THREE.BoxGeometry(item.sx || 1.5, item.sz || 3.0, item.sy || 1.5);
+        const m = new THREE.Mesh(geo, item.type === 'tree' ? treeMat : bldMat);
+        m.userData = { wx: item.x, wy: item.y, h: item.sz || 3.0 };
+        this.landmarksGroup.add(m);
+      }
+    }
+    const sinY = Math.sin(droneYawRad || 0);
+    const cosY = Math.cos(droneYawRad || 0);
+    for (const m of this.landmarksGroup.children) {
+      const dx = m.userData.wx - (dronePos?.x || 0);
+      const dy = m.userData.wy - (dronePos?.y || 0);
+      const forward = dx * sinY + dy * cosY;
+      const right = dx * cosY - dy * sinY;
+      m.position.set(right, m.userData.h * 0.5, forward);
+    }
+  }
+
+  render(tracks, camCfg, dtSec = 0.016, nowMs = performance.now()) {
+    if (this.disposed || this.viewMode === 'live' || !this.assetsReady) return false;
+    const q = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
+    if (nowMs - this.lastRenderAt < 1000 / q.fpsCap - 1) return false;
+    this.lastRenderAt = nowMs;
+
+    // Hybrid mode uses transparent background over darkened video; Scene mode uses black + fog
+    if (this.viewMode === 'hybrid') {
+      this.scene.background = null;
+      this.scene.fog = null;
+      this.renderer.setClearColor('#000000', 0);
+      this.droneGroup.visible = false;
+    } else {
+      this.scene.background = new THREE.Color('#050608');
+      this.scene.fog = new THREE.Fog('#050608', 22, 85);
+      this.renderer.setClearColor('#050608', 1);
+      this.droneGroup.visible = true;
+    }
+
+    const camH = clamp(Number(camCfg?.camHeightM) || 3.5, 0.5, 60);
+    const pitchRad = clamp(Number(camCfg?.pitchRad ?? -0.34), -1.35, 0.45);
+    const focalPx = clamp(Number(camCfg?.focalPx) || 816, 220, 2400);
+    const crop = camCfg?.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+
+    // Drone sits at origin (0, camH, 0) looking forward (+Z)
+    this.droneGroup.position.set(0, camH, 0);
+
+    // Camera pose targets: Hybrid = aligned with real pinhole camera, Scene = virtual chase cam
+    const targetFov = (2 * Math.atan((576 * crop.h) / (2 * focalPx * crop.h)) * 180) / Math.PI;
+    this.camera.fov = clamp(targetFov, 24, 90);
+    this.camera.updateProjectionMatrix();
+
+    const targetPos = new THREE.Vector3();
+    const targetLook = new THREE.Vector3();
+    if (this.viewMode === 'hybrid') {
+      targetPos.set(0, camH, 0);
+      targetLook.set(0, camH + Math.sin(pitchRad) * 12, Math.cos(pitchRad) * 12);
+    } else {
+      const preset = SCENE_CAM_PRESETS[this.camPreset] || SCENE_CAM_PRESETS.medium;
+      targetPos.set(0, camH + preset.upM, -preset.backM);
+      targetLook.set(0, Math.max(0.4, camH * 0.3), preset.lookAheadM);
+    }
+
+    this.transitionProgress = Math.min(1.0, this.transitionProgress + dtSec / 0.6);
+    const lerpAlpha = this.transitionProgress < 1.0 ? clamp(dtSec / 0.14, 0.1, 0.45) : 1.0;
+    this.curCamPos.lerp(targetPos, lerpAlpha);
+    this.curLookAt.lerp(targetLook, lerpAlpha);
+    this.camera.position.copy(this.curCamPos);
+    this.camera.lookAt(this.curLookAt);
+
+    // Populate InstancedMesh pools
+    const counts = new Map();
+    for (const k of this.instancedPools.keys()) counts.set(k, 0);
+
+    this.lockedHighlight.visible = false;
+    for (const tr of tracks || []) {
+      const poolKey = this.instancedPools.has(tr.className) ? tr.className : 'default';
+      const pool = this.instancedPools.get(poolKey);
+      if (!pool) continue;
+      const idx = counts.get(poolKey) || 0;
+      if (idx >= 40) continue;
+
+      const distFade = clamp(1 - (tr.distM - 18) / 55, 0.32, 1.0);
+      const alpha = clamp(tr.fadeAlpha * distFade * (tr.confidence < 0.7 ? 0.72 : 1.0), 0.18, 1.0);
+      this._dummy.position.set(tr.x, pool.entry.spec.yOffset || 0, tr.z);
+      this._dummy.rotation.set(0, tr.yawRad + (pool.entry.spec.yawOffset || 0), 0);
+      this._dummy.scale.setScalar(1.0);
+      this._dummy.updateMatrix();
+      pool.mesh.setMatrixAt(idx, this._dummy.matrix);
+
+      if (tr.isLocked) {
+        this._colorTmp.set('#E6EEF9');
+        this.lockedHighlight.visible = true;
+        this.lockedHighlight.position.set(tr.x, 0.03, tr.z);
+        this.lockedHighlight.scale.setScalar(tr.className === 'car' ? 2.4 : 1.0);
+      } else {
+        this._colorTmp.set(pool.entry.spec.color || '#8E949E').multiplyScalar(0.55 + 0.45 * alpha);
+      }
+      pool.mesh.setColorAt(idx, this._colorTmp);
+      counts.set(poolKey, idx + 1);
+    }
+
+    for (const [k, pool] of this.instancedPools) {
+      const n = counts.get(k) || 0;
+      pool.mesh.count = n;
+      pool.mesh.instanceMatrix.needsUpdate = true;
+      if (pool.mesh.instanceColor) pool.mesh.instanceColor.needsUpdate = true;
+    }
+
+    this.renderer.render(this.scene, this.camera);
+    this.drawCalls = this.renderer.info.render.calls;
+    return true;
+  }
+
+  dispose() {
+    this.disposed = true;
+    for (const pool of this.instancedPools.values()) {
+      pool.mesh.geometry?.dispose();
+      pool.mesh.material?.dispose();
+    }
+    this.instancedPools.clear();
+    this.renderer.dispose();
+  }
+}
