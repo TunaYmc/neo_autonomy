@@ -275,6 +275,15 @@ test("sceneview.tracker teleport guard, -1 association, 1.5s fade & heading hyst
   assert(out.length === 0, "removed after >1.5s");
 });
 
+test("sceneview.tracker prevents cloning on ID switch and highlights lockedBox", () => {
+  const tr = new SceneObjectTracker();
+  let out = tr.update([{ track_id: 1, cls_id: 0, bbox: [610, 200, 670, 380] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1000, null, { x1: 610, y1: 200, x2: 670, y2: 380 });
+  assert(out.length === 1 && out[0].isLocked === true, "lockedBox marks target as locked");
+  // ByteTrack switches ID 1 -> 4 at almost same position: must adopt instead of cloning
+  out = tr.update([{ track_id: 4, cls_id: 0, bbox: [612, 200, 672, 380] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1050, null, { x1: 612, y1: 200, x2: 672, y2: 380 });
+  assert(out.length === 1 && out[0].trackId === 4 && out[0].isLocked === true, "ID switch must not clone person");
+});
+
 test("sceneview manifest fallback, warmup window & SCENE_VIEW_ENABLED flag", () => {
   assert(Boolean(FALLBACK_MANIFEST.classes.car && FALLBACK_MANIFEST.classes.person), "fallback manifest has core classes");
   assert(computeMjpegWarmupState(1000, 1500, 1500) === true, "warmup active inside 1.5s");

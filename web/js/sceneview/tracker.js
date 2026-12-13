@@ -30,10 +30,12 @@ export class SceneObjectTracker {
    * @param {number} nowMs
    * @param {number|null} lockedTrackId
    */
-  update(detections, frameW, frameH, camCfg, nowMs = performance.now(), lockedTrackId = null) {
+  update(detections, frameW, frameH, camCfg, nowMs = performance.now(), lockedTrackId = null, lockedBox = null) {
     const dtSec = 0.05;
     const matchedKeys = new Set();
     const list = Array.isArray(detections) ? detections : [];
+    const lockedBoxTuple = lockedBox ? extractBoxTuple(lockedBox) : null;
+    const lockedProj = lockedBoxTuple ? projectBboxToGround(lockedBoxTuple, frameW, frameH, camCfg) : null;
 
     for (const det of list) {
       const box = extractBoxTuple(det);
@@ -47,6 +49,27 @@ export class SceneObjectTracker {
 
       const rawId = Number.isFinite(det.track_id) ? Number(det.track_id) : -1;
       let key = rawId >= 0 ? `id:${rawId}` : null;
+
+      // Spatial deduplication: if a ByteTrack ID switched or -1 reused, adopt nearby unclaimed same-class track
+      if (key && !this.tracks.has(key)) {
+        let adoptKey = null;
+        let adoptDist = 1.8;
+        for (const [k, tr] of this.tracks) {
+          if (matchedKeys.has(k) || tr.className !== className) continue;
+          const d = Math.hypot(tr.x - proj.x, tr.z - proj.z);
+          if (d < adoptDist) {
+            adoptDist = d;
+            adoptKey = k;
+          }
+        }
+        if (adoptKey) {
+          const adopted = this.tracks.get(adoptKey);
+          this.tracks.delete(adoptKey);
+          adopted.key = key;
+          adopted.trackId = rawId;
+          this.tracks.set(key, adopted);
+        }
+      }
 
       // Associate unassigned (-1) detections by nearest active ground position & class
       if (!key) {
@@ -65,7 +88,10 @@ export class SceneObjectTracker {
 
       matchedKeys.add(key);
       const prev = this.tracks.get(key);
-      const isLocked = lockedTrackId !== null && rawId >= 0 && rawId === lockedTrackId;
+      let isLocked = lockedTrackId !== null && rawId >= 0 && rawId === lockedTrackId;
+      if (!isLocked && lockedProj && Math.hypot(proj.x - lockedProj.x, proj.z - lockedProj.z) < 1.8) {
+        isLocked = true;
+      }
 
       if (!prev) {
         this.tracks.set(key, {

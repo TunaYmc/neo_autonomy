@@ -67,6 +67,8 @@ export class SceneViewRenderer {
     this.scene.add(this.decorGroup);
 
     // White low-poly drone model
+    this.rotors = [];
+    this.rotorPhase = 0;
     this.droneGroup = this._buildDroneModel();
     this.scene.add(this.droneGroup);
 
@@ -100,27 +102,38 @@ export class SceneViewRenderer {
     group.add(arm1, arm2);
     const ringGeo = new THREE.TorusGeometry(0.12, 0.015, 6, 16);
     ringGeo.rotateX(Math.PI / 2);
+    const bladeGeo = new THREE.BoxGeometry(0.2, 0.008, 0.025);
+    const bladeMat = new THREE.MeshBasicMaterial({ color: '#9BA4B5' });
     for (const [rx, rz] of [[-0.24, 0.24], [0.24, 0.24], [-0.24, -0.24], [0.24, -0.24]]) {
       const r = new THREE.Mesh(ringGeo, accentMat);
       r.position.set(rx, 0.02, rz);
-      group.add(r);
+      const blade = new THREE.Mesh(bladeGeo, bladeMat);
+      blade.position.set(rx, 0.03, rz);
+      this.rotors.push(blade);
+      group.add(r, blade);
     }
     return group;
   }
 
   _buildHighlightRing() {
-    const geo = new THREE.RingGeometry(0.75, 0.92, 28);
-    geo.rotateX(-Math.PI / 2);
-    const mat = new THREE.MeshBasicMaterial({
+    const group = new THREE.Group();
+    const ringGeo = new THREE.RingGeometry(0.75, 1.05, 32);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
       color: '#0A84FF',
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.95,
       side: THREE.DoubleSide,
     });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.visible = false;
-    mesh.position.y = 0.03;
-    return mesh;
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    const beaconGeo = new THREE.CylinderGeometry(0.035, 0.035, 2.4, 8);
+    const beaconMat = new THREE.MeshBasicMaterial({ color: '#3B9BFF', transparent: true, opacity: 0.72 });
+    const beacon = new THREE.Mesh(beaconGeo, beaconMat);
+    beacon.position.y = 1.2;
+    group.add(ring, beacon);
+    group.visible = false;
+    group.position.y = 0.03;
+    return group;
   }
 
   async initAssets() {
@@ -194,7 +207,7 @@ export class SceneViewRenderer {
     }
   }
 
-  render(tracks, camCfg, dtSec = 0.016, nowMs = performance.now()) {
+  render(tracks, camCfg, dtSec = 0.016, nowMs = performance.now(), telemetry = {}) {
     if (this.disposed || this.viewMode === 'live' || !this.assetsReady) return false;
     const q = QUALITY_PRESETS[this.quality] || QUALITY_PRESETS.medium;
     if (nowMs - this.lastRenderAt < 1000 / q.fpsCap - 1) return false;
@@ -206,11 +219,19 @@ export class SceneViewRenderer {
       this.scene.fog = null;
       this.renderer.setClearColor('#000000', 0);
       this.droneGroup.visible = false;
+      this.camera.clearViewOffset();
     } else {
       this.scene.background = new THREE.Color('#050608');
       this.scene.fog = new THREE.Fog('#050608', 22, 85);
       this.renderer.setClearColor('#050608', 1);
       this.droneGroup.visible = true;
+      const w = Math.max(240, window.innerWidth);
+      const h = Math.max(180, window.innerHeight);
+      if (telemetry.inspectorOpen && w >= 1100) {
+        this.camera.setViewOffset(w, h, 180, 0, w, h);
+      } else {
+        this.camera.clearViewOffset();
+      }
     }
 
     const camH = clamp(Number(camCfg?.camHeightM) || 3.5, 0.5, 60);
@@ -218,8 +239,16 @@ export class SceneViewRenderer {
     const focalPx = clamp(Number(camCfg?.focalPx) || 816, 220, 2400);
     const crop = camCfg?.cropRect || { x: 0, y: 0, w: 1, h: 1 };
 
-    // Drone sits at origin (0, camH, 0) looking forward (+Z)
+    // Drone sits at origin (0, camH, 0) and reflects live pitch/roll/yaw & spinning rotors
     this.droneGroup.position.set(0, camH, 0);
+    const dPitchRad = clamp(((Number(telemetry.dronePitchDeg) || 0) * Math.PI) / 180, -0.45, 0.45);
+    const dRollRad = clamp(((Number(telemetry.droneRollDeg) || 0) * Math.PI) / 180, -0.45, 0.45);
+    const dYawNudge = clamp((Number(telemetry.stickYaw) || 0) * 0.28, -0.35, 0.35);
+    this.droneGroup.rotation.set(dPitchRad, -dYawNudge, -dRollRad);
+    this.rotorPhase = (this.rotorPhase + dtSec * 28.0) % (Math.PI * 2);
+    for (let ri = 0; ri < this.rotors.length; ri++) {
+      this.rotors[ri].rotation.y = ri % 2 === 0 ? this.rotorPhase : -this.rotorPhase;
+    }
 
     // Camera pose targets: Hybrid = aligned with real pinhole camera, Scene = virtual chase cam
     const targetFov = (2 * Math.atan((576 * crop.h) / (2 * focalPx * crop.h)) * 180) / Math.PI;
@@ -233,8 +262,8 @@ export class SceneViewRenderer {
       targetLook.set(0, camH + Math.sin(pitchRad) * 12, Math.cos(pitchRad) * 12);
     } else {
       const preset = SCENE_CAM_PRESETS[this.camPreset] || SCENE_CAM_PRESETS.medium;
-      targetPos.set(0, camH + preset.upM, -preset.backM);
-      targetLook.set(0, Math.max(0.4, camH * 0.3), preset.lookAheadM);
+      targetPos.set(0, camH + preset.upM * 0.72, -preset.backM);
+      targetLook.set(0, Math.max(0.5, camH * 0.62), preset.lookAheadM);
     }
 
     this.transitionProgress = Math.min(1.0, this.transitionProgress + dtSec / 0.6);
@@ -265,10 +294,10 @@ export class SceneViewRenderer {
       pool.mesh.setMatrixAt(idx, this._dummy.matrix);
 
       if (tr.isLocked) {
-        this._colorTmp.set('#E6EEF9');
+        this._colorTmp.set('#3B9BFF');
         this.lockedHighlight.visible = true;
         this.lockedHighlight.position.set(tr.x, 0.03, tr.z);
-        this.lockedHighlight.scale.setScalar(tr.className === 'car' ? 2.4 : 1.0);
+        this.lockedHighlight.scale.setScalar(tr.className === 'car' ? 2.2 : 1.0);
       } else {
         this._colorTmp.set(pool.entry.spec.color || '#8E949E').multiplyScalar(0.55 + 0.45 * alpha);
       }
