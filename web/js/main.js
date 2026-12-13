@@ -2611,6 +2611,7 @@ function toggleSimRth(forceCancel = false) {
   if (nextActive) {
     state.isTracking = false;
     state.preApproachActive = false;
+    simRthLastReq = performance.now();
     if (state.flightMode === 'Manual') setFlightModeUi('Follow', false);
     syncTrackingButtonUi();
   } else {

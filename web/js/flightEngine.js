@@ -909,7 +909,7 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   next.prevPitch = state.pitch;
   next.prevRoll = state.roll;
 
-  const useExternal = !rthDriving && Boolean(params.externalControl) && params.flightMode !== 'Manual';
+  const useExternal = Boolean(params.externalControl) && params.flightMode !== 'Manual';
   const hoverBrake = !params.isTracking && !params.preApproachActive && !rthDriving && params.flightMode !== 'Manual';
   const effDecelSlew = hoverBrake ? preset.decelSlew * 2.5 : preset.decelSlew;
   next.yaw = useExternal ? rawYaw : applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, effDecelSlew);
@@ -945,7 +945,7 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
     next.cmdDelayQueue = q;
     const applyDjiDz = (v, dz) =>
       Math.abs(v) <= dz ? 0 : Math.sign(v) * (dz * 0.85 + ((Math.abs(v) - dz) / (1 - dz)) * (1 - dz * 0.85));
-    if (params.flightMode !== 'Circle') {
+    if (params.flightMode !== 'Circle' && !rthDriving) {
       linkCmd = {
         yaw: applyDjiDz(linkCmd.yaw, 0.09),
         pitch: applyDjiDz(linkCmd.pitch, 0.09),
@@ -962,7 +962,8 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
     state.droneRollDeg * (1 - inertia) +
     (linkCmd.roll * 5.5 + (windInfo.speedMs > 0 ? Math.sin(next.walkPhase * 2.1) * windInfo.speedMs * 0.22 : 0)) *
       inertia;
-  next.droneYawRate = (state.droneYawRate || 0) * (1 - inertia) + linkCmd.yaw * 72 * inertia;
+  const yawRateScale = rthDriving ? 165 : 72;
+  next.droneYawRate = (state.droneYawRate || 0) * (1 - inertia) + linkCmd.yaw * yawRateScale * inertia;
   next.droneYawRad = ((state.droneYawRad || 0) + (next.droneYawRate * Math.PI) / 180 * dtSec + 2 * Math.PI) % (2 * Math.PI);
   next.droneYawDeg = (next.droneYawRad * 180) / Math.PI;
 
