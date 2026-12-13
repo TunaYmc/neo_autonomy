@@ -71,6 +71,7 @@ export class SceneViewRenderer {
     this.rotorPhase = 0;
     this.gridScrollX = 0;
     this.gridScrollZ = 0;
+    this.gridYaw = 0;
     this.prevDroneWorld = null;
     this.droneMotion = { pitch: 0, roll: 0, yaw: 0, sx: 0, sy: 0, sz: 0 };
     this.droneGroup = this._buildDroneModel();
@@ -97,7 +98,13 @@ export class SceneViewRenderer {
     const whiteMat = new THREE.MeshStandardMaterial({ color: '#F2F4F8', roughness: 0.42, metalness: 0.15 });
     const accentMat = new THREE.MeshStandardMaterial({ color: '#4A5260', roughness: 0.65, metalness: 0.2 });
     const body = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.09, 0.36), whiteMat);
-    group.add(body);
+    const noseVisorMat = new THREE.MeshBasicMaterial({ color: '#64D2FF' });
+    const noseVisor = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.045, 0.06), noseVisorMat);
+    noseVisor.position.set(0, -0.01, 0.20);
+    const noseCone = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.12, 4), noseVisorMat);
+    noseCone.rotation.x = Math.PI / 2;
+    noseCone.position.set(0, 0.02, 0.24);
+    group.add(body, noseVisor, noseCone);
     const armGeo = new THREE.BoxGeometry(0.68, 0.03, 0.05);
     const arm1 = new THREE.Mesh(armGeo, whiteMat);
     arm1.rotation.y = Math.PI / 4;
@@ -253,7 +260,7 @@ export class SceneViewRenderer {
     const dRollRad = clamp(((Number(telemetry.droneRollDeg) || 0) * Math.PI) / 180, -0.45, 0.45);
     const targetTiltPitch = clamp(dPitchRad + sPitch * 0.34, -0.48, 0.48);
     const targetTiltRoll = clamp(dRollRad + sRoll * 0.38, -0.48, 0.48);
-    const targetTiltYaw = clamp(sYaw * 0.32, -0.38, 0.38);
+    const targetTiltYaw = clamp(sYaw * 0.56, -0.58, 0.58);
 
     const mLerp = clamp(dtSec * 11.0, 0.12, 0.48);
     this.droneMotion.pitch += (targetTiltPitch - this.droneMotion.pitch) * mLerp;
@@ -281,13 +288,16 @@ export class SceneViewRenderer {
         const right = dx * Math.cos(yawR) - dy * Math.sin(yawR);
         this.gridScrollX = ((this.gridScrollX - right) % gridCell + gridCell) % gridCell;
         this.gridScrollZ = ((this.gridScrollZ - fwd) % gridCell + gridCell) % gridCell;
+        this.gridYaw = yawR;
       }
       this.prevDroneWorld = { x: telemetry.dronePos.x, y: telemetry.dronePos.y };
     } else {
       this.gridScrollX = ((this.gridScrollX - sRoll * 4.5 * dtSec) % gridCell + gridCell) % gridCell;
       this.gridScrollZ = ((this.gridScrollZ - sPitch * 4.5 * dtSec) % gridCell + gridCell) % gridCell;
+      this.gridYaw += sYaw * 1.45 * dtSec;
     }
     this.gridHelper.position.set(this.gridScrollX - gridCell * 0.5, 0.01, this.gridScrollZ - gridCell * 0.5);
+    this.gridHelper.rotation.y = this.gridYaw % (Math.PI * 0.5);
 
     // Camera pose targets: Hybrid = aligned with real pinhole camera, Scene = virtual chase cam
     const targetFov = (2 * Math.atan((576 * crop.h) / (2 * focalPx * crop.h)) * 180) / Math.PI;
@@ -301,8 +311,9 @@ export class SceneViewRenderer {
       targetLook.set(0, camH + Math.sin(pitchRad) * 12, Math.cos(pitchRad) * 12);
     } else {
       const preset = SCENE_CAM_PRESETS[this.camPreset] || SCENE_CAM_PRESETS.medium;
-      targetPos.set(0, camH + preset.upM * 0.72, -preset.backM);
-      targetLook.set(0, Math.max(0.5, camH * 0.62), preset.lookAheadM);
+      const yawLag = this.droneMotion.yaw;
+      targetPos.set(-yawLag * 1.15, camH + preset.upM * 0.72, -preset.backM);
+      targetLook.set(yawLag * 2.2, Math.max(0.5, camH * 0.62), preset.lookAheadM);
     }
 
     this.transitionProgress = Math.min(1.0, this.transitionProgress + dtSec / 0.6);
