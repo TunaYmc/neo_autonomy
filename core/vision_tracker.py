@@ -291,6 +291,7 @@ class VisionTracker:
         # Hybrid appearance lock (75% inner core HSV histogram + visual fallback + 2D Kalman)
         self._kalman = _Kalman2D()
         self._target_hist: Optional[np.ndarray] = None
+        self._anchor_hist: Optional[np.ndarray] = None
         self._hybrid_tracker = None
         self._visual_fallback_start_ts: Optional[float] = None
         self._last_hybrid_init_ts: float = 0.0
@@ -630,6 +631,7 @@ class VisionTracker:
             self._csrt_tracker = None
             self._kalman.reset()
             self._target_hist = None
+            self._anchor_hist = None
             self._hybrid_tracker = None
             self._visual_fallback_start_ts = None
             self._last_hybrid_init_ts = 0.0
@@ -685,6 +687,7 @@ class VisionTracker:
             self._target_hist = self._extract_hsv_hist(
                 self._last_frame, chosen.x1, chosen.y1, chosen.x2, chosen.y2
             )
+            self._anchor_hist = self._target_hist.copy() if self._target_hist is not None else None
             self._init_hybrid_tracker(self._last_frame, chosen, now=self._last_seen_ts)
             return chosen
 
@@ -747,6 +750,7 @@ class VisionTracker:
                 self._target_hist = self._extract_hsv_hist(
                     src_frame, best_det.x1, best_det.y1, best_det.x2, best_det.y2
                 )
+                self._anchor_hist = self._target_hist.copy() if self._target_hist is not None else None
                 self._init_hybrid_tracker(src_frame, best_det, now=self._last_seen_ts)
                 return best_det
 
@@ -1274,18 +1278,40 @@ class VisionTracker:
                             nearest_reject_reason = "DIR_MISMATCH"
                         continue
 
+            if self._smooth_area is not None and self._smooth_area > 0.0:
+                area_ratio = max(
+                    det.area / self._smooth_area,
+                    self._smooth_area / max(1.0, det.area),
+                )
+                if area_ratio > 2.4:
+                    if dist < max_dist and dist < nearest_reject_dist:
+                        nearest_reject_dist = dist
+                        nearest_reject_reason = "AREA_MISMATCH"
+                    continue
+
             corr = 0.0
             if self._target_hist is not None and self._last_frame is not None:
                 cand_hist = self._extract_hsv_hist(
                     self._last_frame, det.x1, det.y1, det.x2, det.y2
                 )
-                corr = self._compare_hsv_hist(self._target_hist, cand_hist)
-                if corr < 0.40:
+                corr_target = self._compare_hsv_hist(self._target_hist, cand_hist)
+                corr_anchor = (
+                    self._compare_hsv_hist(self._anchor_hist, cand_hist)
+                    if self._anchor_hist is not None
+                    else corr_target
+                )
+                corr = (
+                    0.6 * corr_anchor + 0.4 * corr_target
+                    if self._anchor_hist is not None
+                    else corr_target
+                )
+                min_corr = 0.48 if self._anchor_hist is not None else 0.40
+                if corr < min_corr:
                     if dist < nearest_reject_dist:
                         nearest_reject_dist = dist
                         nearest_reject_reason = "HSV_MISMATCH"
                     continue
-                hsv_factor = 1.5 - 0.5 * corr
+                hsv_factor = 2.0 - 1.2 * corr
             else:
                 hsv_factor = 1.0
 
@@ -1360,16 +1386,24 @@ class VisionTracker:
             and 45.0 <= self._current_frame_luma <= 210.0
             and target.track_id != self._ROI_TRACK_ID
         ):
-            new_hist = self._extract_hsv_hist(
-                self._last_frame, target.x1, target.y1, target.x2, target.y2
+            t_box = (target.x1, target.y1, target.x2, target.y2)
+            crowd_overlap = any(
+                d.track_id != target.track_id
+                and self._is_class_compatible(d.cls_id)
+                and self._compute_iou(t_box, (d.x1, d.y1, d.x2, d.y2)) > 0.25
+                for d in self._last_detections
             )
-            if new_hist is not None:
-                if self._target_hist is None:
-                    self._target_hist = new_hist
-                else:
-                    blended = 0.95 * self._target_hist + 0.05 * new_hist
-                    cv2.normalize(blended, blended, 0.0, 1.0, cv2.NORM_MINMAX)
-                    self._target_hist = blended
+            if not crowd_overlap:
+                new_hist = self._extract_hsv_hist(
+                    self._last_frame, target.x1, target.y1, target.x2, target.y2
+                )
+                if new_hist is not None:
+                    if self._target_hist is None:
+                        self._target_hist = new_hist
+                    else:
+                        blended = 0.95 * self._target_hist + 0.05 * new_hist
+                        cv2.normalize(blended, blended, 0.0, 1.0, cv2.NORM_MINMAX)
+                        self._target_hist = blended
 
         if (
             force_hybrid_init
@@ -1422,6 +1456,17 @@ class VisionTracker:
                 ),
                 None,
             )
+
+            if locked_target is not None and self._anchor_hist is not None and self._last_frame is not None:
+                id_hist = self._extract_hsv_hist(
+                    self._last_frame,
+                    locked_target.x1,
+                    locked_target.y1,
+                    locked_target.x2,
+                    locked_target.y2,
+                )
+                if id_hist is not None and self._compare_hsv_hist(self._anchor_hist, id_hist) < 0.30:
+                    locked_target = None
 
             if locked_target is not None:
                 prev_box = self._current_ema_bbox()

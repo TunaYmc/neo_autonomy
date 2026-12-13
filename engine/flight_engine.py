@@ -482,6 +482,7 @@ class FlightEngine:
                     "tracker_mode": "vision_tracker",
                     "detections": dets,
                     "locked_target": locked,
+                    "locked_track_id": getattr(self._sim_tracker, "locked_track_id", None),
                     "track_state": str(getattr(res, "track_state", "STANDBY")),
                     "smooth_cx": round(float(res.smooth_cx) * sx, 2) if getattr(res, "smooth_cx", None) is not None else None,
                     "smooth_cy": round(float(res.smooth_cy) * sy, 2) if getattr(res, "smooth_cy", None) is not None else None,

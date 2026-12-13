@@ -691,30 +691,37 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   // Track only detections produced from the rendered image by Python YOLO.
   let detectedBbox = null;
   if (Array.isArray(params.externalDetections)) {
-    const refBox = next.emaBbox || next.rawBbox || next.kalmanPredBbox || activeTgt.bbox;
     let best = null;
-    let bestScore = -1;
-    for (const det of params.externalDetections) {
-      if (params.allowedClasses && det.className && !params.allowedClasses.has(det.className)) continue;
-      if (det.className && activeTgt.className && det.className !== activeTgt.className) continue;
-      if (!refBox) {
-        const score = det.conf || 0.5;
+    if (params.lockedTrackId != null) {
+      best = params.externalDetections.find(
+        (det) => Number(det.track_id) === Number(params.lockedTrackId)
+          && (!params.allowedClasses || !det.className || params.allowedClasses.has(det.className)),
+      ) || null;
+    } else {
+      const refBox = next.emaBbox || next.rawBbox || next.kalmanPredBbox || activeTgt.bbox;
+      let bestScore = -1;
+      for (const det of params.externalDetections) {
+        if (params.allowedClasses && det.className && !params.allowedClasses.has(det.className)) continue;
+        if (det.className && activeTgt.className && det.className !== activeTgt.className) continue;
+        if (!refBox) {
+          const score = det.conf || 0.5;
+          if (score > bestScore) {
+            bestScore = score;
+            best = det;
+          }
+          continue;
+        }
+        const rCx = (refBox.x1 + refBox.x2) / 2;
+        const rCy = (refBox.y1 + refBox.y2) / 2;
+        const dCx = (det.x1 + det.x2) / 2;
+        const dCy = (det.y1 + det.y2) / 2;
+        const dist = Math.hypot(dCx - rCx, dCy - rCy);
+        if (dist > 220) continue;
+        const score = 1 / (1 + dist * 0.02) + (det.conf || 0) * 0.25;
         if (score > bestScore) {
           bestScore = score;
           best = det;
         }
-        continue;
-      }
-      const rCx = (refBox.x1 + refBox.x2) / 2;
-      const rCy = (refBox.y1 + refBox.y2) / 2;
-      const dCx = (det.x1 + det.x2) / 2;
-      const dCy = (det.y1 + det.y2) / 2;
-      const dist = Math.hypot(dCx - rCx, dCy - rCy);
-      if (dist > 220) continue;
-      const score = 1 / (1 + dist * 0.02) + (det.conf || 0) * 0.25;
-      if (score > bestScore) {
-        bestScore = score;
-        best = det;
       }
     }
     detectedBbox = best

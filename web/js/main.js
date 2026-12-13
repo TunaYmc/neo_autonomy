@@ -1062,6 +1062,7 @@ function setFlightModeUi(mode, emitCommand = true) {
     state.isTracking = false;
     state.preApproachActive = false;
     state.simRthActive = false;
+  state.simYoloLockedId = null;
     state.simState.simRthState = 'INACTIVE';
     state.simState.manualStickOverride = null;
     syncTrackingButtonUi();
@@ -1133,6 +1134,7 @@ function handleEmergencyStop() {
 
   if (state.operatingMode === 'simulator') {
     state.simRthActive = false;
+  state.simYoloLockedId = null;
     state.simState = triggerEmergencyStop(state.simState, Date.now());
   } else {
     state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
@@ -1559,6 +1561,7 @@ function toggleSimulatorTracking() {
   state.preApproachActive = false;
   if (!next) {
     state.simRthActive = false;
+  state.simYoloLockedId = null;
     state.simState.simRthState = 'INACTIVE';
     state.simState.manualStickOverride = null;
   }
@@ -1879,6 +1882,7 @@ btnSimReset?.addEventListener('click', () => {
   state.isTracking = false;
   state.preApproachActive = false;
   state.simRthActive = false;
+  state.simYoloLockedId = null;
   simRthData = null;
   simRthInFlight = false;
   state.blackboxManualRecording = false;
@@ -2040,11 +2044,15 @@ canvas.addEventListener('pointerdown', (e) => {
         state.simState.kalmanVx = 0;
         state.simState.kalmanVy = 0;
         state.simState.trackState = 'LOCKED';
+        state.simYoloLockedId = Number.isFinite(hitDet.track_id) ? hitDet.track_id : null;
         fetch('/api/sim/select', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ fx: x, fy: y }),
-        }).catch(() => {});
+        })
+          .then((r) => r.json())
+          .then((res) => { if (res?.ok && res.locked_id != null) state.simYoloLockedId = res.locked_id; })
+          .catch(() => {});
         showToast(`YOLO hedef kilitlendi: ${hitDet.className || 'hedef'}`);
         return;
       }
@@ -2054,6 +2062,7 @@ canvas.addEventListener('pointerdown', (e) => {
     state.simState.trackState = 'IDLE';
     state.simState.emaBbox = null;
     state.simState.kalmanPredBbox = null;
+    state.simYoloLockedId = null;
     if (state.simYoloActive) {
       fetch('/api/sim/select', {
         method: 'POST',
@@ -2705,6 +2714,7 @@ function updateSimulationRth(now) {
       if (typeof res.pilot_locked === 'boolean') state.simPilotLocked = res.pilot_locked;
       if (res.should_stop || !res.active) {
         state.simRthActive = false;
+  state.simYoloLockedId = null;
         state.simState.simRthState = res.state || 'INACTIVE';
         const reason = res.stop_reason ? ` (${res.stop_reason})` : '';
         showToast(`Simülasyon RTH tamamlandı${reason}`);
@@ -2802,6 +2812,7 @@ function updateSimulationYolo(now) {
         if (data?.ok && state.operatingMode === 'simulator') {
           state.simYoloActive = true;
           state.simYoloDetections = Array.isArray(data.detections) ? data.detections : [];
+          state.simYoloLockedId = data.locked_track_id ?? null;
           simYoloResultAt = performance.now();
           state.simYoloReason = state.simYoloDetections.length > 0 ? 'matched' : 'zero_detections';
           if (Number.isFinite(data.inf_ms)) state.simYoloInfMs = data.inf_ms;
@@ -2868,6 +2879,7 @@ function loop(now) {
       if (state.isTracking || state.simRthActive) showToast('3D görüntü kullanılamıyor; simülasyon kontrolü durduruldu.');
       state.isTracking = false;
       state.simRthActive = false;
+  state.simYoloLockedId = null;
     }
     updateSimulationYolo(now);
     updateSimulationController(now);
@@ -2925,6 +2937,7 @@ function loop(now) {
       simRthActive: state.simRthActive,
       simRthState: simRthData?.state || null,
       realisticLink: true,
+      lockedTrackId: state.simYoloLockedId ?? null,
       externalDetections: state.simYoloActive ? state.simYoloDetections : null,
       externalControl: simRthStick || (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || { yaw: 0, pitch: 0, roll: 0, throttle: 0 },
     };
@@ -2949,6 +2962,7 @@ function loop(now) {
     }
     if (state.simRthActive && nextState.simRthState === 'COMPLETE') {
       state.simRthActive = false;
+  state.simYoloLockedId = null;
       showToast('Simüle RTH tamamlandı');
     }
 
@@ -3178,6 +3192,7 @@ function triggerTabCloseHover() {
   state.isTracking = false;
   state.preApproachActive = false;
   state.simRthActive = false;
+  state.simYoloLockedId = null;
   if (state.wsStatus === 'connected') {
     try {
       wsClient.sendCommand('emergency_stop', {});
