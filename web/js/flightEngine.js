@@ -773,8 +773,8 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
     }
 
     if (next.trackState === 'LOCKED') {
-      // Python VisionTracker already applies Kalman/EMA; avoid double-smoothing lag when externalDetections are active
-      const alpha = Array.isArray(params.externalDetections) ? 1.0 : 0.35;
+      // Light 0.55 EMA suppresses 20 Hz YOLO bbox quantization spikes without adding sluggishness
+      const alpha = Array.isArray(params.externalDetections) ? 0.55 : 0.35;
       if (!next.emaBbox) {
         next.emaBbox = { ...detectedBbox };
       } else {
@@ -917,7 +917,7 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   next.prevPitch = state.pitch;
   next.prevRoll = state.roll;
 
-  const useExternal = Boolean(params.externalControl) && params.flightMode !== 'Manual';
+  const useExternal = rthDriving && Boolean(params.externalControl) && params.flightMode !== 'Manual';
   const hoverBrake = !params.isTracking && !params.preApproachActive && !rthDriving && params.flightMode !== 'Manual';
   const effDecelSlew = hoverBrake ? preset.decelSlew * 2.5 : preset.decelSlew;
   next.yaw = useExternal ? rawYaw : applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, effDecelSlew);
