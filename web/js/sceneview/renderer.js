@@ -1,7 +1,7 @@
 import * as THREE from '../../vendor/three/build/three.module.min.js';
 import { GLTFLoader } from '../../vendor/three/examples/jsm/loaders/GLTFLoader.js';
 import { loadSceneAssets, loadSceneManifest } from './assets.js';
-import { clamp } from './math.js';
+import { clamp, normalizeCropRect } from './math.js';
 
 const QUALITY_PRESETS = {
   low: { ratioCap: 1.0, shadows: false, fpsCap: 30, scale: 0.65 },
@@ -37,13 +37,15 @@ export class SceneViewRenderer {
         powerPreference: 'low-power',
       });
       this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-      this.canvas.addEventListener('webglcontextlost', (ev) => {
+      this._onContextLost = (ev) => {
         ev.preventDefault();
         this.contextLost = true;
-      });
-      this.canvas.addEventListener('webglcontextrestored', () => {
+      };
+      this._onContextRestored = () => {
         this.contextLost = false;
-      });
+      };
+      this.canvas.addEventListener('webglcontextlost', this._onContextLost);
+      this.canvas.addEventListener('webglcontextrestored', this._onContextRestored);
     } catch (err) {
       this.renderer = null;
       this.contextLost = true;
@@ -226,14 +228,16 @@ export class SceneViewRenderer {
         this.landmarksGroup.add(m);
       }
     }
-    const sinY = Math.sin(droneYawRad || 0);
-    const cosY = Math.cos(droneYawRad || 0);
+    const yawR = Number(droneYawRad) || 0;
+    const sinY = Math.sin(yawR);
+    const cosY = Math.cos(yawR);
     for (const m of this.landmarksGroup.children) {
       const dx = m.userData.wx - (dronePos?.x || 0);
       const dy = m.userData.wy - (dronePos?.y || 0);
       const forward = dx * sinY + dy * cosY;
       const right = dx * cosY - dy * sinY;
       m.position.set(-right, m.userData.h * 0.5, forward);
+      m.rotation.y = yawR;
     }
   }
 
@@ -245,10 +249,13 @@ export class SceneViewRenderer {
 
     const w = Math.max(240, window.innerWidth);
     const h = Math.max(180, window.innerHeight);
-    const camH = clamp(Number(camCfg?.camHeightM) || 3.5, 0.5, 60);
-    const pitchRad = clamp(Number(camCfg?.pitchRad ?? -0.34), -1.35, 0.45);
-    const focalPx = clamp(Number(camCfg?.focalPx) || 816, 220, 2400);
-    const crop = camCfg?.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+    const rawCamH = Number(camCfg?.camHeightM);
+    const camH = clamp(Number.isFinite(rawCamH) ? rawCamH : 3.5, 0.5, 60);
+    const rawPitch = Number(camCfg?.pitchRad);
+    const pitchRad = clamp(Number.isFinite(rawPitch) ? rawPitch : -0.34, -1.35, 0.45);
+    const rawFocal = Number(camCfg?.focalPx);
+    const focalPx = clamp(Number.isFinite(rawFocal) ? rawFocal : 816, 220, 2400);
+    const crop = normalizeCropRect(camCfg?.cropRect);
 
     // Hybrid mode uses transparent background over darkened video; Scene mode uses black + fog
     if (this.viewMode === 'hybrid') {
@@ -336,7 +343,7 @@ export class SceneViewRenderer {
 
     // Camera pose targets: Hybrid = aligned with real pinhole camera, Scene = virtual chase cam
     const targetFov = (2 * Math.atan(576 / (2 * focalPx)) * 180) / Math.PI;
-    this.camera.fov = clamp(targetFov, 24, 90);
+    this.camera.fov = clamp(targetFov, 12, 110);
     this.camera.updateProjectionMatrix();
 
     const targetPos = new THREE.Vector3();
@@ -372,9 +379,10 @@ export class SceneViewRenderer {
 
       const distFade = clamp(1 - (tr.distM - 18) / 55, 0.32, 1.0);
       const alpha = clamp(tr.fadeAlpha * distFade * (tr.confidence < 0.7 ? 0.72 : 1.0), 0.18, 1.0);
+      const fadeScale = tr.fadeAlpha < 0.98 ? 0.72 + 0.28 * tr.fadeAlpha : 1.0;
       this._dummy.position.set(-tr.x, pool.entry.spec.yOffset || 0, tr.z);
-      this._dummy.rotation.set(0, tr.yawRad + (pool.entry.spec.yawOffset || 0), 0);
-      this._dummy.scale.setScalar(1.0);
+      this._dummy.rotation.set(0, -(tr.yawRad || 0) + (pool.entry.spec.yawOffset || 0), 0);
+      this._dummy.scale.setScalar(fadeScale);
       this._dummy.updateMatrix();
       pool.mesh.setMatrixAt(idx, this._dummy.matrix);
 
@@ -404,11 +412,28 @@ export class SceneViewRenderer {
 
   dispose() {
     this.disposed = true;
+    if (this.canvas) {
+      if (this._onContextLost) this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
+      if (this._onContextRestored) this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored);
+    }
     for (const pool of this.instancedPools.values()) {
       pool.mesh.geometry?.dispose();
       pool.mesh.material?.dispose();
     }
     this.instancedPools.clear();
-    this.renderer.dispose();
+    const disposeObjectTree = (obj) => {
+      if (!obj) return;
+      obj.traverse?.((child) => {
+        child.geometry?.dispose?.();
+        if (Array.isArray(child.material)) child.material.forEach((m) => m?.dispose?.());
+        else child.material?.dispose?.();
+      });
+    };
+    disposeObjectTree(this.gridHelper);
+    disposeObjectTree(this.horizonRing);
+    disposeObjectTree(this.droneGroup);
+    disposeObjectTree(this.landmarksGroup);
+    disposeObjectTree(this.lockedHighlight);
+    this.renderer?.dispose();
   }
 }

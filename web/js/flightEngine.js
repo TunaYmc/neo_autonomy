@@ -89,8 +89,8 @@ export const WORLD_LANDMARKS = [
 ];
 
 export function rayIntersectsAABB(origin, target, cx, cy, cz, sx, sy, sz, yawRad = 0) {
-  const cos = Math.cos(-yawRad);
-  const sin = Math.sin(-yawRad);
+  const cos = Math.cos(yawRad);
+  const sin = Math.sin(yawRad);
   const ox0 = origin.x - cx;
   const oy0 = origin.y - cy;
   const tx0 = target.x - cx;
@@ -134,7 +134,9 @@ export function rayIntersectsAABB(origin, target, cx, cy, cz, sx, sy, sz, yawRad
 
 export function isPointOccludedBy3DWorld(dronePos, targetPos, occlusionWall = null) {
   for (const lm of WORLD_LANDMARKS) {
-    if (rayIntersectsAABB(dronePos, targetPos, lm.x, lm.y, lm.sz / 2, lm.sx, lm.sy, lm.sz, 0)) {
+    const w = lm.type === 'tree' ? lm.sx * 2 : lm.sx;
+    const d = lm.type === 'tree' ? lm.sy * 2 : lm.sy;
+    if (rayIntersectsAABB(dronePos, targetPos, lm.x, lm.y, lm.sz / 2, w, d, lm.sz, 0)) {
       return true;
     }
   }
@@ -186,7 +188,7 @@ export function projectWorldToScreen(
   const depth = forward * cosP + up * sinP;
   const camUp = -forward * sinP + up * cosP;
 
-  const rollRad = (-(droneRollDeg * Math.PI) / 180) * 0.45;
+  const rollRad = ((droneRollDeg * Math.PI) / 180) * 0.45;
   const cosR = Math.cos(rollRad);
   const sinR = Math.sin(rollRad);
   const rotRight = right * cosR - camUp * sinR;
@@ -219,7 +221,7 @@ export function unprojectScreenToGround(sx, sy, dronePos, droneYawRad, targetZ =
   const normY = (VIEWPORT_HEIGHT / 2 - sy) / FOCAL_PX;
   const cosP = Math.cos(GIMBAL_PITCH_RAD);
   const sinP = Math.sin(GIMBAL_PITCH_RAD);
-  const denom = normY * cosP - sinP;
+  const denom = normY * cosP + sinP;
   const depth = Math.abs(denom) > 0.08 ? clamp(dZ / denom, 2.5, 38.0) : 6.8;
   const forward = depth * cosP - normY * depth * sinP;
   const right = normX * depth;
@@ -559,7 +561,7 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   const scenario = params.scenario || next.scenario || (next.autoWalk ? 'walk' : 'idle');
   next.scenario = scenario;
   next.autoWalk = scenario !== 'idle';
-  if (scenario === 'car' && next.targets.some((t) => t.id === 'car_1')) {
+  if (scenario === 'car' && state.scenario !== 'car' && next.targets.some((t) => t.id === 'car_1')) {
     next.lockedTargetId = 'car_1';
   }
   const lockedId = next.lockedTargetId || next.targets[0].id;
@@ -741,21 +743,24 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
       next.trackState = 'KALMAN_COAST';
       next.coastElapsedSec += dtSec;
       const basePred = next.kalmanPredBbox || next.emaBbox;
-      if (!basePred) { next.trackState = 'LOST'; return { nextState: next, preApproachCompleted }; }
-      const predW = basePred.x2 - basePred.x1;
-      const predH = basePred.y2 - basePred.y1;
-      const predCx = (basePred.x1 + basePred.x2) / 2 + next.kalmanVx * dtSec;
-      const predCy = (basePred.y1 + basePred.y2) / 2 + next.kalmanVy * dtSec;
-      next.kalmanPredBbox = {
-        x1: predCx - predW / 2,
-        y1: predCy - predH / 2,
-        x2: predCx + predW / 2,
-        y2: predCy + predH / 2,
-        label: 'Kalman Tahmini',
-        conf: 0.78,
-      };
-      if (next.coastElapsedSec > 2.2) {
+      if (!basePred) {
         next.trackState = 'LOST';
+      } else {
+        const predW = basePred.x2 - basePred.x1;
+        const predH = basePred.y2 - basePred.y1;
+        const predCx = (basePred.x1 + basePred.x2) / 2 + next.kalmanVx * dtSec;
+        const predCy = (basePred.y1 + basePred.y2) / 2 + next.kalmanVy * dtSec;
+        next.kalmanPredBbox = {
+          x1: predCx - predW / 2,
+          y1: predCy - predH / 2,
+          x2: predCx + predW / 2,
+          y2: predCy + predH / 2,
+          label: 'Kalman Tahmini',
+          conf: 0.78,
+        };
+        if (next.coastElapsedSec > 2.2) {
+          next.trackState = 'LOST';
+        }
       }
     }
   } else {
@@ -917,7 +922,7 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   next.prevPitch = state.pitch;
   next.prevRoll = state.roll;
 
-  const useExternal = rthDriving && Boolean(params.externalControl) && params.flightMode !== 'Manual';
+  const useExternal = !rthDriving && Boolean(params.externalControl) && params.flightMode !== 'Manual';
   const hoverBrake = !params.isTracking && !params.preApproachActive && !rthDriving && params.flightMode !== 'Manual';
   const effDecelSlew = hoverBrake ? preset.decelSlew * 2.5 : preset.decelSlew;
   const slewedYaw = useExternal ? rawYaw : applyAsymmetricSlew(state.yaw, rawYaw, dtSec, preset.accelSlew, effDecelSlew);
@@ -947,7 +952,7 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
   next.cmdJerk = clamp(state.cmdJerk * 0.8 + instantJerk * 0.14 * 0.2, 0, 2.5);
 
   // 8. Closed-loop 3D DJI Neo kinematics (DJI Fly app speed envelope: 6 m/s horiz, 0.5–2.0 m/s vert, no geofence)
-  const inertia = 0.22;
+  const inertia = 1 - Math.pow(1 - 0.22, dtSec * 60);
   const gustX = windInfo.speedMs > 0 ? windInfo.speedMs * (0.7 + 0.3 * Math.sin(next.walkPhase * 1.4)) : 0;
   const gustY = windInfo.speedMs > 0 ? windInfo.speedMs * 0.35 * Math.cos(next.walkPhase * 1.1) : 0;
 
@@ -1032,9 +1037,12 @@ export function triggerEmergencyStop(state, nowMs) {
     speedMs: 0,
     dronePitchDeg: 0,
     droneRollDeg: 0,
+    droneYawRate: 0,
+    cmdDelayQueue: [],
     simRthState: 'INACTIVE',
     manualStickOverride: null,
     lastEmergencyAtMs: nowMs,
+    emergencyUntilMs: nowMs + 900,
   };
 }
 

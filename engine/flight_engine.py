@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 
 try:
@@ -454,14 +455,26 @@ class FlightEngine:
                             pxyxy = pboxes.xyxy.cpu().numpy() if pboxes.xyxy is not None else []
                             pcls = pboxes.cls.cpu().numpy() if pboxes.cls is not None else []
                             pconf = pboxes.conf.cpu().numpy() if pboxes.conf is not None else []
+                            fallback_dets = []
                             for idx in range(len(pxyxy)):
                                 bx1, by1, bx2, by2 = [float(v) for v in pxyxy[idx]]
                                 cid = int(pcls[idx])
                                 cname = id_to_class_name.get(cid, "hedef")
                                 if allowed_classes and "car" in allowed_classes and cid in (5, 7):
                                     cname = "car"
+                                tid = idx + 1
+                                fallback_dets.append(SimpleNamespace(
+                                    track_id=tid,
+                                    x1=bx1,
+                                    y1=by1,
+                                    x2=bx2,
+                                    y2=by2,
+                                    conf=float(pconf[idx]),
+                                    cls_id=cid,
+                                    class_name=cname,
+                                ))
                                 dets.append({
-                                    "track_id": idx + 1,
+                                    "track_id": tid,
                                     "x1": round(bx1 * sx, 2),
                                     "y1": round(by1 * sy, 2),
                                     "x2": round(bx2 * sx, 2),
@@ -470,6 +483,8 @@ class FlightEngine:
                                     "className": cname,
                                     "label": cname,
                                 })
+                            if fallback_dets:
+                                self._sim_last_detections = fallback_dets
                     except Exception:
                         pass
                 locked = _scale_det(res.locked_target) if getattr(res, "locked_target", None) is not None else None
@@ -542,6 +557,15 @@ class FlightEngine:
             px = (float(fx) / max(1.0, float(fw))) * float(iw)
             py = (float(fy) / max(1.0, float(fh))) * float(ih)
             det = self._sim_tracker.select_target_at(px, py)
+            if det is None and self._sim_last_detections:
+                for cand in self._sim_last_detections:
+                    if float(cand.x1) <= px <= float(cand.x2) and float(cand.y1) <= py <= float(cand.y2):
+                        det = cand
+                        try:
+                            self._sim_tracker.locked_track_id = int(cand.track_id)
+                        except Exception:
+                            pass
+                        break
             if det is None:
                 self._sim_tracker.clear_target()
                 return {"ok": True, "locked_id": None}

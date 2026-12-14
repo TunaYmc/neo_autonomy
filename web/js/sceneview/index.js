@@ -36,9 +36,10 @@ export async function createSceneViewController(canvasEl, options = {}) {
           nowMs,
           opts.lockedTrackId ?? null,
           opts.lockedBox ?? null,
+          opts.dronePose ?? null,
         );
       } else {
-        tracks = tracker.predictStep(dtSec);
+        tracks = tracker.predictStep(dtSec, camCfg?.syncOffsetMs ?? 0, opts.dronePose ?? null);
       }
       renderer.setLandmarks(opts.landmarks, opts.dronePos, opts.droneYawRad, opts.showLandmarks);
       return renderer.render(tracks, camCfg, dtSec, nowMs, {

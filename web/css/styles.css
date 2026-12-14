@@ -1549,8 +1549,7 @@ input[type="range"].apple-slider::-webkit-slider-thumb:hover {
 .top-floating-bar,
 .floating-banner,
 .bottom-floating-dock,
-.inspector-drawer,
-.modal-backdrop {
+.inspector-drawer {
   z-index: 24;
 }
 

@@ -58,6 +58,33 @@ export function buildPrimitiveGeometry(THREE, kind, targetHeight = 1.4) {
   return geom;
 }
 
+function mergeBakedGeometries(THREE, geometries) {
+  if (!geometries.length) return null;
+  if (geometries.length === 1) return geometries[0];
+  let totalVerts = 0;
+  const nonIndexed = geometries.map((g) => {
+    const ni = g.index ? g.toNonIndexed() : g;
+    if (!ni.attributes?.normal) ni.computeVertexNormals();
+    totalVerts += ni.attributes.position.count;
+    return ni;
+  });
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  let offset = 0;
+  for (const ni of nonIndexed) {
+    const pos = ni.attributes.position.array;
+    const norm = ni.attributes.normal.array;
+    positions.set(pos, offset);
+    normals.set(norm, offset);
+    offset += pos.length;
+    ni.dispose();
+  }
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  return merged;
+}
+
 export async function loadSceneAssets(THREE, GLTFLoader, manifest, onWarning = null) {
   const loader = new GLTFLoader();
   const classes = manifest?.classes || FALLBACK_MANIFEST.classes;
@@ -89,15 +116,22 @@ export async function loadSceneAssets(THREE, GLTFLoader, manifest, onWarning = n
         const size = new THREE.Vector3();
         box.getSize(size);
         const normScale = hTarget / Math.max(0.05, size.y);
+        const cx = (box.min.x + box.max.x) * 0.5;
+        const cy = box.min.y;
+        const cz = (box.min.z + box.max.z) * 0.5;
+        const parts = [];
         clone.traverse((child) => {
-          if (child.isMesh && !geom && child.geometry) {
-            geom = child.geometry.clone();
-            if (geom.attributes?.color) geom.deleteAttribute('color');
-            if (!geom.attributes?.normal) geom.computeVertexNormals();
-            geom.translate(-(box.min.x + box.max.x) * 0.5, -box.min.y, -(box.min.z + box.max.z) * 0.5);
-            geom.scale(normScale, normScale, normScale);
+          if (child.isMesh && child.geometry) {
+            const part = child.geometry.clone();
+            if (part.attributes?.color) part.deleteAttribute('color');
+            part.applyMatrix4(child.matrixWorld);
+            part.translate(-cx, -cy, -cz);
+            part.scale(normScale, normScale, normScale);
+            if (!part.attributes?.normal) part.computeVertexNormals();
+            parts.push(part);
           }
         });
+        geom = mergeBakedGeometries(THREE, parts);
       } catch (err) {
         fallbackCount += 1;
         console.warn(`[SceneView] Model yüklenemedi (${glbPath}), ilkel şekle düşülüyor:`, err);

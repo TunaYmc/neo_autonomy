@@ -317,7 +317,7 @@ def create_app(
         body = await request.json()
         fx = float(body.get("fx", -1))
         fy = float(body.get("fy", -1))
-        res = engine.select_simulation_target(fx, fy)
+        res = await asyncio.to_thread(engine.select_simulation_target, fx, fy)
         return JSONResponse(res)
 
     @app.post("/api/sim/rth")
@@ -328,7 +328,7 @@ def create_app(
         body = await request.json()
         action = str(body.get("action", "step"))
         dt = float(body.get("dt", 0.05))
-        res = engine.step_simulation_rth(action=action, dt=dt)
+        res = await asyncio.to_thread(engine.step_simulation_rth, action=action, dt=dt)
         return JSONResponse(res)
 
     @app.post("/api/sim/pilot_save")

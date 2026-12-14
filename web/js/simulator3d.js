@@ -61,7 +61,10 @@ export class Simulator3D {
     this.wall.castShadow = true;
     this.scene.add(this.wall);
     this.setQuality('medium');
-    this.canvas.addEventListener('webglcontextlost', (event) => { event.preventDefault(); this.available = false; });
+    this._onContextLost = (event) => { event.preventDefault(); this.available = false; };
+    this._onContextRestored = () => { this.available = Boolean(this.models); };
+    this.canvas.addEventListener('webglcontextlost', this._onContextLost);
+    this.canvas.addEventListener('webglcontextrestored', this._onContextRestored);
     this.available = false;
   }
 
@@ -272,5 +275,22 @@ export class Simulator3D {
     this.camera.rotateZ(-(sim.droneRollDeg || 0) * Math.PI / 180 * .45);
     this.renderer.render(this.scene, this.camera);
     return true;
+  }
+
+  dispose() {
+    this.available = false;
+    if (this.canvas) {
+      if (this._onContextLost) this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
+      if (this._onContextRestored) this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored);
+    }
+    this.mixers.forEach((m) => m.mixer?.stopAllAction?.());
+    this.mixers = [];
+    this.scene?.traverse?.((obj) => {
+      obj.geometry?.dispose?.();
+      if (Array.isArray(obj.material)) obj.material.forEach((m) => m?.dispose?.());
+      else obj.material?.dispose?.();
+    });
+    this.groups.clear();
+    this.renderer?.dispose?.();
   }
 }

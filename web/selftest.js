@@ -7,6 +7,8 @@ import {
   createInitialSimState,
   isPointOccludedBy3DWorld,
   projectWorldToScreen,
+  unprojectScreenToGround,
+  rayIntersectsAABB,
   computePDControl,
   stepSimulator,
   triggerEmergencyStop,
@@ -291,6 +293,47 @@ test("sceneview manifest fallback, warmup window & SCENE_VIEW_ENABLED flag", () 
   assert(computeMjpegWarmupState(1000, 1500, 1500) === true, "warmup active inside 1.5s");
   assert(computeMjpegWarmupState(1000, 2600, 1500) === false, "warmup ends after 1.5s");
   assert(typeof SCENE_VIEW_ENABLED === "boolean", "SCENE_VIEW_ENABLED flag exported");
+});
+
+test("sceneview.tracker syncOffsetMs forward prediction & flightEngine emergency/car fixes", () => {
+  const tr = new SceneObjectTracker();
+  tr.update([{ track_id: 7, cls_id: 2, bbox: [580, 220, 700, 340] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1000, 7);
+  const moved = tr.update([{ track_id: 7, cls_id: 2, bbox: [590, 210, 710, 330] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1100, 7);
+  const lead = tr.getSortedTracks(250);
+  assert(moved.length === 1 && lead.length === 1 && lead[0].isLocked === true, "locked track kept with syncOffsetMs");
+  assert(lead[0].z !== moved[0].z || lead[0].x !== moved[0].x, "syncOffsetMs shifts predicted position");
+
+  let sim = createInitialSimState();
+  sim.scenario = "car";
+  sim.lockedTargetId = "person_1";
+  const carRes = stepSimulator(sim, { flightMode: "Follow", profile: "Dengeli", scenario: "car", isTracking: false }, {}, 1 / 60, false);
+  assert(carRes.nextState.lockedTargetId === "person_1", "car scenario preserves manual target lock");
+
+  sim.cmdDelayQueue = [{ yaw: 0.5, pitch: 0.5, roll: 0, throttle: 0 }];
+  sim.droneYawRate = 45;
+  const estop = triggerEmergencyStop(sim, 2000);
+  assert(Array.isArray(estop.cmdDelayQueue) && estop.cmdDelayQueue.length === 0, "emergency stop clears cmdDelayQueue");
+  assert(estop.droneYawRate === 0, "emergency stop zeros droneYawRate");
+});
+
+test("deep audit: unprojectScreenToGround, roll sign, diagonal wall AABB, NaN guard & world-frame tracker", () => {
+  const unproj = unprojectScreenToGround(VIEWPORT_WIDTH / 2, VIEWPORT_HEIGHT / 2, { x: 0, y: 0, z: 3.2 }, 0, 0.875);
+  assert(unproj.y > 5.5 && unproj.y < 8.5, `center unproject depth should be ~6.97m, got ${unproj.y}`);
+
+  const p0 = projectWorldToScreen({ x: 3, y: 8, z: 1 }, { x: 0, y: 0, z: 3.2 }, 0, -0.34, 0, 0);
+  const pRoll = projectWorldToScreen({ x: 3, y: 8, z: 1 }, { x: 0, y: 0, z: 3.2 }, 0, -0.34, 0, 15);
+  assert(pRoll.y < p0.y, "positive droneRollDeg lifts right-side target up on screen (smaller sy)");
+
+  const wallHit = rayIntersectsAABB({ x: 0, y: 0, z: 1 }, { x: 8, y: 8, z: 1 }, 4, 4, 1, 2.2, 0.45, 2.5, Math.PI / 4);
+  assert(wallHit === true, "diagonal occlusion wall intersects LOS");
+
+  const nanProj = projectBboxToGround([580, 220, 700, 340], 1280, 576, { camHeightM: NaN, pitchRad: NaN, focalPx: NaN, k1: NaN }, "person");
+  assert(nanProj !== null && Number.isFinite(nanProj.x) && Number.isFinite(nanProj.z), "NaN camCfg falls back safely");
+
+  const tr = new SceneObjectTracker();
+  tr.update([{ track_id: 9, cls_id: 0, bbox: [610, 220, 670, 360] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1000, null, null, { x: 0, y: 0, yawRad: 0 });
+  const predLead = tr.predictStep(0.016, 200, { x: 0, y: 0, yawRad: 0.2 });
+  assert(predLead.length === 1 && Number.isFinite(predLead[0].x), "predictStep with syncOffsetMs and dronePose succeeds");
 });
 
 const listEl = document.getElementById("selftestList");

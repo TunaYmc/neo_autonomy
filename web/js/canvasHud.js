@@ -190,7 +190,12 @@ export function renderHudCanvas(canvas, ctx, frameState) {
   }
 
   if (frameState.cropGuideVisible && frameState.sceneCamera) {
-    const c = frameState.sceneCamera.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+    const rawC = frameState.sceneCamera.cropRect || { x: 0, y: 0, w: 1, h: 1 };
+    const cx = Math.max(0, Math.min(0.85, Number(rawC.x) || 0));
+    const cy = Math.max(0, Math.min(0.85, Number(rawC.y) || 0));
+    const cw = Math.max(0.1, Math.min(1 - cx, Number(rawC.w) || 1));
+    const ch = Math.max(0.1, Math.min(1 - cy, Number(rawC.h) || 1));
+    const c = { x: cx, y: cy, w: cw, h: ch };
     ctx.save();
     ctx.strokeStyle = '#64D2FF';
     ctx.lineWidth = 2;

@@ -47,16 +47,52 @@ const DEFAULT_SCENE_PREFS = {
   hudExclusionZones: [],
 };
 
+function finiteOr(v, fallback, min = -Infinity, max = Infinity) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 function loadScenePrefs() {
   try {
     const raw = localStorage.getItem(SCENE_PREFS_KEY);
     if (!raw) return { ...DEFAULT_SCENE_PREFS, cropRect: { ...DEFAULT_SCENE_PREFS.cropRect }, hudExclusionZones: [] };
     const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_SCENE_PREFS, cropRect: { ...DEFAULT_SCENE_PREFS.cropRect }, hudExclusionZones: [] };
+    }
+    const rawCrop = parsed.cropRect && typeof parsed.cropRect === 'object' && !Array.isArray(parsed.cropRect) ? parsed.cropRect : {};
+    const cx = finiteOr(rawCrop.x, 0, 0, 0.85);
+    const cy = finiteOr(rawCrop.y, 0, 0, 0.85);
+    const cw = finiteOr(rawCrop.w, 1, 0.1, 1 - cx);
+    const ch = finiteOr(rawCrop.h, 1, 0.1, 1 - cy);
+    const rawZones = Array.isArray(parsed.hudExclusionZones) ? parsed.hudExclusionZones : [];
+    const zones = rawZones
+      .filter((z) => z && typeof z === 'object' && !Array.isArray(z))
+      .map((z) => {
+        const zx = finiteOr(z.x, 0, 0, 0.99);
+        const zy = finiteOr(z.y, 0, 0, 0.99);
+        return {
+          x: zx,
+          y: zy,
+          w: finiteOr(z.w, 0.1, 0.01, 1 - zx),
+          h: finiteOr(z.h, 0.1, 0.01, 1 - zy),
+        };
+      });
     return {
-      ...DEFAULT_SCENE_PREFS,
-      ...parsed,
-      cropRect: { ...DEFAULT_SCENE_PREFS.cropRect, ...(parsed?.cropRect || {}) },
-      hudExclusionZones: Array.isArray(parsed?.hudExclusionZones) ? parsed.hudExclusionZones : [],
+      viewMode: ['live', 'hybrid', 'scene'].includes(parsed.viewMode) ? parsed.viewMode : DEFAULT_SCENE_PREFS.viewMode,
+      hybridOpacity: finiteOr(parsed.hybridOpacity, DEFAULT_SCENE_PREFS.hybridOpacity, 0, 100),
+      quality: ['low', 'medium', 'high'].includes(parsed.quality) ? parsed.quality : DEFAULT_SCENE_PREFS.quality,
+      camPreset: ['near', 'medium', 'far'].includes(parsed.camPreset) ? parsed.camPreset : DEFAULT_SCENE_PREFS.camPreset,
+      showGrid: parsed.showGrid !== undefined ? Boolean(parsed.showGrid) : DEFAULT_SCENE_PREFS.showGrid,
+      camHeightM: finiteOr(parsed.camHeightM, DEFAULT_SCENE_PREFS.camHeightM, 0.5, 60),
+      pitchRad: finiteOr(parsed.pitchRad, DEFAULT_SCENE_PREFS.pitchRad, -1.35, 0.45),
+      focalPx: finiteOr(parsed.focalPx, DEFAULT_SCENE_PREFS.focalPx, 220, 2400),
+      k1: finiteOr(parsed.k1, DEFAULT_SCENE_PREFS.k1, -0.5, 0.5),
+      syncOffsetMs: finiteOr(parsed.syncOffsetMs, DEFAULT_SCENE_PREFS.syncOffsetMs, -500, 500),
+      showLandmarks: Boolean(parsed.showLandmarks),
+      cropRect: { x: cx, y: cy, w: cw, h: ch },
+      hudExclusionZones: zones,
     };
   } catch {
     return { ...DEFAULT_SCENE_PREFS, cropRect: { ...DEFAULT_SCENE_PREFS.cropRect }, hudExclusionZones: [] };
@@ -372,6 +408,7 @@ const wsClient = new GcsWsClient({
         box: scaleBboxToLogical(d.bbox, fw, fh, { label: d.label, conf: d.conf }),
       }))
       .filter((d) => d.box !== null);
+    liveDetectionsSeq += 1;
 
     const lockedEntry = state.liveDetections.find((d) => d.track_id === state.liveLockedId) || null;
     state.liveBbox = lockedEntry ? lockedEntry.box : null;
@@ -691,13 +728,29 @@ function setFlightModeUi(mode, emitCommand = true) {
   }
   circleParamsBox.hidden = mode !== 'Circle';
   if (emitCommand && state.operatingMode === 'simulator') {
+    const wasRth = state.simRthActive;
     state.isTracking = false;
     state.preApproachActive = false;
     state.simRthActive = false;
-  state.simYoloLockedId = null;
+    state.simYoloLockedId = null;
+    simInferEpoch += 1;
     state.simState.simRthState = 'INACTIVE';
     state.simState.manualStickOverride = null;
     syncTrackingButtonUi();
+    if (state.simYoloActive) {
+      fetch('/api/sim/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fx: -1, fy: -1 }),
+      }).catch(() => {});
+    }
+    if (wasRth) {
+      fetch('/api/sim/rth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel' }),
+      }).catch(() => {});
+    }
   }
   if (emitCommand && state.operatingMode === 'live_ws') {
     sendWs('set_flight_mode', { mode: UI_TO_MODE[mode] || 'FOLLOW' });
@@ -765,9 +818,25 @@ function handleEmergencyStop() {
   syncTrackingButtonUi();
 
   if (state.operatingMode === 'simulator') {
+    const wasRth = state.simRthActive;
     state.simRthActive = false;
-  state.simYoloLockedId = null;
+    state.simYoloLockedId = null;
+    simInferEpoch += 1;
     state.simState = triggerEmergencyStop(state.simState, Date.now());
+    if (state.simYoloActive) {
+      fetch('/api/sim/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fx: -1, fy: -1 }),
+      }).catch(() => {});
+    }
+    if (wasRth) {
+      fetch('/api/sim/rth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel' }),
+      }).catch(() => {});
+    }
   } else {
     state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
     state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
@@ -952,24 +1021,24 @@ opModeSegment.addEventListener('click', async (e) => {
 });
 
 function connectLiveWsAndVideo() {
-  if (state.viewMode === 'scene') {
+  if (state.viewMode === 'scene' || state.operatingMode === 'simulator') {
     state.mjpegReady = false;
     state.mjpegImg.removeAttribute('src');
-    return;
-  }
-  const mjpegUrl = '/video';
-  if (mjpegUrl) {
-    state.mjpegReady = false;
-    state.mjpegImg.onload = () => {
-      state.mjpegReady = true;
-    };
-    state.mjpegImg.onerror = () => {
-      state.mjpegReady = false;
-    };
-    state.mjpegImg.src = mjpegUrl;
   } else {
-    state.mjpegReady = false;
-    state.mjpegImg.removeAttribute('src');
+    const mjpegUrl = '/video';
+    if (mjpegUrl) {
+      state.mjpegReady = false;
+      state.mjpegImg.onload = () => {
+        state.mjpegReady = true;
+      };
+      state.mjpegImg.onerror = () => {
+        state.mjpegReady = false;
+      };
+      state.mjpegImg.src = mjpegUrl;
+    } else {
+      state.mjpegReady = false;
+      state.mjpegImg.removeAttribute('src');
+    }
   }
   if (
     state.wsStatus !== 'connected' &&
@@ -1008,16 +1077,28 @@ function toggleSimulatorTracking() {
   state.isTracking = next;
   state.preApproachActive = false;
   if (!next) {
+    const wasRth = state.simRthActive;
     state.simRthActive = false;
-  state.simYoloLockedId = null;
+    state.simYoloLockedId = null;
+    simInferEpoch += 1;
     state.simState.simRthState = 'INACTIVE';
     state.simState.manualStickOverride = null;
+    if (state.simYoloActive) {
+      fetch('/api/sim/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fx: -1, fy: -1 }),
+      }).catch(() => {});
+    }
+    if (wasRth) {
+      fetch('/api/sim/rth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel' }),
+      }).catch(() => {});
+    }
   }
   syncTrackingButtonUi();
-  if (next && state.simState.trackState === 'IDLE') {
-    state.simState.trackState = 'LOCKED';
-    state.simState.emaBbox = state.simState.rawBbox ? { ...state.simState.rawBbox } : null;
-  }
 }
 
 // Primary Start/Stop Tracking
@@ -1327,12 +1408,28 @@ simQualitySelect?.addEventListener('change', () => {
 });
 
 btnSimReset?.addEventListener('click', () => {
+  const wasRth = state.simRthActive;
   state.isTracking = false;
   state.preApproachActive = false;
   state.simRthActive = false;
   state.simYoloLockedId = null;
+  simInferEpoch += 1;
   simRthData = null;
   simRthInFlight = false;
+  if (state.simYoloActive) {
+    fetch('/api/sim/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fx: -1, fy: -1 }),
+    }).catch(() => {});
+  }
+  if (wasRth) {
+    fetch('/api/sim/rth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'cancel' }),
+    }).catch(() => {});
+  }
   state.blackboxManualRecording = false;
   state.autoWalk = false;
   state.simScenario = 'idle';
@@ -1493,13 +1590,15 @@ canvas.addEventListener('pointerdown', (e) => {
         state.simState.kalmanVy = 0;
         state.simState.trackState = 'LOCKED';
         state.simYoloLockedId = Number.isFinite(hitDet.track_id) ? hitDet.track_id : null;
+        simInferEpoch += 1;
+        const clickEpoch = simInferEpoch;
         fetch('/api/sim/select', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ fx: x, fy: y }),
         })
           .then((r) => r.json())
-          .then((res) => { if (res?.ok && res.locked_id != null) state.simYoloLockedId = res.locked_id; })
+          .then((res) => { if (clickEpoch === simInferEpoch && res?.ok && res.locked_id != null) state.simYoloLockedId = res.locked_id; })
           .catch(() => {});
         showToast(`YOLO hedef kilitlendi: ${hitDet.className || 'hedef'}`);
         return;
@@ -1511,6 +1610,7 @@ canvas.addEventListener('pointerdown', (e) => {
     state.simState.emaBbox = null;
     state.simState.kalmanPredBbox = null;
     state.simYoloLockedId = null;
+    simInferEpoch += 1;
     if (state.simYoloActive) {
       fetch('/api/sim/select', {
         method: 'POST',
@@ -1631,6 +1731,7 @@ canvas.addEventListener('pointercancel', handleCanvasPointerUp);
 function getActiveModal() {
   if (!blackboxModal.hidden) return blackboxModal;
   if (!guideModal.hidden) return guideModal;
+  if (diagModal && !diagModal.hidden) return diagModal;
   return null;
 }
 
@@ -2175,7 +2276,7 @@ function updateSimulationRth(now) {
 
 function updateSimulationController(now) {
   const box = state.simState.emaBbox || state.simState.rawBbox;
-  const active = state.isTracking && state.flightMode !== 'Manual' && state.simState.trackState === 'LOCKED' && box && state.wsStatus === 'connected';
+  const active = !state.simRthActive && state.isTracking && state.flightMode !== 'Manual' && state.simState.trackState === 'LOCKED' && box && state.wsStatus === 'connected';
   if (!active) {
     simPdOutput = null;
     if (simPdWasActive && state.wsStatus === 'connected') wsClient.sendCommand('simulation_pd_reset', {});
@@ -2206,6 +2307,10 @@ function updateSimulationController(now) {
 let simYoloInFlight = false;
 let simYoloLastReq = 0;
 let simYoloResultAt = 0;
+let simInferEpoch = 0;
+let liveDetectionsSeq = 0;
+let simDetectionsSeq = 0;
+let lastSceneDetSeq = -1;
 const simInferCanvas = document.createElement('canvas');
 simInferCanvas.width = 960;
 simInferCanvas.height = 432;
@@ -2233,6 +2338,10 @@ function updateSimulationYolo(now) {
   simYoloLastReq = now;
   simYoloInFlight = true;
   if (!simulator3d?.available) { simYoloInFlight = false; state.simYoloActive = false; state.simYoloReason = '3d_unavailable'; return; }
+  if (state.viewMode === 'scene') {
+    try { simulator3d.render(state.simState); } catch {}
+  }
+  const reqEpoch = simInferEpoch;
   simInferCtx.clearRect(0, 0, simInferCanvas.width, simInferCanvas.height);
   simInferCtx.drawImage(simulator3d.canvas, 0, 0, simInferCanvas.width, simInferCanvas.height);
   simInferCanvas.toBlob(
@@ -2251,16 +2360,20 @@ function updateSimulationYolo(now) {
           body: blob,
         });
         if (!res.ok) {
-          state.simYoloActive = false;
-          state.simYoloDetections = null;
-          state.simYoloReason = `http_${res.status}`;
+          if (reqEpoch === simInferEpoch) {
+            state.simYoloActive = false;
+            state.simYoloDetections = null;
+            state.simYoloReason = `http_${res.status}`;
+          }
           return;
         }
         const data = await res.json();
+        if (reqEpoch !== simInferEpoch) return;
         if (data?.ok && state.operatingMode === 'simulator') {
           state.simYoloActive = true;
           state.simYoloDetections = Array.isArray(data.detections) ? data.detections : [];
           state.simYoloLockedId = data.locked_track_id ?? null;
+          simDetectionsSeq += 1;
           simYoloResultAt = performance.now();
           state.simYoloReason = state.simYoloDetections.length > 0 ? 'matched' : 'zero_detections';
           if (Number.isFinite(data.inf_ms)) state.simYoloInfMs = data.inf_ms;
@@ -2322,7 +2435,9 @@ function loop(now) {
 
   if (state.operatingMode === 'simulator') {
     if (simulator3d?.available) {
-      try { simulator3d.render(state.simState); } catch { simulator3d.available = false; state.isTracking = false; showToast('3D görüntü kesildi; takip durduruldu.'); }
+      if (state.viewMode !== 'scene') {
+        try { simulator3d.render(state.simState); } catch { simulator3d.available = false; state.isTracking = false; showToast('3D görüntü kesildi; takip durduruldu.'); }
+      }
     } else {
       if (state.isTracking || state.simRthActive) showToast('3D görüntü kullanılamıyor; simülasyon kontrolü durduruldu.');
       state.isTracking = false;
@@ -2349,7 +2464,7 @@ function loop(now) {
         syncTrackingButtonUi();
         showToast('Kumanda müdahalesi: Manuel kontrole geçildi');
       }
-      if (state.flightMode === 'Manual') {
+      if (state.flightMode === 'Manual' && dragCtx.type !== 'left_stick' && dragCtx.type !== 'right_stick') {
         state.simState.manualStickOverride = { leftX: gp.lx, leftY: -gp.ly, rightX: gp.rx, rightY: -gp.ry };
       }
     } else if ((dragCtx.type === 'left_stick' || dragCtx.type === 'right_stick') && (state.isTracking || state.preApproachActive || state.simRthActive)) {
@@ -2387,7 +2502,7 @@ function loop(now) {
       realisticLink: true,
       lockedTrackId: state.simYoloLockedId ?? null,
       externalDetections: state.simYoloActive ? state.simYoloDetections : null,
-      externalControl: simRthStick || (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || { yaw: 0, pitch: 0, roll: 0, throttle: 0 },
+      externalControl: simRthStick || (state.isTracking && state.simState.trackState === 'LOCKED' && now - simPdOutputAt < 250 && simPdOutput) || null,
     };
 
     const { nextState, preApproachCompleted } = stepSimulator(
@@ -2516,15 +2631,21 @@ function loop(now) {
     try {
       const fw = isSim ? VIEWPORT_WIDTH : (state.liveFrameW || VIEWPORT_WIDTH);
       const fh = isSim ? VIEWPORT_HEIGHT : (state.liveFrameH || VIEWPORT_HEIGHT);
+      const useSimYolo = isSim && state.simDetectorMode !== '3d_only' && state.simYoloActive && Array.isArray(state.simYoloDetections);
+      const detSeq = isSim ? (useSimYolo ? simDetectionsSeq : -1) : liveDetectionsSeq;
+      const hasNewDetections = isSim ? (useSimYolo ? detSeq !== lastSceneDetSeq : true) : detSeq !== lastSceneDetSeq;
+      lastSceneDetSeq = detSeq;
       const dets = isSim
-        ? (state.simDetectorMode !== '3d_only' && state.simYoloActive && Array.isArray(state.simYoloDetections)
+        ? (useSimYolo
             ? state.simYoloDetections
-            : (state.simState.targets || []).filter((t) => t.bbox && !t.occluded).map((t) => ({ track_id: t.id === 'person_1' ? 1 : t.id === 'person_2' ? 2 : 3, className: t.className, bbox: [t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2] })))
+            : (state.simState.targets || []).filter((t) => t.bbox && !t.occluded).map((t, idx) => ({ track_id: t.id === 'person_1' ? 1 : t.id === 'person_2' ? 2 : 100 + idx, className: t.className, bbox: [t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2] })))
         : (state.liveDetections || []).map((d) => ({ track_id: d.track_id, label: d.label, conf: d.conf, bbox: [d.box.x1 * (fw / VIEWPORT_WIDTH), d.box.y1 * (fh / VIEWPORT_HEIGHT), d.box.x2 * (fw / VIEWPORT_WIDTH), d.box.y2 * (fh / VIEWPORT_HEIGHT)] }));
       sceneViewCtrl.updateAndRender(dets, fw, fh, scenePrefs, {
         nowMs: now,
         dtSec,
-        lockedTrackId: isSim ? null : state.liveLockedId,
+        hasNewDetections,
+        dronePose: isSim && state.simState?.dronePos ? { x: state.simState.dronePos.x, y: state.simState.dronePos.y, yawRad: state.simState.droneYawRad || 0 } : null,
+        lockedTrackId: isSim ? (state.simYoloLockedId ?? null) : state.liveLockedId,
         lockedBox: isSim ? (state.simState.emaBbox || state.simState.rawBbox) : null,
         inspectorOpen: state.inspectorOpen,
         videoRect: computeHudTransform(window.innerWidth, window.innerHeight, state.inspectorOpen),
@@ -2649,7 +2770,7 @@ function triggerTabCloseHover() {
   state.simYoloLockedId = null;
   if (state.wsStatus === 'connected') {
     try {
-      wsClient.sendCommand('emergency_stop', {});
+      wsClient.sendCommand(state.operatingMode === 'simulator' ? 'stop_control' : 'emergency_stop', {});
     } catch {}
   }
   try {
@@ -2720,11 +2841,15 @@ function setViewMode(mode) {
   if (sceneClickHint) sceneClickHint.hidden = next !== 'scene';
 
   if (next === 'scene') {
+    drawingHudZone = false;
+    hudZoneDraft = null;
     state.mjpegReady = false;
     state.mjpegImg.removeAttribute('src');
   } else if (prev === 'scene') {
     mjpegWarmupUntilMs = performance.now() + 1500;
-    connectLiveWsAndVideo();
+    if (state.operatingMode !== 'simulator') {
+      connectLiveWsAndVideo();
+    }
   }
 
   if (next !== 'live') {

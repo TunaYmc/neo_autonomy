@@ -132,11 +132,15 @@ export function projectBboxToGround(box, frameW, frameH, camCfg = DEFAULT_SCENE_
   const px0 = cx0 + cw * 0.5;
   const py0 = cy0 + ch * 0.5;
 
-  const baseFocal = clamp(Number(camCfg?.focalPx) || 816, 220, 2400);
+  const rawFocal = Number(camCfg?.focalPx);
+  const baseFocal = clamp(Number.isFinite(rawFocal) ? rawFocal : 816, 220, 2400);
   const f = baseFocal * (ch / 576);
-  const camHeightM = clamp(Number(camCfg?.camHeightM) || 3.5, 0.5, 60);
-  const pitchRad = clamp(Number(camCfg?.pitchRad ?? -0.34), -1.35, 0.45);
-  const k1 = clamp(Number(camCfg?.k1) || 0, -0.5, 0.5);
+  const rawCamH = Number(camCfg?.camHeightM);
+  const camHeightM = clamp(Number.isFinite(rawCamH) ? rawCamH : 3.5, 0.5, 60);
+  const rawPitch = Number(camCfg?.pitchRad);
+  const pitchRad = clamp(Number.isFinite(rawPitch) ? rawPitch : -0.34, -1.35, 0.45);
+  const rawK1 = Number(camCfg?.k1);
+  const k1 = clamp(Number.isFinite(rawK1) ? rawK1 : 0, -0.5, 0.5);
 
   const u = (x1 + x2) * 0.5;
   const v = y2; // bottom-center touches ground
