@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "left_joystick": {
+    "cx_ratio": 0.25,
+    "cy_ratio": 0.72,
+    "radius_ratio": 0.14
+  },
+  "right_joystick": {
+    "cx_ratio": 0.75,
+    "cy_ratio": 0.72,
+    "radius_ratio": 0.14
+  },
+  "notes": "Örnek kalibrasyon profili. Kendi telefon çözünürlüğünüz için web arayüzünden otomatik veya manuel kalibrasyon yapın."
+}

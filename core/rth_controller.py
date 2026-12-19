@@ -221,7 +221,6 @@ class RTHController:
                     if self.config.rth_approach_enabled and not self._safe_mode_active:
                         self.state = "VISUAL_APPROACH"
                         self._approach_lost_frames = 0
-                        self._last_approach_cx = float(climb_det.cx)
                         return RTHStepOutput(
                             state="VISUAL_APPROACH",
                             pitch_pct=float(self.config.rth_approach_speed_pct),

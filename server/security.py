@@ -39,11 +39,13 @@ def build_security_headers(port: int) -> Dict[str, str]:
         "img-src 'self' data: blob:; "
         f"connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; "
         "style-src 'self'; "
-        "script-src 'self'"
+        "script-src 'self'; "
+        "frame-ancestors 'none'"
     )
     return {
         "Content-Security-Policy": csp,
         "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
     }
 

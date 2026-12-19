@@ -324,7 +324,7 @@ function scaleBboxToLogical(bbox, fw, fh, extra = {}) {
   const y = bbox[1] * sy;
   const w = Math.max(4, (bbox[2] - bbox[0]) * sx);
   const h = Math.max(4, (bbox[3] - bbox[1]) * sy);
-  return { x, y, w, h, ...extra };
+  return { x, y, w, h, x1: x, y1: y, x2: x + w, y2: y + h, ...extra };
 }
 
 const wsClient = new GcsWsClient({
@@ -416,7 +416,16 @@ const wsClient = new GcsWsClient({
     if (Array.isArray(snap.coasting_point) && snap.coasting_point.length === 2) {
       const cx = snap.coasting_point[0] * sx;
       const cy = snap.coasting_point[1] * sy;
-      state.liveKalmanPred = { x: cx - 35, y: cy - 60, w: 70, h: 120 };
+      state.liveKalmanPred = {
+        x: cx - 35,
+        y: cy - 60,
+        w: 70,
+        h: 120,
+        x1: cx - 35,
+        y1: cy - 60,
+        x2: cx + 35,
+        y2: cy + 60,
+      };
     } else {
       state.liveKalmanPred = null;
     }
@@ -1748,6 +1757,10 @@ function openModal(modalEl) {
 
 function closeModal(modalEl) {
   modalEl.hidden = true;
+  if (typeof diagModal !== 'undefined' && modalEl === diagModal && typeof diagPollTimer !== 'undefined' && diagPollTimer !== null) {
+    clearInterval(diagPollTimer);
+    diagPollTimer = null;
+  }
   if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
     lastFocusedBeforeModal.focus();
   }
@@ -1807,13 +1820,13 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (e.key === 'g' || e.key === 'G') {
+  if ((e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     handleBookmark();
     return;
   }
 
-  if ((e.key === 'r' || e.key === 'R') && !e.repeat) {
+  if ((e.key === 'r' || e.key === 'R') && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     if (state.operatingMode === 'simulator') {
       toggleSimRth();
@@ -2904,7 +2917,8 @@ viewModeSegment?.addEventListener('click', (e) => {
   if (cntEl) cntEl.textContent = String(scenePrefs.hudExclusionZones.length);
 
   opIn?.addEventListener('input', () => {
-    scenePrefs.hybridOpacity = clamp(Number(opIn.value) || 45, 0, 100);
+    const rawOp = Number(opIn.value);
+    scenePrefs.hybridOpacity = clamp(Number.isFinite(rawOp) ? rawOp : 45, 0, 100);
     if (opVal) opVal.textContent = `${scenePrefs.hybridOpacity}%`;
     if (hybridVideoDimmer && state.viewMode === 'hybrid') {
       hybridVideoDimmer.style.background = `rgba(0, 0, 0, ${(100 - scenePrefs.hybridOpacity) / 100})`;
@@ -2920,10 +2934,26 @@ viewModeSegment?.addEventListener('click', (e) => {
       /** @type {HTMLElement} */ (btn).blur();
     });
   });
-  hIn?.addEventListener('change', () => { scenePrefs.camHeightM = clamp(Number(hIn.value) || 3.5, 0.5, 60); saveScenePrefs(); });
-  pIn?.addEventListener('change', () => { scenePrefs.pitchRad = (clamp(Number(pIn.value) || -19, -75, 20) * Math.PI) / 180; saveScenePrefs(); });
-  fIn?.addEventListener('change', () => { scenePrefs.focalPx = clamp(Number(fIn.value) || 816, 240, 2000); saveScenePrefs(); });
-  kIn?.addEventListener('change', () => { scenePrefs.k1 = clamp(Number(kIn.value) || 0, -0.5, 0.5); saveScenePrefs(); });
+  hIn?.addEventListener('change', () => {
+    const v = Number(hIn.value);
+    scenePrefs.camHeightM = clamp(Number.isFinite(v) ? v : 3.5, 0.5, 60);
+    saveScenePrefs();
+  });
+  pIn?.addEventListener('change', () => {
+    const v = Number(pIn.value);
+    scenePrefs.pitchRad = (clamp(Number.isFinite(v) ? v : -19, -75, 20) * Math.PI) / 180;
+    saveScenePrefs();
+  });
+  fIn?.addEventListener('change', () => {
+    const v = Number(fIn.value);
+    scenePrefs.focalPx = clamp(Number.isFinite(v) ? v : 816, 240, 2000);
+    saveScenePrefs();
+  });
+  kIn?.addEventListener('change', () => {
+    const v = Number(kIn.value);
+    scenePrefs.k1 = clamp(Number.isFinite(v) ? v : 0, -0.5, 0.5);
+    saveScenePrefs();
+  });
   sIn?.addEventListener('change', () => { scenePrefs.syncOffsetMs = clamp(Number(sIn.value) || 0, -500, 500); saveScenePrefs(); });
   camSel?.addEventListener('change', () => {
     scenePrefs.camPreset = camSel.value || 'medium';

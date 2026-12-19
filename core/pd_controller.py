@@ -151,6 +151,7 @@ class PDController:
         self._vel_pitch = 0.0
         self._vel_yaw = 0.0
         self._filt_d_err_x = 0.0
+        self._filt_d_err_y = 0.0
         self._filt_d_area_err = 0.0
         self._last_target_roll = 0.0
         self._last_target_pitch = 0.0

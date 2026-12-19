@@ -107,7 +107,11 @@ export async function loadSceneAssets(THREE, GLTFLoader, manifest, onWarning = n
       const glbPath = source.slice(4);
       try {
         if (!sharedGlbPromiseCache.has(glbPath)) {
-          sharedGlbPromiseCache.set(glbPath, loader.loadAsync(glbPath));
+          const p = loader.loadAsync(glbPath).catch((err) => {
+            sharedGlbPromiseCache.delete(glbPath);
+            throw err;
+          });
+          sharedGlbPromiseCache.set(glbPath, p);
         }
         const gltf = await sharedGlbPromiseCache.get(glbPath);
         const clone = gltf.scene.clone(true);

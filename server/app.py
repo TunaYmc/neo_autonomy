@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from contextlib import asynccontextmanager
 import json
 import mimetypes
-import os
 from pathlib import Path
 import time
-from typing import Any, Deque, Dict, Optional, Set
+from typing import Any, Callable, Dict, Optional, Set
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -170,6 +168,10 @@ def create_app(
 
     @app.middleware("http")
     async def _security_headers_mw(request: Request, call_next):
+        if request.url.path.startswith("/api/"):
+            host_hdr = request.headers.get("host", "")
+            if host_hdr and not is_allowed_host(host_hdr, port):
+                return JSONResponse({"detail": "forbidden_host"}, status_code=403)
         response = await call_next(request)
         for k, v in sec_headers.items():
             response.headers[k] = v
@@ -234,7 +236,9 @@ def create_app(
             if total > 250 * 1024 * 1024:
                 raise HTTPException(status_code=413, detail="file_too_large")
             chunks.append(chunk)
-        ok, saved_name, reason = save_streamed_upload(uploads_root, orig_name, chunks)
+        ok, saved_name, reason = await asyncio.to_thread(
+            save_streamed_upload, uploads_root, orig_name, chunks
+        )
         if not ok:
             code = 413 if reason == "file_too_large" else 400
             raise HTTPException(status_code=code, detail=reason)
@@ -275,7 +279,7 @@ def create_app(
         adb = getattr(engine, "adb", None)
         if adb is not None and hasattr(adb, "release_touch"):
             try:
-                adb.release_touch(emergency=True)
+                await asyncio.to_thread(adb.release_touch, True)
             except Exception:
                 pass
         return JSONResponse({"ok": True})
@@ -285,7 +289,7 @@ def create_app(
         _require_cookie(request)
         if not hasattr(engine, "auto_calibrate_from_frame"):
             raise HTTPException(status_code=501, detail="not_supported")
-        res = engine.auto_calibrate_from_frame()
+        res = await asyncio.to_thread(engine.auto_calibrate_from_frame)
         code = 409 if res.get("reason") == "tracking_active" else 200
         return JSONResponse(res, status_code=code)
 
@@ -300,8 +304,11 @@ def create_app(
         import cv2
         import numpy as np
 
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        def _decode(buf: bytes):
+            arr = np.frombuffer(buf, dtype=np.uint8)
+            return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+        frame = await asyncio.to_thread(_decode, raw)
         if frame is None:
             raise HTTPException(status_code=400, detail="invalid_image")
         classes_hdr = request.headers.get("X-Allowed-Classes", "")
@@ -314,9 +321,12 @@ def create_app(
         _require_cookie(request)
         if not hasattr(engine, "select_simulation_target"):
             raise HTTPException(status_code=501, detail="not_supported")
-        body = await request.json()
-        fx = float(body.get("fx", -1))
-        fy = float(body.get("fy", -1))
+        try:
+            body = await request.json()
+            fx = float(body.get("fx", -1))
+            fy = float(body.get("fy", -1))
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=400, detail="invalid_payload")
         res = await asyncio.to_thread(engine.select_simulation_target, fx, fy)
         return JSONResponse(res)
 
@@ -325,9 +335,12 @@ def create_app(
         _require_cookie(request)
         if not hasattr(engine, "step_simulation_rth"):
             raise HTTPException(status_code=501, detail="not_supported")
-        body = await request.json()
-        action = str(body.get("action", "step"))
-        dt = float(body.get("dt", 0.05))
+        try:
+            body = await request.json()
+            action = str(body.get("action", "step"))
+            dt = float(body.get("dt", 0.05))
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=400, detail="invalid_payload")
         res = await asyncio.to_thread(engine.step_simulation_rth, action=action, dt=dt)
         return JSONResponse(res)
 
@@ -336,7 +349,66 @@ def create_app(
         _require_cookie(request)
         if not hasattr(engine, "save_simulation_pilot_profile"):
             raise HTTPException(status_code=501, detail="not_supported")
-        return JSONResponse(engine.save_simulation_pilot_profile())
+        return JSONResponse(await asyncio.to_thread(engine.save_simulation_pilot_profile))
+
+    import re as _re
+    from collections import deque as _deque
+
+    _session_id_re = _re.compile(r"^[A-Za-z0-9_.-]+$")
+    _logs_root = Path(getattr(getattr(engine, "blackbox", None), "base_dir", Path("logs")))
+    _diag_ring: Any = _deque(maxlen=200)
+
+    def _safe_session_dir(session_id: str) -> Path:
+        if not _session_id_re.match(session_id) or ".." in session_id:
+            raise HTTPException(status_code=400, detail="invalid_session_id")
+        target = (_logs_root / session_id).resolve()
+        root_resolved = _logs_root.resolve()
+        if target.parent != root_resolved or not target.is_dir():
+            raise HTTPException(status_code=404, detail="session_not_found")
+        return target
+
+    @app.get("/api/logs")
+    async def get_logs(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        if not _logs_root.is_dir():
+            return JSONResponse({"sessions": []})
+        sessions = []
+        for entry in sorted(_logs_root.iterdir(), key=lambda p: p.name, reverse=True):
+            if not entry.is_dir() or not entry.name.startswith("flight_"):
+                continue
+            sessions.append({
+                "id": entry.name,
+                "has_report": (entry / "flight_report.md").is_file(),
+                "has_telemetry": (entry / "telemetry.csv").is_file(),
+                "has_meta": (entry / "session_meta.json").is_file(),
+            })
+            if len(sessions) >= 100:
+                break
+        return JSONResponse({"sessions": sessions})
+
+    @app.get("/api/logs/{session_id}/report")
+    async def get_log_report(session_id: str, request: Request) -> JSONResponse:
+        _require_cookie(request)
+        sdir = _safe_session_dir(session_id)
+        report_path = sdir / "flight_report.md"
+        if not report_path.is_file():
+            raise HTTPException(status_code=404, detail="report_not_found")
+        text = await asyncio.to_thread(report_path.read_text, "utf-8", "replace")
+        return JSONResponse({"id": session_id, "markdown": text})
+
+    @app.get("/api/logs/{session_id}/telemetry")
+    async def get_log_telemetry(session_id: str, request: Request) -> FileResponse:
+        _require_cookie(request)
+        sdir = _safe_session_dir(session_id)
+        csv_path = sdir / "telemetry.csv"
+        if not csv_path.is_file():
+            raise HTTPException(status_code=404, detail="telemetry_not_found")
+        return FileResponse(str(csv_path), media_type="text/csv", filename=f"{session_id}_telemetry.csv")
+
+    @app.get("/api/diag/logs")
+    async def get_diag_logs(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        return JSONResponse({"entries": list(_diag_ring)})
 
     @app.get("/video")
     async def get_video(request: Request) -> StreamingResponse:

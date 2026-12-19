@@ -15,6 +15,7 @@
   --apple-blue: #0a84ff;
   --apple-green: #30d158;
   --apple-yellow: #ffd60a;
+  --apple-orange: #ff9f0a;
   --apple-red: #ff453a;
   --apple-purple: #bf5af2;
 
@@ -1546,11 +1547,28 @@ input[type="range"].apple-slider::-webkit-slider-thumb:hover {
   color: #FFD60A;
 }
 
-.top-floating-bar,
-.floating-banner,
-.bottom-floating-dock,
+.top-floating-bar {
+  z-index: 30;
+}
+
+.floating-banner-stack,
+.floating-banner {
+  z-index: 28;
+}
+
 .inspector-drawer {
+  z-index: 25;
+}
+
+.bottom-floating-dock {
   z-index: 24;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 .scene-settings-grid {

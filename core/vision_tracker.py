@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import math
+import os
 import sys
 import threading
 import time
@@ -1513,7 +1514,13 @@ class VisionTracker:
             lin_cx = base_cx + (self._vel_x * missing_sec * decay)
             lin_cy = base_cy + (self._vel_y * missing_sec * decay)
             if self._kalman.initialized:
-                k_cx, k_cy = self._kalman.predict(max(0.01, min(0.1, missing_sec)))
+                last_pred_ts = getattr(self, "_last_coast_predict_ts", 0.0)
+                if last_pred_ts <= 0.0 or current_ts < last_pred_ts:
+                    pred_dt = 0.033
+                else:
+                    pred_dt = max(0.005, min(0.1, current_ts - last_pred_ts))
+                self._last_coast_predict_ts = current_ts
+                k_cx, k_cy = self._kalman.predict(pred_dt)
                 pred_cx = 0.5 * k_cx + 0.5 * lin_cx + ego_px
                 pred_cy = 0.5 * k_cy + 0.5 * lin_cy
             else:
@@ -1624,6 +1631,8 @@ class VisionTracker:
                                     y2=vy2,
                                 )
                                 self._kalman.update(vis_det.cx, vis_det.cy)
+                                self._last_seen_ts = current_ts
+                                self._last_coast_predict_ts = 0.0
                                 self._smooth_cx = vis_det.cx
                                 self._smooth_cy = vis_det.cy
                                 self._smooth_area = vis_det.area

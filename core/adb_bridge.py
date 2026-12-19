@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections import deque
 from pathlib import Path
 from typing import Deque, List, Optional, Tuple
@@ -83,7 +84,15 @@ class ADBBridge:
         self._screen_rotation: int = 1
         self._estop_latched: bool = False
 
-        atexit.register(self.close)
+        self._scrcpy_ctrl_retry_after: float = 0.0
+        _self_ref = weakref.ref(self)
+
+        def _atexit_close() -> None:
+            inst = _self_ref()
+            if inst is not None:
+                inst.close()
+
+        atexit.register(_atexit_close)
 
     # ------------------------------------------------------------------
     # Connection & Device Inspection
@@ -482,8 +491,14 @@ class ADBBridge:
                 return (False, self._last_x, self._last_y)
 
             if self._touch_device is None and self._scrcpy_ctrl_sock is not None:
-                dw = self._phys_long or self._scrcpy_last_dims[0]
-                dh = self._phys_short or self._scrcpy_last_dims[1]
+                if self._phys_long is not None and self._phys_short is not None:
+                    dw, dh = (
+                        (self._phys_long, self._phys_short)
+                        if (frame_w <= 0 or frame_h <= 0 or frame_w >= frame_h)
+                        else (self._phys_short, self._phys_long)
+                    )
+                else:
+                    dw, dh = self._scrcpy_last_dims
                 scrcpy_action = 2 if self._scrcpy_single_active else 0
                 if scrcpy_action == 2 and (dev_x, dev_y) == self._scrcpy_last_single:
                     return (True, dev_x, dev_y)
@@ -620,7 +635,10 @@ class ADBBridge:
         bin_path = Path(scrcpy_bin).resolve()
         candidates.append(bin_path.parent / "scrcpy-server")
         candidates.append(bin_path.parent.parent / "share" / "scrcpy" / "scrcpy-server")
-        candidates.append(bin_path.parent.parent / "Cellar" / "scrcpy")
+        cellar_root = bin_path.parent.parent / "Cellar" / "scrcpy"
+        if cellar_root.is_dir():
+            for p in sorted(cellar_root.glob("*/share/scrcpy/scrcpy-server"), reverse=True):
+                candidates.append(p)
         # WinGet / Scoop symlink fallback: check original shutil.which path parent too
         orig_parent = Path(scrcpy_bin).parent
         candidates.append(orig_parent / "scrcpy-server")
@@ -713,8 +731,11 @@ class ADBBridge:
         with self._lock:
             if self._scrcpy_ctrl_sock is not None:
                 return True
-            if self._scrcpy_ctrl_failed or self._scrcpy_ctrl_starting:
+            if self._scrcpy_ctrl_starting:
                 return False
+            if self._scrcpy_ctrl_failed and time.monotonic() < getattr(self, "_scrcpy_ctrl_retry_after", 0.0):
+                return False
+            self._scrcpy_ctrl_failed = False
             self._scrcpy_ctrl_starting = True
 
         try:
@@ -729,6 +750,7 @@ class ADBBridge:
         if found is None:
             with self._lock:
                 self._scrcpy_ctrl_failed = True
+                self._scrcpy_ctrl_retry_after = time.monotonic() + 3.0
             return False
 
         server_path, version = found
@@ -989,7 +1011,6 @@ class ADBBridge:
                 self._touch_active = False
                 self._scrcpy_single_active = False
                 if not single_ok:
-                    self._dual_touch_active = False
                     ok = False
 
             if self._dual_touch_active:

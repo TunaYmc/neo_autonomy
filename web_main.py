@@ -161,12 +161,8 @@ def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
 
 def _signal_handler(_signum, _frame) -> None:  # noqa: ANN001
     if _ACTIVE_ENGINE is not None:
-        try:
-            _ACTIVE_ENGINE.adb.release_touch(emergency=True)
-            _ACTIVE_ENGINE._shutdown_requested = True
-            _ACTIVE_ENGINE._stop_event.set()
-        except Exception:
-            pass
+        _ACTIVE_ENGINE._shutdown_requested = True
+        _ACTIVE_ENGINE._stop_event.set()
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -189,6 +185,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="Tarayıcıyı otomatik açma; yalnızca yerel URL'yi yazdır.",
     )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Yerel HTTP portu (0 = otomatik boş port).",
+    )
     cli_args = parser.parse_args(argv)
 
     print("[WEB] Neo Autonomy Ground Control & 60 FPS Simulator başlatılıyor...")
@@ -206,11 +208,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         signal.signal(signal.SIGTERM, _signal_handler)
     _enable_windows_dpi_awareness()
 
-    port = _find_free_port()
+    port = cli_args.port if cli_args.port > 0 else _find_free_port()
     token = generate_session_token()
     cfg = AppConfig()
     if cli_args.source == "direct":
-        engine = FlightEngine(cfg, load_models_async=True, start_workers=True)
+        engine = FlightEngine(cfg, load_models_async=True, start_workers=False)
         direct_src = DirectStreamSource(
             max_size=cfg.scrcpy_max_size,
             bitrate=cfg.scrcpy_bitrate,
@@ -219,6 +221,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         win_src = WindowCaptureSource(engine.scrcpy, engine.capture_worker)
         engine.frame_source = AutoFallbackFrameSource(direct_src, win_src)
+        engine._start_background_workers()
     else:
         engine = FlightEngine(cfg, load_models_async=True, start_workers=True)
     _ACTIVE_ENGINE = engine
@@ -240,7 +243,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         on_server_shutdown_requested=_request_engine_shutdown,
     )
     uv_config = uvicorn.Config(
-        app, host="127.0.0.1", port=port, log_level="warning", access_log=False
+        app, host="127.0.0.1", port=port, log_level="warning", access_log=False, ws_max_size=16384
     )
     server = uvicorn.Server(uv_config)
     srv_thread = threading.Thread(
@@ -259,10 +262,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         launch_url = f"http://127.0.0.1:{port}/?token={token}"
         if not cli_args.no_browser:
             _launch_browser(launch_url, root_dir / ".web_profile", mode=cli_args.browser)
-        print(
-            f"[WEB] Arayüz hazır: http://127.0.0.1:{port}/ "
-            "(Sekme kapatılırsa ~1.5 sn içinde otomatik HOVER devreye girer.)"
-        )
+            print(
+                f"[WEB] Arayüz hazır: http://127.0.0.1:{port}/ "
+                "(Sekme kapatılırsa ~1.5 sn içinde otomatik HOVER devreye girer.)"
+            )
+        else:
+            print(
+                f"[WEB] Arayüz hazır: {launch_url} "
+                "(Sekme kapatılırsa ~1.5 sn içinde otomatik HOVER devreye girer.)"
+            )
 
         # Main thread runs DualSense + control loop (SDL2 requirement)
         engine.run_loop()

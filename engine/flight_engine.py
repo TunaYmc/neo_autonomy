@@ -604,8 +604,8 @@ class FlightEngine:
             self._sim_rth_profile = None
             return {"ok": True, "pilot_locked": False}
         if action == "start":
-            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_model_mode"):
-                self._sim_tracker.set_model_mode("pose")
+            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_active_model_mode"):
+                self._sim_tracker.set_active_model_mode("pose")
             if self._simulation_pd is not None:
                 self._simulation_pd.reset()
             self._sim_rth.start(self._sim_rth_profile or self.rth._profile, self._safe_mode_enabled)
@@ -619,8 +619,8 @@ class FlightEngine:
         if action == "cancel":
             self._sim_rth.cancel("USER_CANCEL", is_emergency=False)
             self._sim_rth_active = False
-            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_model_mode"):
-                self._sim_tracker.set_model_mode("detect")
+            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_active_model_mode"):
+                self._sim_tracker.set_active_model_mode("det")
             return {"ok": True, "active": False, "state": str(self._sim_rth.state)}
         if not self._sim_rth_active:
             return {"ok": True, "active": False, "state": "IDLE"}
@@ -633,8 +633,8 @@ class FlightEngine:
         out = self._sim_rth.step(frame, dets, dt=safe_dt)
         if out.finished:
             self._sim_rth_active = False
-            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_model_mode"):
-                self._sim_tracker.set_model_mode("detect")
+            if self._sim_tracker is not None and hasattr(self._sim_tracker, "set_active_model_mode"):
+                self._sim_tracker.set_active_model_mode("det")
 
         yaw_cmd = 0.0
         pitch_cmd = 0.0
