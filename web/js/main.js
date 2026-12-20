@@ -329,9 +329,17 @@ function scaleBboxToLogical(bbox, fw, fh, extra = {}) {
 
 const wsClient = new GcsWsClient({
   onStatusChange(status) {
+    const prevStatus = state.wsStatus;
     state.wsStatus = status;
-    if (status !== 'connected') state.phoneConnected = null;
-    if (status !== 'connected') state.simGamepad = null;
+    if (status !== 'connected') {
+      state.phoneConnected = null;
+      state.simGamepad = null;
+    } else if (prevStatus !== 'connected' && state.operatingMode !== 'simulator' && state.viewMode !== 'scene') {
+      // Re-attach MJPEG stream after transient WS/stream drop
+      if (state.mjpegImg) {
+        state.mjpegImg.src = '/video';
+      }
+    }
     syncConnectionUi();
   },
   onRtt(rttMs) {
@@ -344,10 +352,21 @@ const wsClient = new GcsWsClient({
   },
   onAck(ack) {
     if (ack && !ack.ok && ack.reason && ack.reason !== 'duplicate_id') {
-      if (ack.reason === 'read_only') showToast('Salt okunur sekme: kontrol başka sekmede.');
-      else if (ack.reason === 'no_locked_target') showToast('Önce sahneden bir hedef seçin.');
-      else if (ack.reason === 'invalid_step') showToast('Önce joystick kalibrasyonu ve hedef seçimini tamamlayın.');
-      else if (ack.reason === 'unknown_command') showToast('Bu kontrol sunucu tarafından desteklenmiyor.');
+      const ackMessages = {
+        read_only: 'Salt okunur sekme: kontrol başka sekmede.',
+        no_locked_target: 'Önce sahneden bir hedef seçin.',
+        invalid_step: 'Önce joystick kalibrasyonu ve hedef seçimini tamamlayın.',
+        unknown_command: 'Bu kontrol sunucu tarafından desteklenmiyor.',
+        critical_alert_active: 'Kritik uyarı aktifken takip başlatılamaz.',
+        stale_frame: 'Video akışı bayat/donmuş olduğu için komut reddedildi.',
+        models_not_ready: 'Algılama modelleri henüz hazır değil.',
+        manual_mode_blocked: 'Manuel modda otonom takip başlatılamaz.',
+        rth_blocked: 'RTH şu anda başlatılamıyor.',
+        left_joystick_disabled: 'Sol joystick devre dışı.',
+        invalid_joystick_zone: 'Geçersiz joystick alanı; lütfen doğru tarafa tıklayın.',
+        portrait_rejected: 'Dikey (portrait) ekranda uçuş/kalibrasyon yapılamaz.',
+      };
+      showToast(ackMessages[ack.reason] || `Komut reddedildi: ${ack.reason}`);
     }
   },
   onTelemetry(snap) {
@@ -508,24 +527,34 @@ const wsClient = new GcsWsClient({
     state.liveErrDist = pd.norm_area_err ?? 0;
     state.liveCmdJerk = pd.cmd_jerk ?? 0;
 
+    if (snap.critical_overlay) {
+      const nowAlert = performance.now();
+      if (nowAlert - (state._lastCritToastAt || 0) > 2500) {
+        state._lastCritToastAt = nowAlert;
+        showToast(`KRİTİK: ${snap.critical_overlay}`);
+      }
+    }
+
     const adb = snap.adb || {};
+    const leftXy = Array.isArray(pd.left_xy) ? pd.left_xy : adb.left_xy;
+    const rightXy = Array.isArray(pd.right_xy) ? pd.right_xy : adb.right_xy;
     const lCenter = snap.joystick?.left?.center;
     const rCenter = snap.joystick?.right?.center;
     const ldx =
-      Array.isArray(adb.left_xy) && Array.isArray(lCenter)
-        ? Math.round((adb.left_xy[0] - lCenter[0]) * sx)
+      Array.isArray(leftXy) && Array.isArray(lCenter)
+        ? Math.round((leftXy[0] - lCenter[0]) * sx)
         : 0;
     const ldy =
-      Array.isArray(adb.left_xy) && Array.isArray(lCenter)
-        ? Math.round((adb.left_xy[1] - lCenter[1]) * sy)
+      Array.isArray(leftXy) && Array.isArray(lCenter)
+        ? Math.round((leftXy[1] - lCenter[1]) * sy)
         : 0;
     const rdx =
-      Array.isArray(adb.right_xy) && Array.isArray(rCenter)
-        ? Math.round((adb.right_xy[0] - rCenter[0]) * sx)
+      Array.isArray(rightXy) && Array.isArray(rCenter)
+        ? Math.round((rightXy[0] - rCenter[0]) * sx)
         : 0;
     const rdy =
-      Array.isArray(adb.right_xy) && Array.isArray(rCenter)
-        ? Math.round((adb.right_xy[1] - rCenter[1]) * sy)
+      Array.isArray(rightXy) && Array.isArray(rCenter)
+        ? Math.round((rightXy[1] - rCenter[1]) * sy)
         : 0;
 
     state.liveLeftStick = {
@@ -823,6 +852,9 @@ function handleEmergencyStop() {
     state.keys[k] = false;
   });
   state.simState.manualStickOverride = null;
+  if (state.calibrationPickMode !== null && state.operatingMode === 'live_ws') {
+    sendWs('calibrate_side', { side: '' });
+  }
   setCalibrationPickMode(null);
   syncTrackingButtonUi();
 
@@ -914,6 +946,9 @@ async function handleResetAll() {
   state.isTracking = false;
   state.preApproachActive = false;
   state.autoWalk = false;
+  if (state.calibrationPickMode !== null && state.operatingMode === 'live_ws') {
+    sendWs('calibrate_side', { side: '' });
+  }
   setCalibrationPickMode(null);
   syncTrackingButtonUi();
   setFlightModeUi('Follow', false);
@@ -1006,6 +1041,9 @@ opModeSegment.addEventListener('click', async (e) => {
   simSettingsInitial = null;
   state.isTracking = false;
   state.preApproachActive = false;
+  if (state.calibrationPickMode !== null && state.operatingMode === 'live_ws') {
+    sendWs('calibrate_side', { side: '' });
+  }
   setCalibrationPickMode(null);
   syncTrackingButtonUi();
 
@@ -1770,13 +1808,18 @@ function closeModal(modalEl) {
 window.addEventListener('keydown', (e) => {
   const activeModal = getActiveModal();
 
+  // Safety-first: Escape ALWAYS triggers Emergency Stop / HOVER even from modals or focused inputs
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    if (activeModal) {
+      closeModal(activeModal);
+    }
+    handleEmergencyStop();
+    return;
+  }
+
   // Modal Focus Trap (Tab / Shift+Tab stays inside dialog)
   if (activeModal) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      closeModal(activeModal);
-      return;
-    }
     if (e.key === 'Tab') {
       const focusables = Array.from(
         activeModal.querySelectorAll(
@@ -1801,12 +1844,6 @@ window.addEventListener('keydown', (e) => {
   const tag = /** @type {HTMLElement | null} */ (e.target)?.tagName;
   const isTextInput = tag === 'INPUT' && /** @type {HTMLInputElement} */ (e.target).type !== 'range';
   if (isTextInput || tag === 'TEXTAREA' || tag === 'SELECT' || /** @type {HTMLElement | null} */ (e.target)?.isContentEditable) {
-    return;
-  }
-
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    handleEmergencyStop();
     return;
   }
 

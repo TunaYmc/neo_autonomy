@@ -447,14 +447,10 @@ class DirectStreamSource:
                     else:
                         self.feed_h264_bytes(codec, data)
                 except (TimeoutError, socket.timeout):
-                    # Keep frame fresh while scrcpy-server is alive and screen is static
-                    if (
-                        self._proc is not None
-                        and self._proc.poll() is None
-                        and self._latest_frame is not None
-                    ):
-                        self._last_frame_is_stale = False
-                        self._last_fresh_frame_ts = time.monotonic()
+                    # scrcpy-server uses repeat-previous-frame-after=200ms, so a 500ms recv timeout
+                    # means the encoder or ADB tunnel stalled — mark stale to trigger HealthGuard freeze failsafe.
+                    if self._latest_frame is not None and (time.monotonic() - self._last_fresh_frame_ts) >= 0.5:
+                        self._last_frame_is_stale = True
                     continue
                 except OSError:
                     self._dropped_frames += 1

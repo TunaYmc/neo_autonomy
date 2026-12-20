@@ -273,7 +273,7 @@ class DualSenseGuard:
                     self.joystick = None
                     self._override_latched = False
                     self._prev_estop_pressed = False
-                    self._rth_hold_start_ts = 0.0
+                    self._rth_hold_start_ts = None
                     self._rth_wait_release = False
                     self._prev_triangle_pressed = False
                     self._prev_pilot_save_pressed = False

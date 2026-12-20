@@ -498,7 +498,7 @@ class ADBBridge:
                         else (self._phys_short, self._phys_long)
                     )
                 else:
-                    dw, dh = self._scrcpy_last_dims
+                    dw, dh = (frame_w, frame_h) if (frame_w > 0 and frame_h > 0) else self._scrcpy_last_dims
                 scrcpy_action = 2 if self._scrcpy_single_active else 0
                 if scrcpy_action == 2 and (dev_x, dev_y) == self._scrcpy_last_single:
                     return (True, dev_x, dev_y)
@@ -675,6 +675,8 @@ class ADBBridge:
         had_sock = self._scrcpy_ctrl_sock is not None
         self._cleanup_scrcpy_control_locked()
         self._dual_touch_active = False
+        self._scrcpy_single_active = False
+        self._touch_active = False
         if had_sock:
             suffix = f" ({reason})" if reason else ""
             print(f"[ADB-TOUCH] scrcpy kontrol soketi koptu{suffix}")
@@ -766,6 +768,7 @@ class ADBBridge:
             if push_res.returncode != 0:
                 with self._lock:
                     self._scrcpy_ctrl_failed = True
+                    self._scrcpy_ctrl_retry_after = time.monotonic() + 3.0
                 return False
 
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_s:
@@ -784,6 +787,7 @@ class ADBBridge:
             if fwd_res.returncode != 0:
                 with self._lock:
                     self._scrcpy_ctrl_failed = True
+                    self._scrcpy_ctrl_retry_after = time.monotonic() + 3.0
                 return False
 
             cmd = self._adb_cmd(
@@ -844,6 +848,7 @@ class ADBBridge:
                     self._scrcpy_ctrl_port = port
                     self._cleanup_scrcpy_control_locked()
                     self._scrcpy_ctrl_failed = True
+                    self._scrcpy_ctrl_retry_after = time.monotonic() + 3.0
                 return False
 
             threading.Thread(
@@ -862,6 +867,7 @@ class ADBBridge:
             with self._lock:
                 self._cleanup_scrcpy_control_locked()
                 self._scrcpy_ctrl_failed = True
+                self._scrcpy_ctrl_retry_after = time.monotonic() + 3.0
             return False
 
     def send_dual_touch(

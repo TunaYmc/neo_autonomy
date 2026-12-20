@@ -221,7 +221,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         win_src = WindowCaptureSource(engine.scrcpy, engine.capture_worker)
         engine.frame_source = AutoFallbackFrameSource(direct_src, win_src)
-        engine._start_background_workers()
+        engine.capture_worker.start()
+        engine.inference_worker.start()
+        engine.health_worker.start()
+        engine.dualsense.start()
+        engine.start_watchdog()
     else:
         engine = FlightEngine(cfg, load_models_async=True, start_workers=True)
     _ACTIVE_ENGINE = engine

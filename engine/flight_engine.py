@@ -1176,6 +1176,8 @@ class FlightEngine:
 
             _err_cnt, _consec, inf_failed, last_err = self.inference_worker.get_error_stats()
             if inf_failed:
+                if self._rth_active:
+                    self._stop_rth("INFERENCE_FAILED", emergency=True)
                 if self._is_tracking:
                     self._set_tracking(False, emergency=True)
                 msg = f"Algılama (Inference) hatası: {last_err}"
@@ -1308,7 +1310,11 @@ class FlightEngine:
                                 left_touch_y=int(round(ljcy)) if ljcy is not None else None,
                                 yaw_offset=0.0,
                             )
-                    else:
+                    elif self._yaw_search_active:
+                        pd_out = None
+                    elif track_res.locked_target is not None or (
+                        track_res.smooth_cx is not None and track_res.smooth_area is not None
+                    ):
                         if self._was_coasting or track_res.reacquired:
                             self._was_coasting = False
                             self.pd.begin_reacquire_ramp(0.45)
@@ -1478,6 +1484,7 @@ class FlightEngine:
                     self._stop_rth("ORIENTATION_PORTRAIT", emergency=True)
                 else:
                     prev_rth_inf_ts = self._rth_last_inf_ts
+                    prev_rth_seq = self._rth_last_seq
                     if track_res.seq != self._rth_last_seq:
                         if (
                             self._rth_last_inf_ts > 0.0
@@ -1502,9 +1509,13 @@ class FlightEngine:
                         )
                         else dt
                     )
-                    rth_out = self.rth.step(frame, track_res.detections, dt=inf_dt)
-                    self._rth_last_output = rth_out
-                    self._rth_last_corr = rth_out.matched_corr
+                    rth_has_new_inf = (prev_rth_seq == 0) or (track_res.seq > prev_rth_seq)
+                    if rth_has_new_inf or self._rth_last_output is None:
+                        rth_out = self.rth.step(frame, track_res.detections, dt=inf_dt)
+                        self._rth_last_output = rth_out
+                        self._rth_last_corr = rth_out.matched_corr
+                    else:
+                        rth_out = self._rth_last_output
                     if rth_out.reject_reason == "AMBIGUOUS_CANDIDATE":
                         alert = Alert(
                             "warning",
@@ -2549,6 +2560,8 @@ class FlightEngine:
 
     def _on_flight_mode_changed(self, mode: str) -> None:
         """PORT: MainWindow._on_flight_mode_changed"""
+        if self._rth_active:
+            self._stop_rth("USER_CANCEL", emergency=False)
         self._set_tracking(False)
         self._flight_mode = mode
         if mode in ("FOLLOW", "CIRCLE"):
@@ -2750,13 +2763,15 @@ class FlightEngine:
     def _ui_watchdog_loop(self) -> None:
         """PORT: MainWindow._ui_watchdog_loop"""
         while not self._watchdog_stop_event.wait(0.05):
-            if not self._autonomy_active:
+            if not (self._autonomy_active or self._pretrack_pitch_active):
                 continue
             elapsed = time.monotonic() - self._heartbeat_ts
             if elapsed > self.config.ui_watchdog_timeout_sec:
                 was_rth = self._rth_active
                 self._is_tracking = False
                 self._rth_active = False
+                self._pretrack_pitch_active = False
+                self.dualsense.set_autonomous_active(False)
                 ok = self.adb.release_touch(emergency=True)
                 if was_rth:
                     title = (
@@ -2828,7 +2843,12 @@ class FlightEngine:
             return True
 
         release_ok = self._release_touch_or_alarm(emergency=emergency)
+        was_tracking = self._is_tracking
         self._is_tracking = False
+        self._pretrack_pitch_active = False
+        if was_tracking:
+            self._follow_distance_pct = 0
+            self.tracker.set_relative_distance_offset(0)
         self._yaw_search_active = False
         self._was_coasting = False
         self.tracker.set_yaw_search_active(False)
@@ -2937,7 +2957,9 @@ class FlightEngine:
 
     def _on_freeze_alert(self, alert: Alert) -> None:
         """PORT: MainWindow._on_freeze_alert"""
-        rel_ok = self._set_tracking(False)
+        if self._rth_active:
+            self._stop_rth("FRAME_FREEZE", emergency=True)
+        rel_ok = self._set_tracking(False, emergency=True)
         if rel_ok:
             self._critical_overlay = alert.instruction
             self._latest_alert = alert

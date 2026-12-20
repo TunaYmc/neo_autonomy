@@ -1631,7 +1631,6 @@ class VisionTracker:
                                     y2=vy2,
                                 )
                                 self._kalman.update(vis_det.cx, vis_det.cy)
-                                self._last_seen_ts = current_ts
                                 self._last_coast_predict_ts = 0.0
                                 self._smooth_cx = vis_det.cx
                                 self._smooth_cy = vis_det.cy
