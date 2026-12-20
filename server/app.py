@@ -175,6 +175,8 @@ def create_app(
         response = await call_next(request)
         for k, v in sec_headers.items():
             response.headers[k] = v
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.get("/health")
@@ -588,6 +590,8 @@ def create_app(
                             slot.overflowed = True
                         continue
                     if not slot.is_controller:
+                        if name == "toggle_tracking":
+                            print(f"[WS-CMD-REJECT] toggle_tracking id={cmd_id} reason=read_only", flush=True)
                         try:
                             slot.event_queue.put_nowait(
                                 {
@@ -603,6 +607,8 @@ def create_app(
                             slot.overflowed = True
                         continue
                     if name not in ("emergency_stop", "stop_control") and not limiter.allow():
+                        if name == "toggle_tracking":
+                            print(f"[WS-CMD-REJECT] toggle_tracking id={cmd_id} reason=rate_limited", flush=True)
                         try:
                             slot.event_queue.put_nowait(
                                 {
@@ -637,6 +643,12 @@ def create_app(
                                 slot.overflowed = True
                             continue
                         args = {"file_path": str(safe_p)}
+                    if name == "toggle_tracking":
+                        print(
+                            f"[WS-CMD] toggle_tracking rx (id={cmd_id}, ctrl={slot.is_controller}, "
+                            f"sim_interlock={getattr(engine, '_simulation_interlock', False)})",
+                            flush=True,
+                        )
                     engine.enqueue_command(Command(cmd_id=cmd_id, name=name, args=args))
         except WebSocketDisconnect:
             pass

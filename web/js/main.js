@@ -1157,7 +1157,7 @@ function toggleSimulatorTracking() {
 btnToggleTracking.addEventListener('click', () => {
   if (state.operatingMode === 'live_ws') {
     if (!sendWs('toggle_tracking', {})) {
-      showToast('Sunucu (WS) bağlı değil; Takibi Başlat gönderilemedi.');
+      showToast(`Takip gönderilemedi (mode=${state.operatingMode}, ws=${state.wsStatus}, switch=${modeSwitchPending})`);
     }
     return;
   }
@@ -1884,7 +1884,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (state.operatingMode === 'live_ws') {
       if (!sendWs('toggle_tracking', {})) {
-        showToast('Sunucu (WS) bağlı değil; Takibi Başlat gönderilemedi.');
+        showToast(`Takip gönderilemedi (mode=${state.operatingMode}, ws=${state.wsStatus}, switch=${modeSwitchPending})`);
       }
     } else {
       toggleSimulatorTracking();

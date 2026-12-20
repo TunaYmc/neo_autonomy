@@ -339,6 +339,7 @@ class FlightEngine:
             return ack
         rej = self._cmd_queue.enqueue(cmd)
         if rej is not None:
+            print(f"[CMD-QUEUE-REJECT] {cmd.name} id={cmd.cmd_id} reason={rej.reason}", flush=True)
             self._emit_ack(rej)
         return rej
 
@@ -2112,6 +2113,8 @@ class FlightEngine:
             except (KeyError, TypeError, ValueError, OverflowError):
                 return CommandAck(cmd.cmd_id, False, "invalid_args")
         if self._simulation_interlock and name not in ("stop_control", "shutdown"):
+            if name == "toggle_tracking":
+                print("[TRACK-REJECT] simulation_interlock active!", flush=True)
             return CommandAck(cmd.cmd_id, False, "simulation_interlock")
 
         if name == "toggle_tracking":
@@ -2242,19 +2245,19 @@ class FlightEngine:
         ):
             self._set_step(4)
         if self._step != 4:
-            print(f"[TRACK-REJECT] invalid_step (step={self._step}, joy={self._joystick_center is not None}, locked={self.tracker.locked_track_id})")
+            print(f"[TRACK-REJECT] invalid_step (step={self._step}, joy={self._joystick_center is not None}, locked={self.tracker.locked_track_id})", flush=True)
             return CommandAck(cmd_id, False, "invalid_step")
         if self._flight_mode == "MANUAL":
-            print("[TRACK-REJECT] manual_mode_blocked")
+            print("[TRACK-REJECT] manual_mode_blocked", flush=True)
             return CommandAck(cmd_id, False, "manual_mode_blocked")
         if not self.tracker.models_ready:
-            print("[TRACK-REJECT] models_not_ready")
+            print("[TRACK-REJECT] models_not_ready", flush=True)
             return CommandAck(cmd_id, False, "models_not_ready")
         active_src: FrameSource = (
             self.demo_source if self.demo_source.is_demo_mode else self.frame_source
         )
         if active_src.last_frame_is_stale or self._last_frame_w <= 0:
-            print(f"[TRACK-REJECT] stale_frame (stale={active_src.last_frame_is_stale}, fw={self._last_frame_w})")
+            print(f"[TRACK-REJECT] stale_frame (stale={active_src.last_frame_is_stale}, fw={self._last_frame_w})", flush=True)
             return CommandAck(cmd_id, False, "stale_frame")
         if self._critical_overlay:
             _ec, _cc, inf_failed, _le = self.inference_worker.get_error_stats()
@@ -2266,17 +2269,17 @@ class FlightEngine:
                 and self.tracker.models_ready
                 and self.tracker.locked_track_id is not None
             ):
-                print(f"[TRACK-START] Eski kritik uyarı temizlendi: {self._critical_overlay}")
+                print(f"[TRACK-START] Eski kritik uyarı temizlendi: {self._critical_overlay}", flush=True)
                 self._critical_overlay = ""
             else:
-                print(f"[TRACK-REJECT] critical_alert_active ({self._critical_overlay})")
+                print(f"[TRACK-REJECT] critical_alert_active ({self._critical_overlay})", flush=True)
                 return CommandAck(cmd_id, False, "critical_alert_active")
         if self.tracker.locked_track_id is None:
-            print("[TRACK-REJECT] no_locked_target")
+            print("[TRACK-REJECT] no_locked_target", flush=True)
             return CommandAck(cmd_id, False, "no_locked_target")
 
         self._set_tracking(True)
-        print(f"[TRACK-START] Takip başladı (mode={self._flight_mode}, profile={self._flight_profile}, target={self.tracker.locked_track_id})")
+        print(f"[TRACK-START] Takip başladı (mode={self._flight_mode}, profile={self._flight_profile}, target={self.tracker.locked_track_id})", flush=True)
         return CommandAck(cmd_id, True, "ok", {"tracking_active": True})
 
     def _cmd_set_flight_mode(self, cmd_id: int, args: Dict[str, Any]) -> CommandAck:
