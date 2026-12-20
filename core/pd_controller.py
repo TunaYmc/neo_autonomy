@@ -110,6 +110,7 @@ class PDController:
         self._circle_yaw_integral: float = 0.0
         self._follow_yaw_integral: float = 0.0
         self._follow_pitch_integral: float = 0.0
+        self._last_throttle_pd: float = 0.0
 
     def reset(self) -> None:
         """Reset derivative, slew-rate, jerk, and soft-ramp state."""
@@ -134,6 +135,7 @@ class PDController:
         self._circle_yaw_integral = 0.0
         self._follow_yaw_integral = 0.0
         self._follow_pitch_integral = 0.0
+        self._last_throttle_pd = 0.0
         self._last_pd_out = None
         self._circle_elapsed_sec = 0.0
         self._ramping_down = False
@@ -159,6 +161,7 @@ class PDController:
         self._circle_yaw_integral = 0.0
         self._follow_yaw_integral = 0.0
         self._follow_pitch_integral = 0.0
+        self._last_throttle_pd = 0.0
 
     def begin_reacquire_ramp(self, duration_sec: float = 0.45) -> None:
         """Start a smooth 0.45s ramp after reacquiring target from coast."""
@@ -416,6 +419,7 @@ class PDController:
                 ((0.35 * err_y) + (0.08 * d_err_y)) * left_max_offset,
                 0.30 * left_max_offset,
             )
+        self._last_throttle_pd = throttle_pd
 
         # --- Distance Error: CIRCLE uses 100% height; FOLLOW uses 75% height + 25% area ---
         raw_area_err = (
@@ -495,7 +499,9 @@ class PDController:
             p_yaw = (self.kp_yaw * 1.45) * err_x * left_max_offset
             d_yaw = (self.kd_yaw * 1.30) * d_err_x * left_max_offset
             # Anti-windup adaptive yaw trim removes steady-state err_x during continuous orbit
-            if abs(err_x) <= 0.35:
+            if abs(err_x) < 1e-6:
+                self._circle_yaw_integral *= 0.94
+            elif abs(err_x) <= 0.35:
                 self._circle_yaw_integral = self._clamp(
                     self._circle_yaw_integral + (err_x * 0.85 * safe_dt * left_max_offset),
                     0.28 * left_max_offset,
@@ -688,7 +694,8 @@ class PDController:
             )
             self._prev_yaw_offset = yaw_ai
             yaw_offset = self._clamp(yaw_ai + (user_lx * self.left_max_radius), float(self.left_max_radius))
-            throttle_offset = self._clamp(user_ly * self.left_max_radius, float(self.left_max_radius))
+            thr_ai = self._clamp(self._last_throttle_pd, left_lim)
+            throttle_offset = self._clamp(thr_ai + (user_ly * self.left_max_radius), float(self.left_max_radius))
             eff_yaw = self._compensate_deadzone(
                 yaw_offset,
                 float(self.left_max_radius),
