@@ -216,6 +216,9 @@ class PDController:
         noise_band = 0.035
         if norm_cmd < noise_band:
             return 0.0
+        # Gentle soft-ramp near zero-crossing to avoid harsh 0 -> min_effective_stick snaps
+        if abs(offset) < 4.0:
+            return offset
         max_norm = min(1.0, max_offset / max_radius)
         if max_norm <= noise_band:
             return offset
@@ -497,7 +500,7 @@ class PDController:
                 * float(self.left_max_radius)
             )
             if self.min_effective_stick > 1e-6:
-                ff_cap = min(0.35, 0.85 * self.orbit_speed_pct) * float(self.left_max_radius)
+                ff_cap = min(0.14, 0.40 * self.orbit_speed_pct) * float(self.left_max_radius)
                 yaw_ff = self._clamp(yaw_ff, ff_cap)
             turn_sign = -1.0 if self.orbit_direction >= 0 else 1.0
             base_turn = yaw_ff
@@ -517,8 +520,9 @@ class PDController:
             pre_expo_yaw = base_turn + raw_pd
             yaw_pd = (0.55 * raw_pd) + (0.45 * self._apply_expo(raw_pd, left_max_offset))
             yaw_target = self._clamp(base_turn + yaw_pd + self._circle_yaw_integral, left_max_offset)
-            # Keep rotating smoothly across flat front/side faces of elongated targets (e.g. cars)
-            if ramp >= 0.5 and abs(err_x) < 0.22 and abs(base_turn) > 1e-6:
+            # Keep rotating smoothly across flat front/side faces of elongated targets (e.g. cars),
+            # but NEVER push away if the target has already drifted >6% behind center.
+            if ramp >= 0.5 and abs(err_x) < 0.14 and (err_x * turn_sign) >= -0.06 and abs(base_turn) > 1e-6:
                 min_turn_mag = 0.55 * abs(base_turn)
                 if (yaw_target * turn_sign) < min_turn_mag:
                     yaw_target = turn_sign * min_turn_mag
@@ -528,9 +532,9 @@ class PDController:
             )
             self._prev_yaw_offset = yaw_ai
             # Adapt continuous orbit base rate from steady turning demand
-            if ramp >= 0.6 and abs(err_x) <= 0.25 and (yaw_ai * turn_sign) > 0.0:
+            if ramp >= 0.6 and abs(err_x) <= 0.14 and (yaw_ai * turn_sign) > 0.0:
                 blend = max(0.0, min(0.05, safe_dt * 0.45))
-                learned = self._clamp(yaw_ai, 0.38 * left_max_offset)
+                learned = self._clamp(yaw_ai, 0.16 * left_max_offset)
                 self._circle_omega_base = (1.0 - blend) * self._circle_omega_base + blend * learned
             yaw_activity_ratio = min(1.0, abs(yaw_ai) / max(1.0, left_max_offset))
 
