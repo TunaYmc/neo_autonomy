@@ -12,7 +12,7 @@ export class GcsWsClient {
     this.manualDisconnect = false;
     this.reconnectTimer = null;
     this.pingTimer = null;
-    this.cmdSeq = 1;
+    this.cmdSeq = (Date.now() % 100000000) * 1000 + Math.floor(Math.random() * 900) + 1;
     this.pingSeq = 1;
     this.pingSentAt = new Map();
     this.pendingAcks = new Map();

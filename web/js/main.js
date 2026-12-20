@@ -351,7 +351,12 @@ const wsClient = new GcsWsClient({
     }
   },
   onAck(ack) {
-    if (ack && !ack.ok && ack.reason && ack.reason !== 'duplicate_id') {
+    if (ack && !ack.ok && ack.reason) {
+      if (ack.reason === 'duplicate_id') {
+        wsClient.cmdSeq += 100000;
+        showToast('Komut kimliği çakıştı; tekrar basın.');
+        return;
+      }
       const ackMessages = {
         read_only: 'Salt okunur sekme: kontrol başka sekmede.',
         no_locked_target: 'Önce sahneden bir hedef seçin.',
@@ -1151,7 +1156,9 @@ function toggleSimulatorTracking() {
 // Primary Start/Stop Tracking
 btnToggleTracking.addEventListener('click', () => {
   if (state.operatingMode === 'live_ws') {
-    sendWs('toggle_tracking', {});
+    if (!sendWs('toggle_tracking', {})) {
+      showToast('Sunucu (WS) bağlı değil; Takibi Başlat gönderilemedi.');
+    }
     return;
   }
   toggleSimulatorTracking();
@@ -1876,7 +1883,9 @@ window.addEventListener('keydown', (e) => {
   if (e.key === ' ' && !e.repeat) {
     e.preventDefault();
     if (state.operatingMode === 'live_ws') {
-      sendWs('toggle_tracking', {});
+      if (!sendWs('toggle_tracking', {})) {
+        showToast('Sunucu (WS) bağlı değil; Takibi Başlat gönderilemedi.');
+      }
     } else {
       toggleSimulatorTracking();
     }
