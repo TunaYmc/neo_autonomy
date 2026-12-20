@@ -2257,13 +2257,26 @@ class FlightEngine:
             print(f"[TRACK-REJECT] stale_frame (stale={active_src.last_frame_is_stale}, fw={self._last_frame_w})")
             return CommandAck(cmd_id, False, "stale_frame")
         if self._critical_overlay:
-            print(f"[TRACK-REJECT] critical_alert_active ({self._critical_overlay})")
-            return CommandAck(cmd_id, False, "critical_alert_active")
+            _ec, _cc, inf_failed, _le = self.inference_worker.get_error_stats()
+            if (
+                not inf_failed
+                and not active_src.last_frame_is_stale
+                and self._last_frame_w > 0
+                and self._last_frame_w >= self._last_frame_h
+                and self.tracker.models_ready
+                and self.tracker.locked_track_id is not None
+            ):
+                print(f"[TRACK-START] Eski kritik uyarı temizlendi: {self._critical_overlay}")
+                self._critical_overlay = ""
+            else:
+                print(f"[TRACK-REJECT] critical_alert_active ({self._critical_overlay})")
+                return CommandAck(cmd_id, False, "critical_alert_active")
         if self.tracker.locked_track_id is None:
             print("[TRACK-REJECT] no_locked_target")
             return CommandAck(cmd_id, False, "no_locked_target")
 
         self._set_tracking(True)
+        print(f"[TRACK-START] Takip başladı (mode={self._flight_mode}, profile={self._flight_profile}, target={self.tracker.locked_track_id})")
         return CommandAck(cmd_id, True, "ok", {"tracking_active": True})
 
     def _cmd_set_flight_mode(self, cmd_id: int, args: Dict[str, Any]) -> CommandAck:
