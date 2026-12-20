@@ -1153,12 +1153,25 @@ function toggleSimulatorTracking() {
   syncTrackingButtonUi();
 }
 
+async function triggerLiveToggleTracking() {
+  if (!sendWs('toggle_tracking', {})) {
+    showToast(`WS kapalı (ws=${state.wsStatus}); HTTP yedek deneniyor...`);
+    try {
+      const res = await fetch('/api/tracking/toggle', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        showToast(`Takip reddedildi: ${data.reason || res.status}`);
+      }
+    } catch {
+      showToast(`Takip gönderilemedi (mode=${state.operatingMode}, ws=${state.wsStatus}, switch=${modeSwitchPending})`);
+    }
+  }
+}
+
 // Primary Start/Stop Tracking
 btnToggleTracking.addEventListener('click', () => {
   if (state.operatingMode === 'live_ws') {
-    if (!sendWs('toggle_tracking', {})) {
-      showToast(`Takip gönderilemedi (mode=${state.operatingMode}, ws=${state.wsStatus}, switch=${modeSwitchPending})`);
-    }
+    triggerLiveToggleTracking();
     return;
   }
   toggleSimulatorTracking();
@@ -1883,9 +1896,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === ' ' && !e.repeat) {
     e.preventDefault();
     if (state.operatingMode === 'live_ws') {
-      if (!sendWs('toggle_tracking', {})) {
-        showToast(`Takip gönderilemedi (mode=${state.operatingMode}, ws=${state.wsStatus}, switch=${modeSwitchPending})`);
-      }
+      triggerLiveToggleTracking();
     } else {
       toggleSimulatorTracking();
     }

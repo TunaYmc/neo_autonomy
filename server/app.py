@@ -286,6 +286,16 @@ def create_app(
                 pass
         return JSONResponse({"ok": True})
 
+    @app.post("/api/tracking/toggle")
+    async def post_tracking_toggle(request: Request) -> JSONResponse:
+        _require_cookie(request)
+        cmd_id = int(time.time_ns() // 1000)
+        print(f"[HTTP-CMD] /api/tracking/toggle (id={cmd_id})", flush=True)
+        rej = engine.enqueue_command(Command(cmd_id, "toggle_tracking", {}))
+        if rej is not None:
+            return JSONResponse({"ok": False, "reason": rej.reason}, status_code=409)
+        return JSONResponse({"ok": True, "queued": True})
+
     @app.post("/api/calibrate/auto")
     async def post_auto_calibrate(request: Request) -> JSONResponse:
         _require_cookie(request)
@@ -456,6 +466,11 @@ def create_app(
             or not is_allowed_origin(origin, port)
             or not is_allowed_host(host, port)
         ):
+            print(
+                f"[WS] reddedildi (1008): cookie_ok={verify_token(cookie, session_token)} "
+                f"origin={origin} host={host} port={port}",
+                flush=True,
+            )
             await ws.close(code=1008)
             return
 
@@ -487,6 +502,7 @@ def create_app(
             slot = _WSClientSlot(ws, is_controller=False)
 
         clients.add(slot)
+        print(f"[WS] bağlandı (ctrl={slot.is_controller}, total={len(clients)})", flush=True)
         limiter = SlidingWindowRateLimiter(max_per_sec=50)
 
         async def _sender_loop() -> None:
