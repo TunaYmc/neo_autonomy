@@ -216,15 +216,12 @@ class PDController:
         noise_band = 0.035
         if norm_cmd < noise_band:
             return 0.0
-        # Gentle soft-ramp near zero-crossing to avoid harsh 0 -> min_effective_stick snaps
-        if abs(offset) < 4.0:
-            return offset
         max_norm = min(1.0, max_offset / max_radius)
         if max_norm <= noise_band:
             return offset
         t = min(1.0, (norm_cmd - noise_band) / (max_norm - noise_band))
         min_eff = min(0.45, self.min_effective_stick)
-        eff_norm = (min_eff * min(1.0, t / 0.12)) + (max(0.0, max_norm - min_eff) * t)
+        eff_norm = (min_eff * min(1.0, t / 0.25)) + (max(0.0, max_norm - min_eff) * t)
         eff_norm = min(max_norm, eff_norm)
         return math.copysign(eff_norm * max_radius, offset)
 
@@ -469,8 +466,10 @@ class PDController:
         pre_expo_roll = 0.0
         pre_expo_yaw = 0.0
         yaw_ai = 0.0
+        circle_ramp = 1.0
         if self.mode == "CIRCLE" and left_joy_cx is not None and left_joy_cy is not None:
             ramp = self._circle_ramp_factor(safe_dt)
+            circle_ramp = ramp
             roll_target = (
                 self.orbit_direction * (self.right_max_radius * self.orbit_speed_pct) * ramp
             )
@@ -526,6 +525,7 @@ class PDController:
                 min_turn_mag = 0.55 * abs(base_turn)
                 if (yaw_target * turn_sign) < min_turn_mag:
                     yaw_target = turn_sign * min_turn_mag
+            yaw_target = self._clamp(yaw_target * ramp, left_max_offset)
             self._last_target_yaw = yaw_target
             yaw_ai = self._apply_slew_limit(
                 yaw_target, self._prev_yaw_offset, safe_dt, self.left_max_radius, axis="yaw"
@@ -624,7 +624,7 @@ class PDController:
                 self._follow_pitch_integral + (norm_area_err * 0.45 * safe_dt * right_max_offset),
                 0.20 * right_max_offset,
             )
-        pitch_raw = p_pitch + d_pitch + (self._follow_pitch_integral if self.mode == "FOLLOW" else 0.0)
+        pitch_raw = (p_pitch + d_pitch + (self._follow_pitch_integral if self.mode == "FOLLOW" else 0.0)) * circle_ramp
         pitch_expo = (0.65 * self._clamp(pitch_raw, right_max_offset)) + (
             0.35 * self._apply_expo(pitch_raw, right_max_offset)
         )
