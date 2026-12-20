@@ -131,6 +131,8 @@ def build_state_snapshot(
         "right_xy": list(adb_right_xy) if adb_right_xy is not None else None,
         "left_xy": list(adb_left_xy) if adb_left_xy is not None else None,
         "err_x": round(float(pd_out.err_x), 4) if pd_out is not None else 0.0,
+        "norm_area_err": round(float(pd_out.norm_area_err), 4) if pd_out is not None else 0.0,
+        "cmd_jerk": round(float(getattr(pd_out, "cmd_jerk", 0.0)), 4) if pd_out is not None else 0.0,
         "saturated_axes": list(pd_out.saturated_axes) if pd_out is not None else [],
     }
 
