@@ -108,6 +108,7 @@ class PDController:
         self._ramping_down: bool = False
         self._ramp_down_elapsed_sec: float = 0.0
         self._circle_yaw_integral: float = 0.0
+        self._circle_omega_base: float = 0.0
         self._follow_yaw_integral: float = 0.0
         self._follow_pitch_integral: float = 0.0
         self._last_throttle_pd: float = 0.0
@@ -133,6 +134,7 @@ class PDController:
         self._last_target_pitch = 0.0
         self._last_target_yaw = 0.0
         self._circle_yaw_integral = 0.0
+        self._circle_omega_base = 0.0
         self._follow_yaw_integral = 0.0
         self._follow_pitch_integral = 0.0
         self._last_throttle_pd = 0.0
@@ -159,6 +161,7 @@ class PDController:
         self._last_target_pitch = 0.0
         self._last_target_yaw = 0.0
         self._circle_yaw_integral = 0.0
+        self._circle_omega_base = 0.0
         self._follow_yaw_integral = 0.0
         self._follow_pitch_integral = 0.0
         self._last_throttle_pd = 0.0
@@ -439,7 +442,7 @@ class PDController:
             raw_dist_err = 0.0 if self.mode == "CIRCLE" else raw_area_err
 
         eff_dist_dz = (
-            max(self.deadzone_area_ratio, 0.08)
+            max(self.deadzone_area_ratio, 0.11)
             if (self.mode == "CIRCLE" and self.min_effective_stick > 1e-6)
             else min(self.deadzone_area_ratio, 0.06)
             if (self.mode == "FOLLOW" and self.min_effective_stick > 1e-6)
@@ -494,8 +497,12 @@ class PDController:
                 * float(self.left_max_radius)
             )
             if self.min_effective_stick > 1e-6:
-                ff_cap = min(0.08, 0.55 * self.orbit_speed_pct) * float(self.left_max_radius)
+                ff_cap = min(0.35, 0.85 * self.orbit_speed_pct) * float(self.left_max_radius)
                 yaw_ff = self._clamp(yaw_ff, ff_cap)
+            turn_sign = -1.0 if self.orbit_direction >= 0 else 1.0
+            base_turn = yaw_ff
+            if abs(self._circle_omega_base) > abs(base_turn) and (self._circle_omega_base * turn_sign) > 0.0:
+                base_turn = self._circle_omega_base
             p_yaw = (self.kp_yaw * 1.05) * err_x * left_max_offset
             d_yaw = (self.kd_yaw * 0.55) * d_err_x * left_max_offset
             # Anti-windup adaptive yaw trim removes steady-state err_x during continuous orbit
@@ -507,14 +514,24 @@ class PDController:
                     0.14 * left_max_offset,
                 )
             raw_pd = p_yaw + d_yaw
-            pre_expo_yaw = yaw_ff + raw_pd
+            pre_expo_yaw = base_turn + raw_pd
             yaw_pd = (0.55 * raw_pd) + (0.45 * self._apply_expo(raw_pd, left_max_offset))
-            yaw_target = self._clamp(yaw_ff + yaw_pd + self._circle_yaw_integral, left_max_offset)
+            yaw_target = self._clamp(base_turn + yaw_pd + self._circle_yaw_integral, left_max_offset)
+            # Keep rotating smoothly across flat front/side faces of elongated targets (e.g. cars)
+            if ramp >= 0.5 and abs(err_x) < 0.22 and abs(base_turn) > 1e-6:
+                min_turn_mag = 0.55 * abs(base_turn)
+                if (yaw_target * turn_sign) < min_turn_mag:
+                    yaw_target = turn_sign * min_turn_mag
             self._last_target_yaw = yaw_target
             yaw_ai = self._apply_slew_limit(
                 yaw_target, self._prev_yaw_offset, safe_dt, self.left_max_radius, axis="yaw"
             )
             self._prev_yaw_offset = yaw_ai
+            # Adapt continuous orbit base rate from steady turning demand
+            if ramp >= 0.6 and abs(err_x) <= 0.25 and (yaw_ai * turn_sign) > 0.0:
+                blend = max(0.0, min(0.05, safe_dt * 0.45))
+                learned = self._clamp(yaw_ai, 0.38 * left_max_offset)
+                self._circle_omega_base = (1.0 - blend) * self._circle_omega_base + blend * learned
             yaw_activity_ratio = min(1.0, abs(yaw_ai) / max(1.0, left_max_offset))
 
             # Cooperative user Left-Stick Yaw trim + gentle vertical center trim
