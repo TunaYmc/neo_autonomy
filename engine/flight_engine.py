@@ -2234,20 +2234,33 @@ class FlightEngine:
             self._set_tracking(False)
             return CommandAck(cmd_id, True, "ok", {"tracking_active": False})
 
+        if (
+            self._step != 4
+            and self._joystick_center is not None
+            and self.tracker.locked_track_id is not None
+            and self._last_frame_w > 0
+        ):
+            self._set_step(4)
         if self._step != 4:
+            print(f"[TRACK-REJECT] invalid_step (step={self._step}, joy={self._joystick_center is not None}, locked={self.tracker.locked_track_id})")
             return CommandAck(cmd_id, False, "invalid_step")
         if self._flight_mode == "MANUAL":
+            print("[TRACK-REJECT] manual_mode_blocked")
             return CommandAck(cmd_id, False, "manual_mode_blocked")
         if not self.tracker.models_ready:
+            print("[TRACK-REJECT] models_not_ready")
             return CommandAck(cmd_id, False, "models_not_ready")
         active_src: FrameSource = (
             self.demo_source if self.demo_source.is_demo_mode else self.frame_source
         )
         if active_src.last_frame_is_stale or self._last_frame_w <= 0:
+            print(f"[TRACK-REJECT] stale_frame (stale={active_src.last_frame_is_stale}, fw={self._last_frame_w})")
             return CommandAck(cmd_id, False, "stale_frame")
         if self._critical_overlay:
+            print(f"[TRACK-REJECT] critical_alert_active ({self._critical_overlay})")
             return CommandAck(cmd_id, False, "critical_alert_active")
         if self.tracker.locked_track_id is None:
+            print("[TRACK-REJECT] no_locked_target")
             return CommandAck(cmd_id, False, "no_locked_target")
 
         self._set_tracking(True)
