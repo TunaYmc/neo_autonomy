@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from typing import Optional, Tuple
@@ -22,7 +23,7 @@ class PreviewEncoder:
         frame_getter,
         *,
         target_width: int = 640,
-        target_fps: float = 45.0,
+        target_fps: float = 30.0,
         jpeg_quality: int = 70,
     ) -> None:
         self._frame_getter = frame_getter
@@ -32,6 +33,7 @@ class PreviewEncoder:
 
         self._lock = threading.Lock()
         self._clients = 0
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Future]] = set()
         self._latest_jpeg: Optional[bytes] = None
         self._latest_seq: int = 0
         self._last_src_seq: int = -1
@@ -55,6 +57,7 @@ class PreviewEncoder:
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        self._notify_waiters()
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
@@ -71,6 +74,40 @@ class PreviewEncoder:
     def get_latest_jpeg(self) -> Tuple[Optional[bytes], int]:
         with self._lock:
             return (self._latest_jpeg, self._latest_seq)
+
+    @staticmethod
+    def _wake_future(future: asyncio.Future) -> None:
+        if not future.done():
+            future.set_result(None)
+
+    def _notify_waiters(self) -> None:
+        with self._lock:
+            waiters = tuple(self._waiters)
+            self._waiters.clear()
+        for loop, future in waiters:
+            try:
+                loop.call_soon_threadsafe(self._wake_future, future)
+            except RuntimeError:
+                pass  # The client's event loop has already closed.
+
+    async def wait_for_jpeg(self, last_seq: int) -> Tuple[Optional[bytes], int]:
+        """Wait without polling; cancellation and encoder shutdown wake cleanly."""
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        entry = (loop, future)
+        with self._lock:
+            if self._latest_seq != last_seq and self._latest_jpeg is not None:
+                return self._latest_jpeg, self._latest_seq
+            if self._stop_event.is_set():
+                return None, last_seq
+            self._waiters.add(entry)
+        try:
+            await future
+            with self._lock:
+                return self._latest_jpeg, self._latest_seq
+        finally:
+            with self._lock:
+                self._waiters.discard(entry)
 
     def get_stats(self) -> dict:
         with self._lock:
@@ -118,6 +155,7 @@ class PreviewEncoder:
                                 inst if self._fps_smooth == 0.0 else (0.8 * self._fps_smooth + 0.2 * inst)
                             )
                         self._prev_ts = now
+                    self._notify_waiters()
 
             elapsed = time.perf_counter() - t0
             wait_s = self._interval - elapsed

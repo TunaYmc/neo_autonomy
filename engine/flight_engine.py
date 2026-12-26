@@ -153,6 +153,9 @@ class FlightEngine:
         self._last_frame_w: int = 0
         self._last_frame_h: int = 0
         self._frame_seq: int = 0
+        self._last_bb_frame_ts: float = 0.0
+        self._last_bb_source_frame = None
+        self._last_bb_source_ts: float = 0.0
         self._latest_frame_lock = threading.Lock()
         self._latest_raw_frame: Optional[np.ndarray] = None
         self._latest_raw_frame_ts: float = 0.0
@@ -163,6 +166,7 @@ class FlightEngine:
         self._last_inf_frame_ts: float = 0.0
         self._ego_motion_ema_px: float = 0.0
         self._prev_cmd_tuple: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._last_cmd_jerk: float = 0.0
         self._was_coasting: bool = False
         self._yaw_search_active: bool = False
         self._apply_center_lock_tuning()
@@ -236,19 +240,13 @@ class FlightEngine:
         # Watchdog & BlackBox async stop
         self._heartbeat_ts: float = time.monotonic()
         self._watchdog_stop_event = threading.Event()
+        self._watchdog_fired = threading.Event()
+        self._watchdog_pending_lock = threading.Lock()
+        self._watchdog_pending = None
         self._watchdog_thread: Optional[threading.Thread] = None
         self._bb_stop_thread: Optional[threading.Thread] = None
         self._model_thread: Optional[threading.Thread] = None
         self._closed = False
-
-        # Web / Engine flight authority defaults (overridable by calibration_profile.json)
-        if float(self.config.min_effective_stick) <= 0.0:
-            self.config.min_effective_stick = 0.15
-        if abs(float(self.config.circle_feedforward_yaw_gain) - 0.65) < 1e-6 or abs(
-            float(self.config.circle_feedforward_yaw_gain) - 1.15
-        ) < 1e-6:
-            self.config.circle_feedforward_yaw_gain = 0.22
-        self.pd.set_min_effective_stick(float(self.config.min_effective_stick))
 
         # Manual sticks callback (PORT: MainWindow.__init__)
         self.dualsense.set_manual_sticks_callback(self._on_dualsense_manual_sticks)
@@ -844,22 +842,27 @@ class FlightEngine:
         self._controller_connected = False
         self._controller_active = False
         was_active = self._is_tracking or self._rth_active
-        if self._rth_active:
-            self._stop_rth("DISCONNECT", emergency=True)
-        if self._is_tracking:
-            self._set_tracking(False, emergency=True)
-        if not was_active:
-            try:
-                self.adb.release_touch(emergency=True)
-            except Exception:
-                pass
-        if was_active:
+        ok = True
+        try:
+            if self._rth_active:
+                ok = bool(self._stop_rth("DISCONNECT", emergency=True)) and ok
+            if self._is_tracking:
+                ok = bool(self._set_tracking(False, emergency=True)) and ok
+            if not was_active:
+                ok = bool(self.adb.release_touch(emergency=True)) and ok
+        except Exception:
+            ok = False
+        if not ok:
+            title = "Sanal Joystick Bırakılamadı! Kontrolü Devralın"
+            msg = "Arayüz bağlantısı koptu; sanal joystick bırakılamadı. Kontrolü derhal devralın."
+            self._critical_overlay = msg
+            self._latest_alert = Alert("critical", title, msg)
+            self._emit_event("critical", {"title": title, "instruction": msg})
+        elif was_active:
             msg = "Arayüz bağlantısı koptu. Dron sabitlendi (HOVER)."
             self._critical_overlay = msg
             self._latest_alert = Alert("critical", "Bağlantı Koptu", msg)
-            self._emit_event(
-                "critical", {"title": "Bağlantı Koptu", "instruction": msg}
-            )
+            self._emit_event("critical", {"title": "Bağlantı Koptu", "instruction": msg})
         self._publish_snapshot()
 
     # ------------------------------------------------------------------
@@ -1095,6 +1098,43 @@ class FlightEngine:
     def step_tick(self) -> None:
         """Single control tick preserving MainWindow._on_frame_tick 9-step order."""
         self._heartbeat_ts = time.monotonic()
+        self._last_cmd_jerk = 0.0
+        if self._watchdog_fired.is_set():
+            with self._watchdog_pending_lock:
+                pending = self._watchdog_pending
+                self._watchdog_pending = None
+            if pending is not None:
+                was_rth, elapsed, ok = pending
+                self._is_tracking = False
+                self._rth_active = False
+                self._pretrack_pitch_active = False
+                if was_rth:
+                    if self.rth.is_active:
+                        self.rth.cancel("WATCHDOG", is_emergency=True)
+                    self._rth_last_stop_reason = "WATCHDOG"
+                    self._rth_last_output = None
+                    self._rth_result_until = 0.0
+                    self.tracker.set_active_model_mode("det")
+                    self.inference_worker.clear_latest_result()
+                    self.tracker.clear_target()
+                    if self._step == 4:
+                        self._set_step(3)
+                self.dualsense.set_autonomous_active(False)
+                self._stop_blackbox_async()
+                if not ok:
+                    title = "Sanal Joystick Bırakılamadı! Kontrolü Devralın"
+                    instr = "UI donması sonrası sanal joystick bırakma komutu başarısız oldu!"
+                elif was_rth:
+                    title = "RTH Başarısız/İptal"
+                    instr = "RTH Başarısız/İptal — Dron Havada Sabit, Kontrolü Devralın"
+                else:
+                    title = "UI Donması Algılandı (Watchdog)"
+                    instr = f"Arayüz {elapsed:.2f} sn yanıt vermedi. Güvenlik için joystick bırakıldı."
+                self._critical_overlay = instr
+                self._latest_alert = Alert("critical", title, instr)
+                self._publish_snapshot()
+                self._watchdog_fired.clear()
+            return
         now = time.perf_counter()
         dt = max(1e-4, now - self._last_tick_ts)
         self._last_tick_ts = now
@@ -1370,6 +1410,7 @@ class FlightEngine:
                                 joy_cx=jcx,
                                 joy_cy=jcy,
                                 dt=inf_dt,
+                                slew_dt=dt,
                                 left_joy_cx=ljcx,
                                 left_joy_cy=ljcy,
                                 user_lx=lx,
@@ -1512,7 +1553,7 @@ class FlightEngine:
                     )
                     rth_has_new_inf = (prev_rth_seq == 0) or (track_res.seq > prev_rth_seq)
                     if rth_has_new_inf or self._rth_last_output is None:
-                        rth_out = self.rth.step(frame, track_res.detections, dt=inf_dt)
+                        rth_out = self.rth.step(frame, track_res.detections, now=time.monotonic())
                         self._rth_last_output = rth_out
                         self._rth_last_corr = rth_out.matched_corr
                     else:
@@ -1653,21 +1694,22 @@ class FlightEngine:
                     if track_res.smooth_height is not None
                     else track_res.locked_target.height
                 )
-                pd_raw = self.pd.compute(
-                    target_cx=float(self._last_frame_w) * 0.5,
-                    current_area=cur_area,
-                    target_area=self.tracker.target_area,
-                    frame_width=fw,
-                    joy_cx=jcx,
-                    joy_cy=jcy,
-                    dt=dt,
-                    left_joy_cx=ljcx,
-                    left_joy_cy=ljcy,
-                    current_height=cur_h,
-                    target_height=self.tracker.target_height,
-                    target_cy=float(self._last_frame_h) * 0.5,
-                    frame_height=fh,
-                )
+                if track_res.seq != self._last_track_seq:
+                    inf_dt = (track_res.frame_ts - self._last_inf_frame_ts
+                              if self._last_inf_frame_ts > 0.0 and track_res.frame_ts > self._last_inf_frame_ts
+                              else dt)
+                    self._last_track_seq = track_res.seq
+                    self._last_inf_frame_ts = track_res.frame_ts
+                    pd_raw = self.pd.compute(
+                        target_cx=float(self._last_frame_w) * 0.5,
+                        current_area=cur_area, target_area=self.tracker.target_area,
+                        frame_width=fw, joy_cx=jcx, joy_cy=jcy, dt=inf_dt, slew_dt=dt,
+                        left_joy_cx=ljcx, left_joy_cy=ljcy,
+                        current_height=cur_h, target_height=self.tracker.target_height,
+                        target_cy=float(self._last_frame_h) * 0.5, frame_height=fh,
+                    )
+                else:
+                    pd_raw = self.pd.step_slew_only(dt, jcx, jcy, left_joy_cx=ljcx, left_joy_cy=ljcy)
                 if abs(pd_raw.norm_area_err) <= 1e-6 or pd_raw.touch_y == int(round(jcy)):
                     if self._pretrack_pitch_active:
                         self._release_touch_or_alarm()
@@ -1734,37 +1776,31 @@ class FlightEngine:
             self._last_adb_packet_sent = adb_packet_sent
             self._last_adb_write_ms = adb_write_ms
 
+            # Command change is live telemetry even when the recorder is off.
+            cur_cmd = (
+                (pd_out.post_slew_roll, pd_out.post_slew_pitch, pd_out.post_slew_yaw)
+                if pd_out is not None else (0.0, 0.0, 0.0)
+            )
+            cmd_jerk = math.sqrt(sum((cur - prev) ** 2 for cur, prev in zip(cur_cmd, self._prev_cmd_tuple)))
+            self._prev_cmd_tuple = cur_cmd
+            self._last_cmd_jerk = cmd_jerk
+
             # (7) BlackBox sample
             if self.blackbox.is_active:
-                cur_cmd = (
-                    (pd_out.post_slew_roll, pd_out.post_slew_pitch, pd_out.post_slew_yaw)
-                    if pd_out is not None
-                    else (0.0, 0.0, 0.0)
-                )
-                cmd_jerk = math.sqrt(
-                    (cur_cmd[0] - self._prev_cmd_tuple[0]) ** 2
-                    + (cur_cmd[1] - self._prev_cmd_tuple[1]) ** 2
-                    + (cur_cmd[2] - self._prev_cmd_tuple[2]) ** 2
-                )
-                self._prev_cmd_tuple = cur_cmd
                 frame_age_ms = (
                     (time.monotonic() - active_src.last_fresh_frame_ts) * 1000.0
                     if active_src.last_fresh_frame_ts > 0.0
                     else 0.0
                 )
                 small_frame = None
-                if cv2 is not None:
-                    try:
-                        small_frame = cv2.resize(
-                            frame,
-                            (
-                                self.config.blackbox_frame_width,
-                                self.config.blackbox_frame_height,
-                            ),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                    except Exception:
-                        small_frame = None
+                now_bb = time.monotonic()
+                is_new_bb_frame = frame is not self._last_bb_source_frame or frame_ts != self._last_bb_source_ts
+                if is_new_bb_frame and now_bb - self._last_bb_frame_ts >= 1.0 / 30.0:
+                    # Frames are published as immutable references by the source.
+                    small_frame = frame
+                    self._last_bb_source_frame = frame
+                    self._last_bb_source_ts = frame_ts
+                    self._last_bb_frame_ts = now_bb
                 bb_sample = BlackBoxSample(
                     timestamp_ms=int(time.time() * 1000),
                     dt_ms=dt * 1000.0,
@@ -2044,7 +2080,7 @@ class FlightEngine:
                 self._sim_rth._safe_mode_active = bool(cleaned["safe_mode_enabled"])
             if cleaned.get("safe_mode_enabled"):
                 pd.set_speed_limit(float(pd.config.safe_mode_speed_limit))
-            pd.deadzone_x_px = min(float(pd.config.deadzone_x_px), 6.0)
+            pd.deadzone_x_px = float(pd.config.deadzone_x_px)
             pd.deadzone_area_ratio = float(pd.config.deadzone_area_ratio)
             pd.set_min_effective_stick(float(pd.config.min_effective_stick))
             return CommandAck(cmd.cmd_id, True, "ok", {"values": cleaned})
@@ -2070,9 +2106,7 @@ class FlightEngine:
                 pd = self._simulation_pd
                 if pd.mode != mode:
                     pd.set_mode(mode)
-                pd.set_min_effective_stick(
-                    0.0 if mode == "CIRCLE" else max(0.14, float(pd.config.min_effective_stick))
-                )
+                pd.set_min_effective_stick(float(pd.config.min_effective_stick))
                 pd.set_speed_limit(min(speed, self.pd.speed_limit_pct))
                 pd.set_orbit_speed(orbit)
                 pd.set_orbit_direction(-1 if args.get("direction") == -1 else 1)
@@ -2131,7 +2165,9 @@ class FlightEngine:
             if not isinstance(selected, list) or not selected or any(not isinstance(item, str) or item not in class_ids for item in selected):
                 return CommandAck(cmd.cmd_id, False, "invalid_args")
             with self.tracker._lock:
-                self.config.yolo_classes = [class_ids[item] for item in dict.fromkeys(selected)]
+                self.config.yolo_classes = list(dict.fromkeys(
+                    cls for item in selected for cls in ((2, 5, 7) if item == "car" else (class_ids[item],))
+                ))
             return CommandAck(cmd.cmd_id, True, "ok", {"classes": selected})
         if name == "set_flight_mode":
             return self._cmd_set_flight_mode(cmd.cmd_id, args)
@@ -2278,7 +2314,8 @@ class FlightEngine:
             print("[TRACK-REJECT] no_locked_target", flush=True)
             return CommandAck(cmd_id, False, "no_locked_target")
 
-        self._set_tracking(True)
+        if not self._set_tracking(True):
+            return CommandAck(cmd_id, False, "watchdog_pending")
         print(f"[TRACK-START] Takip başladı (mode={self._flight_mode}, profile={self._flight_profile}, target={self.tracker.locked_track_id})", flush=True)
         return CommandAck(cmd_id, True, "ok", {"tracking_active": True})
 
@@ -2621,7 +2658,7 @@ class FlightEngine:
         self.config.framing_offset_x_ratio = 0.0
         self.config.framing_offset_y_ratio = 0.0
         self.config.orbit_auto_lead_framing = False
-        self.pd.deadzone_x_px = min(float(self.config.deadzone_x_px), 6.0)
+        self.pd.deadzone_x_px = float(self.config.deadzone_x_px)
 
     def _on_flight_profile_changed(self, profile: str, save: bool = True) -> None:
         """PORT: MainWindow._on_flight_profile_changed"""
@@ -2676,7 +2713,7 @@ class FlightEngine:
                 setattr(self.config, key, val)
 
         self._rth_enabled = bool(self.config.rth_enabled)
-        self.pd.deadzone_x_px = min(float(self.config.deadzone_x_px), 6.0)
+        self.pd.deadzone_x_px = float(self.config.deadzone_x_px)
         self.pd.deadzone_area_ratio = float(self.config.deadzone_area_ratio)
         self.pd.set_min_effective_stick(float(self.config.min_effective_stick))
         limit_pct = int(round(self.config.safe_mode_speed_limit * 100))
@@ -2790,42 +2827,43 @@ class FlightEngine:
         t.start()
 
     def _ui_watchdog_loop(self) -> None:
-        """PORT: MainWindow._ui_watchdog_loop"""
+        """Release immediately; the control thread alone applies the state transition."""
         while not self._watchdog_stop_event.wait(0.05):
-            if not (self._autonomy_active or self._pretrack_pitch_active):
+            if self._watchdog_fired.is_set() or not (self._autonomy_active or self._pretrack_pitch_active):
                 continue
             elapsed = time.monotonic() - self._heartbeat_ts
             if elapsed > self.config.ui_watchdog_timeout_sec:
                 was_rth = self._rth_active
-                self._is_tracking = False
-                self._rth_active = False
-                self._pretrack_pitch_active = False
+                self._watchdog_fired.set()
+                try:
+                    ok = bool(self.adb.release_touch(emergency=True))
+                except Exception:
+                    ok = False
                 self.dualsense.set_autonomous_active(False)
-                ok = self.adb.release_touch(emergency=True)
-                if was_rth:
-                    title = (
-                        "RTH Başarısız/İptal"
-                        if ok
-                        else "Sanal Joystick Bırakılamadı! Kontrolü Devralın"
-                    )
-                    instr = (
-                        "RTH Başarısız/İptal — Dron Havada Sabit, Kontrolü Devralın"
-                        if ok
-                        else "Sanal joystick bırakma komutu başarısız oldu!"
-                    )
-                elif ok:
-                    title = "UI Donması Algılandı (Watchdog)"
-                    instr = f"Arayüz {elapsed:.2f} sn yanıt vermedi. Güvenlik için joystick bırakıldı."
-                else:
+                if not ok:
                     title = "Sanal Joystick Bırakılamadı! Kontrolü Devralın"
                     instr = "UI donması sonrası sanal joystick bırakma komutu başarısız oldu!"
-                self._critical_overlay = instr
-                self._latest_alert = Alert("critical", title, instr)
+                elif was_rth:
+                    title = "RTH Başarısız/İptal"
+                    instr = "RTH Başarısız/İptal — Dron Havada Sabit, Kontrolü Devralın"
+                else:
+                    title = "UI Donması Algılandı (Watchdog)"
+                    instr = f"Arayüz {elapsed:.2f} sn yanıt vermedi. Güvenlik için joystick bırakıldı."
+                with self._watchdog_pending_lock:
+                    self._watchdog_pending = (was_rth, elapsed, ok)
                 self._emit_event("critical", {"title": title, "instruction": instr})
 
     def _set_tracking(self, active: bool, emergency: bool = False) -> bool:
         """PORT: MainWindow._set_tracking"""
         if active:
+            if self._watchdog_fired.is_set():
+                return False
+            if self._flight_mode == "CIRCLE" and self._follow_distance_pct == 0:
+                result = self._last_track_res
+                det = result.locked_target if result is not None else None
+                rebase = getattr(self.tracker, "rebase_target_measurement", None)
+                if det is not None and callable(rebase):
+                    rebase(det.track_id, result.smooth_area, result.smooth_height)
             self._wait_blackbox_stop()
             self.adb.clear_estop_latch()
             self._heartbeat_ts = time.monotonic()
@@ -2844,6 +2882,7 @@ class FlightEngine:
             self.health.mark_frame_received()
             self.pd.reset()
             self._prev_cmd_tuple = (0.0, 0.0, 0.0)
+            self._last_cmd_jerk = 0.0
             self._blackbox_bookmark_count = 0
             self.blackbox.start_session(
                 {
@@ -2976,7 +3015,7 @@ class FlightEngine:
             alert = Alert(
                 severity="warning",
                 title="Hedef Kayboldu",
-                instruction="Hedef 1.2 sn bulunamadı. Dron sabitlendi.",
+                instruction=f"Hedef {float(self.config.target_lost_timeout_sec):g} sn bulunamadı. Dron sabitlendi.",
             )
             self._latest_alert = alert
             self._emit_event(
@@ -3054,6 +3093,8 @@ class FlightEngine:
         """PORT: MainWindow._try_start_rth"""
         prof = self.tracker.pilot_profile
         missing_reason = ""
+        if self._watchdog_fired.is_set():
+            return False
         if not self._rth_enabled:
             missing_reason = "Önce 'Hibrit RTH Aktif' anahtarını açın."
         elif not self.tracker.models_ready:
@@ -3261,6 +3302,7 @@ class FlightEngine:
                 track_res=self._last_track_res,
                 coasting_point=coasting_point,
                 pd_out=self._last_pd_out,
+                cmd_jerk=self._last_cmd_jerk,
                 adb_right_xy=self._last_adb_right_xy,
                 adb_left_xy=self._last_adb_left_xy,
                 ds_lx=lx,

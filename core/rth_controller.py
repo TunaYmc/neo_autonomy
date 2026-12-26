@@ -84,6 +84,9 @@ class RTHController:
             self.scan_step = 0
         else:
             self.state = "STEP_SCAN"
+            self._wrist_hold_start_ts = None
+            self._wrist_last_seen_ts = None
+            self._wrist_track_id = None
             self.scan_step = 1
             self._scan_phase = "TURN"
 
@@ -210,13 +213,17 @@ class RTHController:
             return self.cancel("TIMEOUT", is_emergency=True)
 
         if self.state == "CLIMB_SAFE":
-            if detections:
-                climb_det, climb_corr, climb_reject = self._scan_candidates(frame, detections)
-                if (
-                    climb_det is not None
-                    and not climb_reject
-                    and wrists_raised(getattr(climb_det, "keypoints", None))
-                ):
+            climb_det, climb_corr, climb_reject = self._scan_candidates(frame, detections)
+            raised = climb_det is not None and not climb_reject and wrists_raised(getattr(climb_det, "keypoints", None))
+            if raised:
+                tid = int(getattr(climb_det, "track_id", -1))
+                expired = self._wrist_last_seen_ts is not None and ts - self._wrist_last_seen_ts > 0.25
+                changed = tid >= 0 and self._wrist_track_id is not None and tid != self._wrist_track_id
+                if self._wrist_hold_start_ts is None or expired or changed:
+                    self._wrist_hold_start_ts = ts
+                    self._wrist_track_id = tid if tid >= 0 else None
+                self._wrist_last_seen_ts = ts
+                if ts - self._wrist_hold_start_ts >= self.config.rth_wrist_hold_sec:
                     self._last_corr = climb_corr
                     if self.config.rth_approach_enabled and not self._safe_mode_active:
                         self.state = "VISUAL_APPROACH"
@@ -245,6 +252,10 @@ class RTHController:
                         pilot_confirmed=True,
                         matched_corr=climb_corr,
                     )
+            elif climb_reject == "AMBIGUOUS_CANDIDATE" or self._wrist_last_seen_ts is None or ts - self._wrist_last_seen_ts > 0.25:
+                self._wrist_hold_start_ts = None
+                self._wrist_last_seen_ts = None
+                self._wrist_track_id = None
             if (ts - self._phase_start_ts) < self.config.rth_climb_duration_sec:
                 return RTHStepOutput(
                     state="CLIMB_SAFE",

@@ -618,8 +618,9 @@ class TestFlightEngine(unittest.TestCase):
             eng.start_watchdog()
             eng._heartbeat_ts = time.monotonic() - 0.5
             time.sleep(0.15)
-            self.assertFalse(eng._is_tracking)
             self.assertIn(True, adb.release_calls)
+            eng.step_tick()  # Watchdog state transition is applied by the control thread.
+            self.assertFalse(eng._is_tracking)
             eng.shutdown()
 
     def test_schema_keys_match_app_config_and_atomic_validation(self) -> None:
@@ -707,8 +708,10 @@ class TestFlightEngine(unittest.TestCase):
         self.assertEqual(frame.shape, (360, 640, 3))  # type: ignore[union-attr]
         self.assertFalse(src.last_frame_is_stale)
 
-        # Simulate stream stall > 0.5s -> last_frame_is_stale becomes True
-        src._last_fresh_frame_ts = time.monotonic() - 1.0
+        # Decode and public stale thresholds agree at 1.5 seconds.
+        src._last_fresh_frame_ts = time.monotonic() - 0.8
+        self.assertFalse(src.last_frame_is_stale)
+        src._last_fresh_frame_ts = time.monotonic() - 1.6
         self.assertTrue(src.last_frame_is_stale)
 
         # 3. AutoFallbackFrameSource falls back when primary.start() fails
@@ -890,7 +893,10 @@ class TestFlightEngine(unittest.TestCase):
 
 class CenterLockTests(unittest.TestCase):
     def test_engine_enforces_exact_center_setpoint_and_tight_deadzone(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         cfg = AppConfig(
+            calibration_profile_path=str(Path(directory.name) / "missing.json"),
             framing_offset_x_ratio=0.15,
             framing_offset_y_ratio=-0.10,
             orbit_auto_lead_framing=True,
@@ -900,7 +906,11 @@ class CenterLockTests(unittest.TestCase):
             self.assertEqual(eng.config.framing_offset_x_ratio, 0.0)
             self.assertEqual(eng.config.framing_offset_y_ratio, 0.0)
             self.assertFalse(eng.config.orbit_auto_lead_framing)
-            self.assertLessEqual(eng.pd.deadzone_x_px, 6.0)
+            self.assertEqual(eng.pd.deadzone_x_px, 6.0)
+            eng._apply_settings_dict({"deadzone_x_px": 18.0}, save=False)
+            eng._apply_center_lock_tuning()
+            self.assertEqual(eng.config.deadzone_x_px, 18.0)
+            self.assertEqual(eng.pd.deadzone_x_px, 18.0)
         finally:
             eng.shutdown()
 
@@ -1194,7 +1204,7 @@ class CenterLockTests(unittest.TestCase):
                 eng.enqueue_command(Command(6, "set_flight_mode", {"mode": "CIRCLE"}))
                 eng.enqueue_command(Command(7, "set_orbit_params", {"direction": 1, "speed_pct": 0.25}))
                 eng.enqueue_command(Command(8, "toggle_tracking", {}))
-                for seq_i in range(2, 15):
+                for seq_i in range(2, 82):
                     iw.next_res = TrackResult(
                         detections=[det],
                         locked_target=det,
@@ -1210,6 +1220,9 @@ class CenterLockTests(unittest.TestCase):
                     )
                     time.sleep(0.012)
                     eng.step_tick()
+                    l_r, r_r, _, _ = adb.dual_calls[-1]
+                    if r_r[0] > 1005 and l_r[0] < 280:
+                        break
                 self.assertEqual(eng._loop_error_count, 0)
                 l_r, r_r, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
                 self.assertGreater(r_r[0], 1005)
@@ -1217,7 +1230,7 @@ class CenterLockTests(unittest.TestCase):
 
                 # Switch to CIRCLE Left (-1)
                 eng.enqueue_command(Command(9, "set_orbit_params", {"direction": -1, "speed_pct": 0.25}))
-                for seq_i in range(15, 40):
+                for seq_i in range(82, 162):
                     iw.next_res = TrackResult(
                         detections=[det],
                         locked_target=det,
@@ -1233,6 +1246,9 @@ class CenterLockTests(unittest.TestCase):
                     )
                     time.sleep(0.02)
                     eng.step_tick()
+                    l_l, r_l, _, _ = adb.dual_calls[-1]
+                    if r_l[0] < 995 and l_l[0] > 280:
+                        break
                 self.assertEqual(eng._loop_error_count, 0)
                 l_l, r_l, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
                 self.assertLess(r_l[0], 995)
@@ -1791,6 +1807,15 @@ class CenterLockTests(unittest.TestCase):
                     frame_ts=time.monotonic(),
                     seq=2,
                 )
+                compute_calls, slew_calls = [], []
+                original_compute, original_slew = eng.pd.compute, eng.pd.step_slew_only
+                def compute_spy(*args, **kwargs):
+                    compute_calls.append(kwargs.get("dt"))
+                    return original_compute(*args, **kwargs)
+                def slew_spy(*args, **kwargs):
+                    slew_calls.append(True)
+                    return original_slew(*args, **kwargs)
+                eng.pd.compute, eng.pd.step_slew_only = compute_spy, slew_spy
                 eng.enqueue_command(Command(7, "canvas_click", {"fx": det.cx, "fy": det.cy, "fw": 1280, "fh": 720}))
                 eng.enqueue_command(Command(8, "set_follow_distance", {"offset": 45}))
                 eng.step_tick()
@@ -1801,6 +1826,8 @@ class CenterLockTests(unittest.TestCase):
                     time.sleep(0.025)
                     eng.step_tick()
                 self.assertTrue(eng._pretrack_pitch_active)
+                self.assertEqual(len(compute_calls), 1)
+                self.assertGreater(len(slew_calls), 0)
                 last_l, last_r, _, _ = adb.dual_calls[-1]  # type: ignore[attr-defined]
                 self.assertEqual(last_l, (280, 520))
                 self.assertEqual(last_r[0], 1000)
@@ -1822,6 +1849,7 @@ class CenterLockTests(unittest.TestCase):
                 )
                 eng.step_tick()
                 self.assertFalse(eng._pretrack_pitch_active)
+                self.assertEqual(len(compute_calls), 2)
                 self.assertGreaterEqual(len(adb.release_calls), 1)
             finally:
                 eng.shutdown()
@@ -1941,3 +1969,268 @@ class CenterLockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class Phase1SettingsTests(unittest.TestCase):
+    def test_defaults_and_explicit_overrides_are_not_rewritten(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = AppConfig(calibration_profile_path=str(Path(directory) / "none.json"))
+            eng = FlightEngine(cfg, load_models_async=False, start_workers=False)
+            try:
+                self.assertEqual((cfg.deadzone_x_px, cfg.circle_feedforward_yaw_gain, cfg.min_effective_stick), (6.0, 0.22, 0.15))
+                self.assertEqual((eng.pd.deadzone_x_px, eng.pd.config.circle_feedforward_yaw_gain, eng.pd.min_effective_stick), (6.0, 0.22, 0.15))
+                eng._apply_settings_dict({"deadzone_x_px": 18.0, "min_effective_stick": 0.0,
+                                          "circle_feedforward_yaw_gain": 0.65}, save=False)
+                self.assertEqual((eng.pd.deadzone_x_px, eng.pd.min_effective_stick,
+                                  eng.pd.config.circle_feedforward_yaw_gain), (18.0, 0.0, 0.65))
+            finally:
+                eng.shutdown()
+            cfg = AppConfig(calibration_profile_path=str(Path(directory) / "other.json"),
+                            min_effective_stick=0.0, circle_feedforward_yaw_gain=0.65)
+            eng = FlightEngine(cfg, load_models_async=False, start_workers=False)
+            try:
+                self.assertEqual((eng.pd.min_effective_stick, cfg.circle_feedforward_yaw_gain), (0.0, 0.65))
+            finally:
+                eng.shutdown()
+
+    def test_simulation_circle_keeps_configured_deadzone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, *_ = _make_engine(tmp)
+            try:
+                eng._apply_settings_dict({"min_effective_stick": 0.23}, save=False)
+                self.assertTrue(eng._handle_command(Command(900, "set_simulation_interlock", {"enabled": True})).ok)
+                args = {"cx": 640, "width": 90, "height": 150, "target_height": 150,
+                        "dt": 0.05, "speed": 0.4, "orbit": 0.2, "mode": "CIRCLE"}
+                self.assertTrue(eng._handle_command(Command(901, "simulation_pd_step", args)).ok)
+                self.assertEqual(eng._simulation_pd.min_effective_stick, eng.pd.min_effective_stick)
+            finally:
+                eng.shutdown()
+
+    def test_circle_start_rebases_only_without_distance_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _, tracker, *_ = _make_engine(tmp)
+            try:
+                calls = []
+                tracker.rebase_target_measurement = lambda *args: calls.append(args)
+                det = Detection(track_id=3, cls_id=2, label="car", conf=0.9,
+                                x1=0, y1=0, x2=100, y2=100)
+                eng._last_track_res = TrackResult(detections=[det], locked_target=det,
+                    track_state="LOCKED", target_lost=False, missing_duration_sec=0.0,
+                    smooth_area=8100, smooth_height=90)
+                eng._flight_mode = "CIRCLE"
+                eng._follow_distance_pct = 0
+                eng._set_tracking(True)
+                self.assertEqual(calls, [(3, 8100, 90)])
+                eng._follow_distance_pct = 10
+                eng._set_tracking(True)
+                self.assertEqual(len(calls), 1)
+            finally:
+                eng.shutdown()
+
+class Phase2PipelineTests(unittest.TestCase):
+    def test_blackbox_resizes_in_worker_thread(self) -> None:
+        from core.blackbox import BlackBoxSample
+        with tempfile.TemporaryDirectory() as tmp:
+            bb = BlackBoxRecorder(AppConfig(), base_dir=Path(tmp))
+            seen = []
+            original = bb._draw_hud_overlay
+            def draw(frame, sample):
+                seen.append((threading.current_thread().name, frame.shape))
+                return original(frame, sample)
+            bb._draw_hud_overlay = draw
+            bb.start_session()
+            sample = BlackBoxSample(timestamp_ms=1, dt_ms=16, frame_age_ms=1,
+                                    yolo_inf_ms=1, adb_write_ms=1, dropped_frames=0)
+            bb.submit_sample(sample, np.zeros((720, 1280, 3), dtype=np.uint8))
+            bb.stop_session()
+            self.assertEqual(len(seen), 1)
+            self.assertNotEqual(seen[0][0], threading.current_thread().name)
+            self.assertEqual(seen[0][1][:2], (270, 480))
+
+    def test_blackbox_frames_throttled_but_telemetry_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _, _, src, *_ = _make_engine(tmp)
+            samples = []
+            eng.blackbox.is_active = True
+            eng.blackbox.submit_sample = lambda sample, frame: samples.append(frame)
+            try:
+                eng.step_tick()
+                eng.step_tick()
+                self.assertEqual(len(samples), 2)
+                self.assertIs(samples[0], src.frame)
+                self.assertIsNone(samples[1])
+            finally:
+                eng.shutdown()
+
+    def test_direct_source_starts_window_worker_only_on_fallback(self) -> None:
+        from engine.frame_source import WindowCaptureSource
+        class Worker:
+            starts = 0
+            def start(self): self.starts += 1
+            def stop(self): pass
+        class Scrcpy:
+            def start_live_scrcpy(self): return True
+            def close(self): pass
+        worker = Worker()
+        fallback = WindowCaptureSource(Scrcpy(), worker)
+        primary = _FakeFrameSource(640, 360)
+        auto = AutoFallbackFrameSource(primary, fallback)
+        self.assertTrue(auto.start())
+        self.assertEqual(worker.starts, 0)
+        primary.start = lambda: False
+        self.assertTrue(auto.start())
+        self.assertEqual(worker.starts, 1)
+
+    def test_blackbox_limits_pending_full_resolution_frames(self) -> None:
+        from core.blackbox import BlackBoxSample
+        bb = BlackBoxRecorder(AppConfig())
+        bb._active = True  # Exercise a stalled worker without starting a thread.
+        for i in range(6):
+            sample = BlackBoxSample(timestamp_ms=i, dt_ms=16, frame_age_ms=1,
+                                    yolo_inf_ms=1, adb_write_ms=1, dropped_frames=0)
+            bb.submit_sample(sample, np.zeros((100, 100, 3), dtype=np.uint8))
+        items = list(bb._queue.queue)
+        self.assertEqual(len(items), 6)
+        self.assertEqual(sum(item[2] is not None for item in items), 2)
+        bb._active = False
+
+class Phase3SafetyTests(unittest.TestCase):
+    def test_controller_disconnect_release_failure_is_critical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, *_ = _make_engine(tmp)
+            eng._is_tracking = True
+            adb.release_touch = lambda emergency=False: False
+            try:
+                eng.on_controller_disconnected()
+                self.assertFalse(eng._is_tracking)
+                self.assertEqual(eng._latest_alert.title, "Sanal Joystick Bırakılamadı! Kontrolü Devralın")
+                self.assertNotIn("HOVER", eng._critical_overlay)
+            finally:
+                eng.shutdown()
+
+    def test_vehicle_class_expands_all_vehicle_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _, tracker, *_ = _make_engine(tmp)
+            tracker._lock = threading.RLock()
+            try:
+                ack = eng._handle_command(Command(9000, "set_target_classes", {"classes": ["person", "car", "dog"]}))
+                self.assertTrue(ack.ok)
+                self.assertEqual(eng.config.yolo_classes, [0, 2, 5, 7, 16])
+            finally:
+                eng.shutdown()
+
+    def test_health_worker_passes_serial_and_retries_control_bridge(self) -> None:
+        from core.desktop_workers import HealthPollWorker
+        calls = []
+        cfg = AppConfig(adb_device_serial="device-123", health_poll_interval_sec=.01)
+        class ADB:
+            touch_device = None
+            supports_dual_touch = False
+            def get_device_state(self, serial): calls.append(("serial", serial)); return "device"
+            def query_touch_device(self): return None
+            def query_screen_size(self): pass
+            def query_screen_rotation(self): pass
+            def start_scrcpy_control_bridge(self):
+                calls.append(("bridge", None))
+                if sum(c[0] == "bridge" for c in calls) >= 2: worker._stop_event.set()
+        health = types.SimpleNamespace(is_landscape=lambda *a, **k: True, evaluate_device_health=lambda **k: None)
+        worker = HealthPollWorker(cfg, ADB(), types.SimpleNamespace(is_connected=lambda: False), health, types.SimpleNamespace(device="cpu"))
+        worker._run_loop()
+        self.assertGreaterEqual(sum(c[0] == "bridge" for c in calls), 2)
+        self.assertTrue(all(c[1] == "device-123" for c in calls if c[0] == "serial"))
+
+    def test_live_rth_step_uses_monotonic_now(self) -> None:
+        from core.rth_controller import RTHStepOutput
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _, _, _, iw, _ = _make_engine(tmp)
+            seen = []
+            eng._step = 4
+            eng._joystick_center = (1000, 520)
+            eng._left_joystick_center = (280, 520)
+            eng._rth_active = True
+            eng.rth.step = lambda frame, detections, **kwargs: (seen.append(kwargs) or RTHStepOutput(state="STEP_SCAN", scan_step=1, total_steps=8))
+            iw.next_res = TrackResult(detections=[], locked_target=None, track_state="STANDBY",
+                                      target_lost=False, missing_duration_sec=0, frame_ts=time.monotonic(), seq=1)
+            try:
+                eng.step_tick()
+                self.assertEqual(len(seen), 1)
+                self.assertIn("now", seen[0])
+                self.assertNotIn("dt", seen[0])
+            finally:
+                eng.shutdown()
+
+    def test_watchdog_failed_release_transfers_critical_state_on_tick(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, *_ = _make_engine(tmp)
+            eng._is_tracking = True
+            eng.dualsense.set_autonomous_active(True)
+            eng.config.ui_watchdog_timeout_sec = .05
+            calls = []
+            adb.release_touch = lambda emergency=False: (calls.append(emergency) or False)
+            try:
+                eng.start_watchdog()
+                eng._heartbeat_ts = time.monotonic() - 1
+                deadline = time.monotonic() + 1
+                while eng._watchdog_pending is None and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(eng._watchdog_fired.is_set())
+                self.assertIsNotNone(eng._watchdog_pending)
+                self.assertFalse(eng.dualsense.auto_active)
+                self.assertTrue(eng._is_tracking)  # No cross-thread mutation.
+                eng.step_tick()
+                self.assertFalse(eng._is_tracking)
+                self.assertTrue(calls[0])
+                self.assertEqual(eng._latest_alert.title, "Sanal Joystick Bırakılamadı! Kontrolü Devralın")
+            finally:
+                eng.shutdown()
+
+class Phase4TelemetryTests(unittest.TestCase):
+    def test_live_jerk_and_saturated_axes_without_blackbox(self) -> None:
+        from core.pd_controller import PDOutput
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, _, tracker, _, iw, _ = _make_engine(tmp)
+            det = Detection(track_id=9, cls_id=2, label="car", conf=.9, x1=550, y1=250, x2=750, y2=450)
+            tracker.locked_track_id = 9
+            tracker.target_area, tracker.target_height = det.area, det.height
+            eng._step, eng._is_tracking = 4, True
+            eng._joystick_center, eng._left_joystick_center = (1000, 520), (280, 520)
+            iw.next_res = TrackResult(detections=[det], locked_target=det, track_state="LOCKED",
+                                      target_lost=False, missing_duration_sec=0, smooth_cx=det.cx,
+                                      smooth_area=det.area, smooth_height=det.height,
+                                      frame_ts=time.monotonic(), seq=1)
+            values = [3.0, 4.0]
+            def compute(*args, **kwargs):
+                return PDOutput(touch_x=1003, touch_y=516, roll_offset=values[0], pitch_offset=values[1],
+                                err_x=0, norm_area_err=0, post_slew_roll=values[0],
+                                post_slew_pitch=values[1], saturated_axes="ROLL|PITCH")
+            eng.pd.compute = compute
+            try:
+                self.assertFalse(eng.blackbox.is_active)
+                eng.step_tick()
+                snap = eng.get_state_snapshot()
+                self.assertEqual(snap["pd"]["saturated_axes"], ["ROLL", "PITCH"])
+                self.assertEqual(snap["pd"]["cmd_jerk"], 5.0)
+                eng.blackbox.is_active = True
+                values[:] = [6.0, 8.0]
+                iw.next_res.seq = 2
+                iw.next_res.frame_ts = time.monotonic()
+                eng.step_tick()
+                self.assertEqual(eng.get_state_snapshot()["pd"]["cmd_jerk"], 5.0)
+                self.assertEqual(eng.blackbox.samples[-1].cmd_jerk, 5.0)
+            finally:
+                eng.shutdown()
+
+    def test_example_calibration_profile_loads_real_schema(self) -> None:
+        example = Path(__file__).resolve().parent.parent / "calibration_profile.example.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_copy = Path(tmp) / "example.json"
+            profile_copy.write_bytes(example.read_bytes())
+            cfg = AppConfig(calibration_profile_path=str(profile_copy))
+            eng = FlightEngine(cfg, load_models_async=False, start_workers=False)
+            try:
+                self.assertEqual(eng._left_center_ratio, (.25, .72))
+                self.assertEqual(eng._right_center_ratio, (.75, .72))
+                self.assertEqual((eng._left_radius_ratio, eng._right_radius_ratio), (.14, .14))
+                self.assertEqual((eng._left_radius_px, eng._right_radius_px), (100, 100))
+                self.assertEqual((eng._flight_profile, eng._follow_distance_pct, eng._max_speed_pct), ("BALANCED", 0, 50))
+            finally:
+                eng.shutdown()

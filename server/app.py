@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import math
 import mimetypes
 from pathlib import Path
 import time
@@ -25,7 +26,7 @@ from server.security import (
     is_allowed_origin,
     verify_token,
 )
-from server.uploads import resolve_safe_upload_path, save_streamed_upload
+from server.uploads import resolve_safe_upload_path, save_async_streamed_upload
 from server.video import PreviewEncoder
 
 CONTROLLER_DISCONNECT_TIMEOUT_SEC: float = 1.5
@@ -85,7 +86,7 @@ def create_app(
         lifespan=_lifespan,
     )
     sec_headers = build_security_headers(port)
-    preview = PreviewEncoder(engine.get_latest_raw_frame, target_width=640, target_fps=45.0, jpeg_quality=70)
+    preview = PreviewEncoder(engine.get_latest_raw_frame, target_width=640, target_fps=30.0, jpeg_quality=70)
 
     clients: Set[_WSClientSlot] = set()
     controller_slot: Optional[_WSClientSlot] = None
@@ -95,6 +96,11 @@ def create_app(
     disconnect_triggered: bool = False
     shutdown_grace_task: Optional[asyncio.Task[Any]] = None
     shutdown_notified: bool = False
+    from collections import deque as _deque
+    _diag_ring: Any = _deque(maxlen=200)
+
+    def _record_diag(kind: str, **fields: Any) -> None:
+        _diag_ring.append({"ts": time.time(), "kind": kind, **fields})
 
     async def _broadcast_server_shutdown() -> None:
         nonlocal shutdown_notified
@@ -126,6 +132,7 @@ def create_app(
     def _broadcast_event(kind: str, payload: Dict[str, Any]) -> None:
         nonlocal event_seq
         event_seq += 1
+        _record_diag("engine_event", event=str(kind), title=str(payload.get("title", ""))[:200])
         msg = {
             "t": "event",
             "schema_version": SCHEMA_VERSION,
@@ -231,15 +238,8 @@ def create_app(
         orig_name = filename or request.headers.get("x-filename", "")
         if not orig_name:
             raise HTTPException(status_code=400, detail="missing_filename")
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in request.stream():
-            total += len(chunk)
-            if total > 250 * 1024 * 1024:
-                raise HTTPException(status_code=413, detail="file_too_large")
-            chunks.append(chunk)
-        ok, saved_name, reason = await asyncio.to_thread(
-            save_streamed_upload, uploads_root, orig_name, chunks
+        ok, saved_name, reason = await save_async_streamed_upload(
+            uploads_root, orig_name, request.stream()
         )
         if not ok:
             code = 413 if reason == "file_too_large" else 400
@@ -364,11 +364,9 @@ def create_app(
         return JSONResponse(await asyncio.to_thread(engine.save_simulation_pilot_profile))
 
     import re as _re
-    from collections import deque as _deque
 
     _session_id_re = _re.compile(r"^[A-Za-z0-9_.-]+$")
-    _logs_root = Path(getattr(getattr(engine, "blackbox", None), "base_dir", Path("logs")))
-    _diag_ring: Any = _deque(maxlen=200)
+    _logs_root = Path(getattr(getattr(engine, "blackbox", None), "logs_root", Path("logs")))
 
     def _safe_session_dir(session_id: str) -> Path:
         if not _session_id_re.match(session_id) or ".." in session_id:
@@ -433,7 +431,12 @@ def create_app(
                 while True:
                     if await request.is_disconnected():
                         break
-                    jpg, seq = preview.get_latest_jpeg()
+                    try:
+                        jpg, seq = await asyncio.wait_for(preview.wait_for_jpeg(last_seq), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    if preview._stop_event.is_set():
+                        break
                     if jpg is not None and seq != last_seq:
                         last_seq = seq
                         hdr = (
@@ -442,7 +445,6 @@ def create_app(
                             + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
                         )
                         yield hdr + jpg + b"\r\n"
-                    await asyncio.sleep(0.008)
             finally:
                 preview.remove_client()
 
@@ -502,6 +504,7 @@ def create_app(
             slot = _WSClientSlot(ws, is_controller=False)
 
         clients.add(slot)
+        _record_diag("ws_connected", controller=slot.is_controller, clients=len(clients))
         print(f"[WS] bağlandı (ctrl={slot.is_controller}, total={len(clients)})", flush=True)
         limiter = SlidingWindowRateLimiter(max_per_sec=50)
 
@@ -578,6 +581,9 @@ def create_app(
                     continue
                 mtype = msg.get("t")
                 if mtype == "ping":
+                    rtt = msg.get("rtt_ms")
+                    if isinstance(rtt, (int, float)) and not isinstance(rtt, bool) and 0 <= rtt <= 60000 and math.isfinite(rtt):
+                        slot.last_rtt_ms = float(rtt)
                     n = msg.get("n", 0)
                     try:
                         slot.event_queue.put_nowait(
@@ -671,6 +677,7 @@ def create_app(
         finally:
             sender_task.cancel()
             clients.discard(slot)
+            _record_diag("ws_disconnected", controller=slot.is_controller, clients=len(clients))
             if slot is controller_slot:
                 controller_slot = None
                 if not disconnect_triggered:

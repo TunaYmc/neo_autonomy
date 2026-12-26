@@ -181,6 +181,12 @@ class _Kalman2D:
             self.init_state(cx, cy)
             return (self.cx, self.cy)
         self.predict(dt)
+        return self.correct(cx, cy)
+
+    def correct(self, cx: float, cy: float) -> Tuple[float, float]:
+        if not self.initialized:
+            self.init_state(cx, cy)
+            return self.cx, self.cy
         self.cx, self.vx, self._px = self._update_1d(self.cx, self.vx, self._px, float(cx))
         self.cy, self.vy, self._py = self._update_1d(self.cy, self.vy, self._py, float(cy))
         return (self.cx, self.cy)
@@ -247,6 +253,7 @@ class VisionTracker:
         5: "Otobus",
         7: "Kamyon",
         8: "Tekne",
+        16: "Kopek",
         56: "Sandalye",
     }
     _ROI_TRACK_ID = 9999
@@ -294,9 +301,14 @@ class VisionTracker:
         self._target_hist: Optional[np.ndarray] = None
         self._anchor_hist: Optional[np.ndarray] = None
         self._hybrid_tracker = None
+        self._hybrid_reference_frame = None
+        self._hybrid_reference_det = None
+        self._hybrid_init_attempted = False
+        self._quality_frame = None
+        self._quality_source = None
         self._visual_fallback_start_ts: Optional[float] = None
+        self._last_visual_ts: Optional[float] = None
         self._last_hybrid_init_ts: float = 0.0
-        self._hybrid_max_sec: float = float(self.config.target_lost_timeout_sec)
         self._yaw_search_active: bool = False
         self._in_kalman_coast: bool = False
         self._current_frame_luma: float = 120.0
@@ -600,6 +612,17 @@ class VisionTracker:
                 clamped = max(5, min(30, int(ratio_pct)))
                 self.target_area = (frame_w * frame_h) * (clamped / 100.0)
 
+    def rebase_target_measurement(self, track_id: int, area: Optional[float], height: Optional[float]) -> bool:
+        """Start an orbit at the current measured distance, without changing another target."""
+        if area is None or height is None or not all(math.isfinite(float(v)) and float(v) > 0 for v in (area, height)):
+            return False
+        with self._lock:
+            if self.locked_track_id != track_id:
+                return False
+            self.base_target_area = self.target_area = float(area)
+            self.base_target_height = self.target_height = float(height)
+            return True
+
     def set_relative_distance_offset(self, offset: int) -> None:
         """Scale target_area & target_height relative to initial lock X (-50=0.5x .. +50=2.0x)."""
         with self._lock:
@@ -634,7 +657,14 @@ class VisionTracker:
             self._target_hist = None
             self._anchor_hist = None
             self._hybrid_tracker = None
+            self._hybrid_reference_frame = None
+            self._hybrid_reference_det = None
+            self._hybrid_init_attempted = False
+            self._quality_frame = None
+            self._quality_source = None
             self._visual_fallback_start_ts = None
+            self._last_visual_ts = None
+            self._last_coast_predict_ts = 0.0
             self._last_hybrid_init_ts = 0.0
             self._in_kalman_coast = False
             self._yaw_search_active = False
@@ -683,13 +713,17 @@ class VisionTracker:
             self._vel_y = 0.0
             self._last_seen_ts = time.monotonic()
             self._visual_fallback_start_ts = None
+            self._last_visual_ts = None
+            self._last_coast_predict_ts = 0.0
             self._in_kalman_coast = False
             self._kalman.init_state(chosen.cx, chosen.cy)
             self._target_hist = self._extract_hsv_hist(
                 self._last_frame, chosen.x1, chosen.y1, chosen.x2, chosen.y2
             )
             self._anchor_hist = self._target_hist.copy() if self._target_hist is not None else None
-            self._init_hybrid_tracker(self._last_frame, chosen, now=self._last_seen_ts)
+            self._hybrid_tracker = None
+            self._hybrid_init_attempted = False
+            self._cache_hybrid_reference(self._last_frame, chosen)
             return chosen
 
     def select_roi(
@@ -752,7 +786,9 @@ class VisionTracker:
                     src_frame, best_det.x1, best_det.y1, best_det.x2, best_det.y2
                 )
                 self._anchor_hist = self._target_hist.copy() if self._target_hist is not None else None
-                self._init_hybrid_tracker(src_frame, best_det, now=self._last_seen_ts)
+                self._hybrid_tracker = None
+                self._hybrid_init_attempted = False
+                self._cache_hybrid_reference(src_frame, best_det)
                 return best_det
 
             src_frame = frame if frame is not None else self._last_frame
@@ -786,6 +822,10 @@ class VisionTracker:
             self._vel_x = 0.0
             self._vel_y = 0.0
             self._last_seen_ts = time.monotonic()
+            self._last_visual_ts = None
+            self._kalman.init_state(self._smooth_cx, self._smooth_cy)
+            self._target_hist = self._extract_hsv_hist(src_frame, bx, by, bx + bw, by + bh)
+            self._anchor_hist = self._target_hist.copy() if self._target_hist is not None else None
             return Detection(
                 track_id=self._ROI_TRACK_ID,
                 cls_id=-1,
@@ -798,13 +838,11 @@ class VisionTracker:
             )
 
     def set_yaw_search_active(self, active: bool) -> None:
-        with self._lock:
-            self._yaw_search_active = bool(active)
+        self._yaw_search_active = bool(active)
 
     def set_ego_motion_px(self, px: float) -> None:
         """Feed yaw-induced horizontal pixel shift ONLY to Kalman search prediction."""
-        with self._lock:
-            self._ego_motion_px = float(px) if math.isfinite(float(px)) else 0.0
+        self._ego_motion_px = float(px) if math.isfinite(float(px)) else 0.0
 
     def _get_reid_max_sec_locked(self) -> float:
         base = float(self.config.target_lost_timeout_sec)
@@ -948,6 +986,11 @@ class VisionTracker:
         else:
             inf_frame = frame
 
+        # Preserve the established quality metrics at inference_max_width resolution.
+        # YOLO itself resizes the original directly to imgsz, avoiding 640 -> 320.
+        with self._lock:
+            self._quality_frame = inf_frame
+            self._quality_source = frame
         frame_luma, blur_score = self._compute_luma_blur(inf_frame)
         extreme_luma = (
             frame_luma > self.config.luma_glare_threshold
@@ -972,10 +1015,11 @@ class VisionTracker:
             box_w = max(40.0, self._last_box_w)
             box_h = max(40.0, self._smooth_height if self._smooth_height else self._last_box_w)
 
-        yolo_input = inf_frame
+        yolo_input = frame
+        scale_x = scale_y = 1.0  # Ultralytics returns boxes in its source frame coordinates.
         if has_locked and in_coast and extreme_luma:
-            # Apply local LAB L-channel CLAHE only to an inference copy; never mutate frame/_last_frame
-            yolo_input = inf_frame.copy()
+            # Apply local LAB L-channel CLAHE to a source-sized copy, never the original.
+            yolo_input = frame.copy()
             self._apply_local_clahe_roi(
                 yolo_input,
                 pred_cx / max(1e-6, scale_x),
@@ -1136,6 +1180,25 @@ class VisionTracker:
         except Exception:
             return 0.0
 
+    def _cache_hybrid_reference(self, frame: Optional[np.ndarray], det: Detection) -> None:
+        """Remember a clean scaled source and matching box, without starting CSRT."""
+        if not self._is_bgr_frame(frame):
+            self._hybrid_reference_frame = None
+            self._hybrid_reference_det = None
+            return
+        fh, fw = frame.shape[:2]
+        max_width = max(8, min(640, int(self.config.inference_max_width_px)))
+        width, height, sx, sy = compute_inference_scale(fw, fh, max_width)
+        if self._quality_source is frame and self._quality_frame is not None and self._quality_frame.shape[:2] == (height, width):
+            scaled = self._quality_frame
+        elif (width, height) != (fw, fh):
+            scaled = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+        else:
+            scaled = frame
+        self._hybrid_reference_frame = scaled.copy()
+        self._hybrid_reference_det = Detection(det.track_id, det.cls_id, det.label, det.conf,
+                                                det.x1 / sx, det.y1 / sy, det.x2 / sx, det.y2 / sy)
+
     def _init_hybrid_tracker(
         self, frame: Optional[np.ndarray], det: Detection, now: Optional[float] = None
     ) -> None:
@@ -1279,17 +1342,6 @@ class VisionTracker:
                             nearest_reject_reason = "DIR_MISMATCH"
                         continue
 
-            if self._smooth_area is not None and self._smooth_area > 0.0:
-                area_ratio = max(
-                    det.area / self._smooth_area,
-                    self._smooth_area / max(1.0, det.area),
-                )
-                if area_ratio > 2.4:
-                    if dist < max_dist and dist < nearest_reject_dist:
-                        nearest_reject_dist = dist
-                        nearest_reject_reason = "AREA_MISMATCH"
-                    continue
-
             corr = 0.0
             if self._target_hist is not None and self._last_frame is not None:
                 cand_hist = self._extract_hsv_hist(
@@ -1379,6 +1431,8 @@ class VisionTracker:
         self._locked_cls_id = target.cls_id
         self._last_seen_ts = current_ts
         self._visual_fallback_start_ts = None
+        self._last_visual_ts = None
+        self._last_coast_predict_ts = 0.0
         self._in_kalman_coast = False
 
         if (
@@ -1406,12 +1460,12 @@ class VisionTracker:
                         cv2.normalize(blended, blended, 0.0, 1.0, cv2.NORM_MINMAX)
                         self._target_hist = blended
 
-        if (
-            force_hybrid_init
-            or self._hybrid_tracker is None
-            or (current_ts - self._last_hybrid_init_ts) >= 1.5
-        ):
-            self._init_hybrid_tracker(self._last_frame, target, now=current_ts)
+        self._hybrid_tracker = None
+        self._hybrid_init_attempted = False
+        if (target.conf >= 0.55 and target.track_id != self._ROI_TRACK_ID
+                and self._current_blur_score >= self.config.blur_low_threshold
+                and 45.0 <= self._current_frame_luma <= 210.0):
+            self._cache_hybrid_reference(self._last_frame, target)
 
     def evaluate_detections(
         self,
@@ -1568,8 +1622,14 @@ class VisionTracker:
                         ego_motion_px=ego_px,
                     )
 
+            # Initialize once, only on the first missing YOLO frame.
+            if (not self._roi_mode and not self._hybrid_init_attempted
+                    and self._hybrid_tracker is None and self._hybrid_reference_det is not None):
+                self._hybrid_init_attempted = True
+                self._init_hybrid_tracker(self._hybrid_reference_frame, self._hybrid_reference_det, now=current_ts)
+
             # Hybrid visual appearance lock (75% core tracker + HSV check) when YOLO confidence drops
-            vis_limit = min(self._hybrid_max_sec, float(self.config.target_lost_timeout_sec))
+            vis_limit = float(self.config.target_lost_timeout_sec)
             if (
                 self._hybrid_tracker is not None
                 and self._is_bgr_frame(self._last_frame)
@@ -1580,7 +1640,15 @@ class VisionTracker:
                 vis_elapsed = max(0.0, current_ts - self._visual_fallback_start_ts)
                 if vis_elapsed < vis_limit:
                     try:
-                        ok_vis, bbox_vis = self._hybrid_tracker.update(self._last_frame)
+                        visual_frame = self._last_frame
+                        ref = self._hybrid_reference_frame
+                        if ref is not None and visual_frame.shape[:2] != ref.shape[:2]:
+                            visual_frame = cv2.resize(visual_frame, (ref.shape[1], ref.shape[0]), interpolation=cv2.INTER_LINEAR)
+                        ok_vis, bbox_vis = self._hybrid_tracker.update(visual_frame)
+                        if ok_vis and ref is not None:
+                            sx = self._last_frame.shape[1] / float(ref.shape[1])
+                            sy = self._last_frame.shape[0] / float(ref.shape[0])
+                            bbox_vis = (bbox_vis[0] * sx, bbox_vis[1] * sy, bbox_vis[2] * sx, bbox_vis[3] * sy)
                     except Exception:
                         ok_vis, bbox_vis = (False, (0, 0, 0, 0))
                     if ok_vis:
@@ -1630,8 +1698,15 @@ class VisionTracker:
                                     x2=vx2,
                                     y2=vy2,
                                 )
-                                self._kalman.update(vis_det.cx, vis_det.cy)
-                                self._last_coast_predict_ts = 0.0
+                                self._kalman.correct(vis_det.cx, vis_det.cy)
+                                visual_prev_ts = self._last_visual_ts if self._last_visual_ts is not None else self._last_seen_ts
+                                visual_dt = current_ts - visual_prev_ts if visual_prev_ts is not None else 0.0
+                                if 0.005 <= visual_dt <= 1.0 and self._smooth_cx is not None and self._smooth_cy is not None:
+                                    vx = max(-1200.0, min(1200.0, (vis_det.cx - self._smooth_cx) / visual_dt))
+                                    vy = max(-1200.0, min(1200.0, (vis_det.cy - self._smooth_cy) / visual_dt))
+                                    self._vel_x = 0.35 * vx + 0.65 * self._vel_x
+                                    self._vel_y = 0.35 * vy + 0.65 * self._vel_y
+                                self._last_visual_ts = current_ts
                                 self._smooth_cx = vis_det.cx
                                 self._smooth_cy = vis_det.cy
                                 self._smooth_area = vis_det.area

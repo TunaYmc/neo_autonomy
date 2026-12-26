@@ -1,14 +1,11 @@
 {
-  "schema_version": 1,
-  "left_joystick": {
-    "cx_ratio": 0.25,
-    "cy_ratio": 0.72,
-    "radius_ratio": 0.14
-  },
-  "right_joystick": {
-    "cx_ratio": 0.75,
-    "cy_ratio": 0.72,
-    "radius_ratio": 0.14
-  },
-  "notes": "Örnek kalibrasyon profili. Kendi telefon çözünürlüğünüz için web arayüzünden otomatik veya manuel kalibrasyon yapın."
+  "left_center_ratio": [0.25, 0.72],
+  "right_center_ratio": [0.75, 0.72],
+  "left_radius_ratio": 0.14,
+  "right_radius_ratio": 0.14,
+  "left_radius": 100,
+  "right_radius": 100,
+  "flight_profile": "BALANCED",
+  "follow_distance_pct": 0,
+  "max_speed_pct": 50
 }

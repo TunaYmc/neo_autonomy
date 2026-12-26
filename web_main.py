@@ -25,7 +25,7 @@ from config import AppConfig
 from engine.flight_engine import FlightEngine
 from engine.frame_source import AutoFallbackFrameSource, DirectStreamSource, WindowCaptureSource
 from engine.process_lock import acquire_process_lock, release_process_lock
-from server.app import create_app
+from server.app import MAX_WS_MSG_BYTES, create_app
 from server.security import generate_session_token
 
 _ACTIVE_ENGINE: Optional[FlightEngine] = None
@@ -221,7 +221,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         win_src = WindowCaptureSource(engine.scrcpy, engine.capture_worker)
         engine.frame_source = AutoFallbackFrameSource(direct_src, win_src)
-        engine.capture_worker.start()
         engine.inference_worker.start()
         engine.health_worker.start()
         engine.dualsense.start()
@@ -247,7 +246,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         on_server_shutdown_requested=_request_engine_shutdown,
     )
     uv_config = uvicorn.Config(
-        app, host="127.0.0.1", port=port, log_level="warning", access_log=False, ws_max_size=16384
+        app, host="127.0.0.1", port=port, log_level="warning", access_log=False, ws_max_size=MAX_WS_MSG_BYTES
     )
     server = uvicorn.Server(uv_config)
     srv_thread = threading.Thread(

@@ -40,7 +40,7 @@ class AppConfig:
     kd_pitch: float = 48.0
     kp_yaw: float = 1.20
     kd_yaw: float = 0.28
-    deadzone_x_px: float = 18.0
+    deadzone_x_px: float = 6.0
     deadzone_area_ratio: float = 0.15
     backward_pitch_gain_scale: float = 0.65
     expo_factor: float = 0.55
@@ -70,8 +70,8 @@ class AppConfig:
     orbit_max_speed_pct: float = 0.60
     circle_ramp_up_sec: float = 2.0
     circle_ramp_down_sec: float = 0.8
-    circle_feedforward_yaw_gain: float = 0.65
-    min_effective_stick: float = 0.0
+    circle_feedforward_yaw_gain: float = 0.22
+    min_effective_stick: float = 0.15
 
     # --- Beginner Safe Mode ---
     safe_mode_enabled_default: bool = True

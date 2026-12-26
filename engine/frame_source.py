@@ -165,8 +165,6 @@ class DirectStreamSource:
         self._last_fresh_frame_ts: float = 0.0
         self._last_frame_is_stale: bool = False
         self._dropped_frames: int = 0
-        self._last_sig: Optional[np.ndarray] = None
-        self._last_sig_ts: float = 0.0
         self._first_frame_event = threading.Event()
         self.last_error: str = ""
 
@@ -180,7 +178,7 @@ class DirectStreamSource:
 
     @property
     def last_frame_is_stale(self) -> bool:
-        if self._last_fresh_frame_ts > 0.0 and (time.monotonic() - self._last_fresh_frame_ts) > 0.5:
+        if self._last_fresh_frame_ts > 0.0 and (time.monotonic() - self._last_fresh_frame_ts) >= 1.5:
             return True
         return self._last_frame_is_stale
 
@@ -389,13 +387,6 @@ class DirectStreamSource:
         # A newly decoded H.264 frame means the live stream is active even on a static scene.
         self._last_frame_is_stale = False
         self._last_fresh_frame_ts = now
-        if (now - self._last_sig_ts) >= 0.1 and cv2 is not None:
-            self._last_sig_ts = now
-            small = cv2.cvtColor(
-                cv2.resize(bgr, (64, 36), interpolation=cv2.INTER_AREA),
-                cv2.COLOR_BGR2GRAY,
-            )
-            self._last_sig = small
         with self._lock:
             self._latest_frame = bgr
             self._latest_frame_ts = now

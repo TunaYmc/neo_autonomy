@@ -105,6 +105,7 @@ def build_state_snapshot(
     rth_selection_reason: str = "",
     rth_pilot_confirmed: bool = False,
     simulation_interlock: bool = False,
+    cmd_jerk: float = 0.0,
 ) -> Dict[str, Any]:
     """Build a JSON-serializable state snapshot dict."""
     detections: List[Dict[str, Any]] = []
@@ -132,8 +133,8 @@ def build_state_snapshot(
         "left_xy": list(adb_left_xy) if adb_left_xy is not None else None,
         "err_x": round(float(pd_out.err_x), 4) if pd_out is not None else 0.0,
         "norm_area_err": round(float(pd_out.norm_area_err), 4) if pd_out is not None else 0.0,
-        "cmd_jerk": round(float(getattr(pd_out, "cmd_jerk", 0.0)), 4) if pd_out is not None else 0.0,
-        "saturated_axes": list(pd_out.saturated_axes) if pd_out is not None else [],
+        "cmd_jerk": round(float(cmd_jerk), 4),
+        "saturated_axes": [axis for axis in pd_out.saturated_axes.split("|") if axis] if pd_out is not None else [],
     }
 
     return {

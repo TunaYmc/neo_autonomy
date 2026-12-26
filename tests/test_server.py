@@ -347,6 +347,7 @@ class TestWebServer(unittest.TestCase):
                 mock_srv.return_value.run.return_value = None
                 rc1 = web_main.main(["--source", "window", "--no-browser"])
                 self.assertEqual(rc1, 0)
+                self.assertEqual(mock_srv.call_args.args[0].ws_max_size, 65536)
                 mock_launch.assert_not_called()
 
                 rc2 = web_main.main(["--source", "window"])
@@ -658,3 +659,207 @@ class TestWebServer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestPreviewNotifications(unittest.TestCase):
+    def test_waiters_wake_on_frame_cancel_and_shutdown(self) -> None:
+        from server.video import PreviewEncoder
+        async def check():
+            preview = PreviewEncoder(lambda: (None, 0, 0))
+            wait1 = asyncio.create_task(preview.wait_for_jpeg(0))
+            wait2 = asyncio.create_task(preview.wait_for_jpeg(0))
+            cancelled = asyncio.create_task(preview.wait_for_jpeg(0))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled
+            with preview._lock:
+                preview._latest_jpeg = b"jpeg"
+                preview._latest_seq = 1
+            preview._notify_waiters()
+            self.assertEqual(await asyncio.wait_for(wait1, 1), (b"jpeg", 1))
+            self.assertEqual(await asyncio.wait_for(wait2, 1), (b"jpeg", 1))
+            pending = asyncio.create_task(preview.wait_for_jpeg(1))
+            await asyncio.sleep(0)
+            preview.stop()
+            await asyncio.wait_for(pending, 1)
+            self.assertEqual(len(preview._waiters), 0)
+        asyncio.run(check())
+
+    def test_encoder_publishes_jpeg_to_waiter(self) -> None:
+        import numpy as np
+        from server.video import PreviewEncoder
+        async def check():
+            frame = np.full((180, 320, 3), 128, dtype=np.uint8)
+            preview = PreviewEncoder(lambda: (frame, 1, time.monotonic()), target_fps=30)
+            preview.add_client()
+            preview.start()
+            try:
+                jpeg, seq = await asyncio.wait_for(preview.wait_for_jpeg(0), 2)
+                self.assertTrue(jpeg.startswith(b"\xff\xd8"))
+                self.assertGreater(seq, 0)
+            finally:
+                preview.remove_client()
+                preview.stop()
+        asyncio.run(check())
+
+class TestPhase4UploadAndLock(unittest.TestCase):
+    def test_async_upload_streams_bounds_and_cleans_on_cancel(self) -> None:
+        from unittest.mock import patch
+        from server.uploads import save_async_streamed_upload
+        async def check(root):
+            async def chunks():
+                yield b"1234"
+                files = list(root.glob(".upload_*.png"))
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files[0].stat().st_size, 4)
+                yield b"5678"
+            with patch("server.uploads.MAX_UPLOAD_BYTES", 8), patch("server.uploads.validate_media_file", return_value=True):
+                ok, name, reason = await save_async_streamed_upload(root, "test.png", chunks())
+                self.assertTrue(ok, reason)
+                self.assertEqual((root / name).read_bytes(), b"12345678")
+            async def too_big():
+                yield b"1234"
+                yield b"56789"
+            with patch("server.uploads.MAX_UPLOAD_BYTES", 8):
+                ok, _, reason = await save_async_streamed_upload(root, "test.png", too_big())
+                self.assertFalse(ok)
+                self.assertEqual(reason, "file_too_large")
+            async def cancelled():
+                yield b"1234"
+                raise asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await save_async_streamed_upload(root, "test.png", cancelled())
+            self.assertEqual(list(root.glob(".upload_*")), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(check(Path(tmp)))
+
+    def test_concurrent_process_lock_reclaims_stale_only_once(self) -> None:
+        import concurrent.futures
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".neo_autonomy.lock").write_text("99999999")
+            barrier = threading.Barrier(8)
+            def acquire():
+                barrier.wait()
+                try:
+                    return acquire_process_lock(root)
+                except RuntimeError:
+                    return None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(lambda _: acquire(), range(8)))
+            winners = [p for p in results if p is not None]
+            self.assertEqual(len(winners), 1)
+            release_process_lock(winners[0])
+            self.assertFalse((root / ".neo_autonomy.lock").exists())
+
+    def test_windows_pid_exit_code(self) -> None:
+        import ctypes
+        from unittest.mock import patch
+        from engine import process_lock
+        class Kernel:
+            code = 259
+            def OpenProcess(self, *args): return 123
+            def GetExitCodeProcess(self, handle, out):
+                ctypes.cast(out, ctypes.POINTER(ctypes.c_ulong)).contents.value = self.code
+                return 1
+            def CloseHandle(self, handle): return 1
+        kernel = Kernel()
+        with patch.object(process_lock.sys, "platform", "win32"), patch.object(ctypes, "windll", types.SimpleNamespace(kernel32=kernel), create=True):
+            self.assertTrue(process_lock._is_pid_alive(100))
+            kernel.code = 0
+            self.assertFalse(process_lock._is_pid_alive(100))
+            kernel.OpenProcess = lambda *args: 0
+            kernel.GetLastError = lambda: 5
+            self.assertTrue(process_lock._is_pid_alive(100))
+            kernel.GetLastError = lambda: 87
+            self.assertFalse(process_lock._is_pid_alive(100))
+
+    def test_server_logs_upload_rtt_and_diagnostics(self) -> None:
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from config import AppConfig
+        from core.blackbox import BlackBoxRecorder
+        from server.app import create_app
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine = _StubEngine()
+            engine.blackbox = BlackBoxRecorder(AppConfig(blackbox_logs_dir="recordings"), base_dir=root)
+            session = engine.blackbox.logs_root / "flight_test"
+            session.mkdir(parents=True)
+            (session / "flight_report.md").write_text("report")
+            port, token = 46781, generate_session_token()
+            app = create_app(engine, port=port, session_token=token, upload_dir=root / "uploads")
+            with TestClient(app, base_url=f"http://127.0.0.1:{port}") as client:
+                client.cookies.set(SESSION_COOKIE_NAME, token)
+                logs = client.get("/api/logs")
+                self.assertEqual(logs.status_code, 200)
+                self.assertEqual(logs.json()["sessions"][0]["id"], "flight_test")
+                self.assertEqual(client.get("/api/logs/flight_test/report").json()["markdown"], "report")
+                with patch("server.uploads.MAX_UPLOAD_BYTES", 8):
+                    result = client.post("/api/demo/upload?filename=test.png", content=b"123456789")
+                    self.assertEqual(result.status_code, 413)
+                    result = client.post("/api/demo/upload?filename=test.png", content=b"invalid")
+                    self.assertEqual(result.status_code, 400)
+                self.assertEqual(list((root / "uploads").iterdir()), [])
+                with client.websocket_connect(f"ws://127.0.0.1:{port}/ws", headers={"origin": f"http://127.0.0.1:{port}"}) as ws:
+                    ws.send_json({"t": "ping", "n": 42, "rtt_ms": 123.5})
+                    for _ in range(10):
+                        if ws.receive_json().get("t") == "pong":
+                            break
+                    else:
+                        self.fail("pong was not received")
+                    self.assertEqual(client.get("/api/diag").json()["ws"]["rtt_ms"], 123.5)
+                    ws.send_json({"t": "ping", "n": 43, "rtt_ms": 10 ** 400})
+                    for _ in range(10):
+                        if ws.receive_json().get("t") == "pong":
+                            break
+                    else:
+                        self.fail("pong after invalid RTT was not received")
+                    self.assertEqual(client.get("/api/diag").json()["ws"]["rtt_ms"], 123.5)
+                    engine._ev_listeners[0]("critical", {"title": "test alarm"})
+                    for _ in range(10):
+                        if ws.receive_json().get("kind") == "critical":
+                            break
+                    else:
+                        self.fail("engine event was not received")
+                    entries = client.get("/api/diag/logs").json()["entries"]
+                    self.assertTrue(any(e["kind"] == "ws_connected" for e in entries))
+                    self.assertTrue(any(e["kind"] == "engine_event" and e["title"] == "test alarm" for e in entries))
+                entries = client.get("/api/diag/logs").json()["entries"]
+                self.assertTrue(any(e["kind"] == "ws_disconnected" for e in entries))
+
+    def test_stale_lock_reclamation_is_exclusive_across_processes(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".neo_autonomy.lock").write_text("99999999")
+            script = '''
+import os, sys, time
+from pathlib import Path
+from engine.process_lock import acquire_process_lock, release_process_lock
+root = Path(sys.argv[1])
+(root / ("ready_" + str(os.getpid()))).touch()
+while not (root / "go").exists(): time.sleep(.005)
+try:
+    path = acquire_process_lock(root)
+except RuntimeError:
+    print("rejected", flush=True)
+else:
+    print("acquired", flush=True)
+    time.sleep(1.0)
+    release_process_lock(path)
+'''
+            procs = [subprocess.Popen([sys.executable, "-c", script, str(root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(5)]
+            deadline = time.monotonic() + 10
+            while len(list(root.glob("ready_*"))) < 5 and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(len(list(root.glob("ready_*"))), 5)
+            (root / "go").touch()
+            outputs = []
+            for proc in procs:
+                out, err = proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 0, err)
+                outputs.append(out)
+            self.assertEqual(sum("acquired" in out for out in outputs), 1)
+            self.assertEqual(sum("rejected" in out for out in outputs), 4)
+            self.assertFalse((root / ".neo_autonomy.lock").exists())

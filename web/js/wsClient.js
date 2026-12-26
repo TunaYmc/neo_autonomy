@@ -15,6 +15,7 @@ export class GcsWsClient {
     this.cmdSeq = (Date.now() % 100000000) * 1000 + Math.floor(Math.random() * 900) + 1;
     this.pingSeq = 1;
     this.pingSentAt = new Map();
+    this.lastRttMs = null;
     this.pendingAcks = new Map();
     this.retryMs = 250;
   }
@@ -73,8 +74,9 @@ export class GcsWsClient {
           const sent = this.pingSentAt.get(msg.n);
           if (sent !== undefined) {
             this.pingSentAt.delete(msg.n);
+            this.lastRttMs = Math.max(0, performance.now() - sent);
             if (this.handlers.onRtt) {
-              this.handlers.onRtt(Math.max(0, performance.now() - sent));
+              this.handlers.onRtt(this.lastRttMs);
             }
           }
           return;
@@ -103,6 +105,7 @@ export class GcsWsClient {
         if (this.ws !== ws) return;
         clearInterval(this.pingTimer);
         this.pingSentAt.clear();
+        this.lastRttMs = null;
         for (const cb of this.pendingAcks.values()) {
           cb({ ok: false, reason: "disconnected", d: {} });
         }
@@ -134,7 +137,9 @@ export class GcsWsClient {
         const oldest = this.pingSentAt.keys().next().value;
         this.pingSentAt.delete(oldest);
       }
-      this.ws.send(JSON.stringify({ t: "ping", n }));
+      const ping = { t: "ping", n };
+      if (Number.isFinite(this.lastRttMs)) ping.rtt_ms = this.lastRttMs;
+      this.ws.send(JSON.stringify(ping));
     }
   }
 
@@ -159,6 +164,8 @@ export class GcsWsClient {
     clearInterval(this.pingTimer);
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.lastRttMs = null;
+    this.pingSentAt.clear();
     if (this.ws) {
       const oldWs = this.ws;
       this.ws = null;

@@ -122,8 +122,51 @@ const sceneEstimateBadge = document.getElementById('scene-estimate-badge');
 const sceneClickHint = document.getElementById('scene-click-hint');
 const sceneViewPanel = document.getElementById('scene-view-panel');
 
+const DEFAULT_SHORTCUTS = Object.freeze({
+  toggle_tracking: 'Space',
+  emergency_stop: 'Escape',
+  blackbox_bookmark: 'G',
+  rth_toggle: 'R',
+});
+
+function normalizeShortcut(key) {
+  if (key === ' ') return ' ';
+  const normalized = typeof key === 'string' ? key.trim().toLowerCase() : '';
+  if (normalized === 'space' || normalized === 'spacebar') return ' ';
+  if (normalized === 'esc') return 'escape';
+  return normalized;
+}
+
+function matchesShortcut(key, configured) {
+  const normalized = normalizeShortcut(configured);
+  return normalized !== '' && normalizeShortcut(key) === normalized;
+}
+
+function getConfiguredShortcuts(keys) {
+  const source = keys && typeof keys === 'object' ? keys : {};
+  return Object.fromEntries(Object.entries(DEFAULT_SHORTCUTS).map(([name, fallback]) => {
+    const value = source[name];
+    return [name, normalizeShortcut(value) ? value : fallback];
+  }));
+}
+
+function normalizeLiveStick(xy, center, radius, sx, sy) {
+  const valid = Array.isArray(xy) && Array.isArray(center) &&
+    [xy[0], xy[1], center[0], center[1]].every(Number.isFinite);
+  const rawX = valid ? xy[0] - center[0] : 0;
+  const rawY = valid ? xy[1] - center[1] : 0;
+  const r = Number.isFinite(radius) && radius > 0 ? radius : 120;
+  return {
+    x: clamp(rawX / r, -1, 1),
+    y: clamp(-rawY / r, -1, 1),
+    dx: Math.round(rawX * sx),
+    dy: Math.round(rawY * sy),
+  };
+}
+
 const state = {
   operatingMode: 'live_ws', // 'live_ws' | 'simulator'
+  shortcuts: { ...DEFAULT_SHORTCUTS },
   viewMode: scenePrefs.viewMode || 'live',
   wsStatus: 'disconnected', // 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
   inspectorOpen: true,
@@ -376,6 +419,9 @@ const wsClient = new GcsWsClient({
   },
   onTelemetry(snap) {
     if (!snap || typeof snap !== 'object') return;
+    if (snap.keys && typeof snap.keys === 'object') {
+      state.shortcuts = getConfiguredShortcuts(snap.keys);
+    }
     state.phoneConnected = typeof snap.status?.phone_ok === 'boolean' ? snap.status.phone_ok : null;
     const gamepad = snap.dualsense;
     state.simGamepad = gamepad?.connected && [gamepad.lx, gamepad.ly, gamepad.rx, gamepad.ry].every(Number.isFinite) ? gamepad : null;
@@ -545,35 +591,8 @@ const wsClient = new GcsWsClient({
     const rightXy = Array.isArray(pd.right_xy) ? pd.right_xy : adb.right_xy;
     const lCenter = snap.joystick?.left?.center;
     const rCenter = snap.joystick?.right?.center;
-    const ldx =
-      Array.isArray(leftXy) && Array.isArray(lCenter)
-        ? Math.round((leftXy[0] - lCenter[0]) * sx)
-        : 0;
-    const ldy =
-      Array.isArray(leftXy) && Array.isArray(lCenter)
-        ? Math.round((leftXy[1] - lCenter[1]) * sy)
-        : 0;
-    const rdx =
-      Array.isArray(rightXy) && Array.isArray(rCenter)
-        ? Math.round((rightXy[0] - rCenter[0]) * sx)
-        : 0;
-    const rdy =
-      Array.isArray(rightXy) && Array.isArray(rCenter)
-        ? Math.round((rightXy[1] - rCenter[1]) * sy)
-        : 0;
-
-    state.liveLeftStick = {
-      x: clamp(ldx / Math.max(1, state.calibration.left.radius), -1, 1),
-      y: clamp(-ldy / Math.max(1, state.calibration.left.radius), -1, 1),
-      dx: ldx,
-      dy: ldy,
-    };
-    state.liveRightStick = {
-      x: clamp(rdx / Math.max(1, state.calibration.right.radius), -1, 1),
-      y: clamp(-rdy / Math.max(1, state.calibration.right.radius), -1, 1),
-      dx: rdx,
-      dy: rdy,
-    };
+    state.liveLeftStick = normalizeLiveStick(leftXy, lCenter, snap.joystick?.left?.radius_px, sx, sy);
+    state.liveRightStick = normalizeLiveStick(rightXy, rCenter, snap.joystick?.right?.radius_px, sx, sy);
 
     if (state.operatingMode === 'live_ws' && (state.isTracking || state.blackboxManualRecording || state.liveRth?.active)) {
       blackbox.push({
@@ -803,7 +822,7 @@ function setFlightModeUi(mode, emitCommand = true) {
 function setProfileUi(profileName, emitCommand = true) {
   state.profile = profileName;
   const preset = PROFILE_PRESETS[profileName] || PROFILE_PRESETS.Dengeli;
-  if (emitCommand || state.operatingMode === 'simulator') {
+  if (state.operatingMode === 'simulator') {
     state.maxSpeedPct = preset.maxSpeedPct;
     maxSpeedSlider.value = String(preset.maxSpeedPct);
     valMaxSpeed.textContent = `%${preset.maxSpeedPct}`;
@@ -942,6 +961,7 @@ function handleBookmark() {
 
 async function handleResetAll() {
   if (state.operatingMode === 'live_ws') {
+    if (!window.confirm('Sistemi kapatmak istiyor musunuz?')) return;
     try {
       await fetch('/api/shutdown', { method: 'POST' });
     } catch {}
@@ -1828,8 +1848,8 @@ function closeModal(modalEl) {
 window.addEventListener('keydown', (e) => {
   const activeModal = getActiveModal();
 
-  // Safety-first: Escape ALWAYS triggers Emergency Stop / HOVER even from modals or focused inputs
-  if (e.key === 'Escape') {
+  // Emergency stop is available even in modals and focused inputs; Escape remains a safety fallback.
+  if (matchesShortcut(e.key, state.shortcuts.emergency_stop) || matchesShortcut(e.key, 'Escape')) {
     e.preventDefault();
     if (activeModal) {
       closeModal(activeModal);
@@ -1867,23 +1887,13 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if ((e.key === 'v' || e.key === 'V') && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
-    if (!sceneViewDisabled) {
-      e.preventDefault();
-      const order = ['live', 'hybrid', 'scene'];
-      const next = order[(order.indexOf(state.viewMode) + 1) % order.length];
-      setViewMode(next);
-    }
-    return;
-  }
-
-  if ((e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.altKey && !e.metaKey) {
+  if (matchesShortcut(e.key, state.shortcuts.blackbox_bookmark) && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     handleBookmark();
     return;
   }
 
-  if ((e.key === 'r' || e.key === 'R') && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+  if (matchesShortcut(e.key, state.shortcuts.rth_toggle) && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault();
     if (state.operatingMode === 'simulator') {
       toggleSimRth();
@@ -1893,12 +1903,22 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (e.key === ' ' && !e.repeat) {
+  if (matchesShortcut(e.key, state.shortcuts.toggle_tracking) && !e.repeat) {
     e.preventDefault();
     if (state.operatingMode === 'live_ws') {
       triggerLiveToggleTracking();
     } else {
       toggleSimulatorTracking();
+    }
+    return;
+  }
+
+  if ((e.key === 'v' || e.key === 'V') && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (!sceneViewDisabled) {
+      e.preventDefault();
+      const order = ['live', 'hybrid', 'scene'];
+      const next = order[(order.indexOf(state.viewMode) + 1) % order.length];
+      setViewMode(next);
     }
     return;
   }

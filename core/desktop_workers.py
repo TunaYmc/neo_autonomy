@@ -274,7 +274,7 @@ class HealthPollWorker:
                 fw = self._frame_w
                 fh = self._frame_h
 
-            dev_state = self._adb.get_device_state()
+            dev_state = self._adb.get_device_state(self._config.adb_device_serial)
             phone_ok = dev_state == "device"
             if dev_state != self._last_logged_dev_state:
                 self._last_logged_dev_state = dev_state
@@ -298,6 +298,8 @@ class HealthPollWorker:
                 self._adb.query_screen_rotation()
                 self._adb_probed = True
             elif phone_ok:
+                if self._adb.touch_device is None and not self._adb.supports_dual_touch:
+                    self._adb.start_scrcpy_control_bridge()
                 self._rot_poll_counter += 1
                 if self._rot_poll_counter >= 2:
                     self._rot_poll_counter = 0

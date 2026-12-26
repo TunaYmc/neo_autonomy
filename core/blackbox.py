@@ -208,6 +208,8 @@ class BlackBoxRecorder:
         max_q = max(1, int(getattr(self.config, "blackbox_max_queue_size", 180)))
         self._queue: queue.Queue = queue.Queue(maxsize=max_q)
         self._dropped_blackbox_samples: int = 0
+        # Bound retained full-resolution references even if JPEG encoding falls behind.
+        self._frame_slots = threading.BoundedSemaphore(2)
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._active = False
@@ -274,13 +276,17 @@ class BlackBoxRecorder:
     def session_dir(self) -> Optional[Path]:
         return self._session_dir
 
+    @property
+    def logs_root(self) -> Path:
+        return self._base_dir / self.config.blackbox_logs_dir
+
     def start_session(self, session_meta: Optional[Dict[str, Any]] = None) -> Optional[Path]:
         """Start a new forensic recording session and spawn the background writer."""
         if not self.config.blackbox_enabled or self._active:
             return self._session_dir
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        logs_root = self._base_dir / self.config.blackbox_logs_dir
+        logs_root = self.logs_root
         session_dir = logs_root / f"flight_{stamp}"
         # Avoid collision if two sessions start within the same second
         suffix = 1
@@ -365,13 +371,17 @@ class BlackBoxRecorder:
             self._queue.put_nowait(item)
         except queue.Full:
             try:
-                self._queue.get_nowait()
+                dropped = self._queue.get_nowait()
+                if dropped[0] == "sample" and dropped[2] is not None:
+                    self._frame_slots.release()
                 self._dropped_blackbox_samples += 1
             except queue.Empty:
                 pass
             try:
                 self._queue.put_nowait(item)
             except queue.Full:
+                if item[0] == "sample" and item[2] is not None:
+                    self._frame_slots.release()
                 self._dropped_blackbox_samples += 1
 
     def submit_sample(
@@ -380,6 +390,8 @@ class BlackBoxRecorder:
         """Non-blocking bounded enqueue from the flight loop (drops oldest when full)."""
         if not self._active:
             return
+        if small_frame is not None and not self._frame_slots.acquire(blocking=False):
+            small_frame = None
         self._enqueue_bounded(("sample", sample, small_frame))
 
     def trigger_incident(self, event_type: str, reason: str = "") -> None:
@@ -431,7 +443,11 @@ class BlackBoxRecorder:
                 processed = True
                 kind = item[0]
                 if kind == "sample":
-                    self._process_sample(item[1], item[2])
+                    try:
+                        self._process_sample(item[1], item[2])
+                    finally:
+                        if item[2] is not None:
+                            self._frame_slots.release()
                 elif kind == "incident":
                     self._schedule_incident(item[1], item[2], item[3])
 
@@ -485,6 +501,12 @@ class BlackBoxRecorder:
         sample.thermal_state = self._poll_thermal_1hz(now_mono)
 
         jpeg_bytes: Optional[bytes] = None
+        if small_frame is not None and getattr(small_frame, "size", 1) > 0:
+            try:
+                small_frame = cv2.resize(small_frame, (self.config.blackbox_frame_width,
+                                          self.config.blackbox_frame_height), interpolation=cv2.INTER_AREA)
+            except Exception:
+                small_frame = None
         if small_frame is not None and getattr(small_frame, "size", 1) > 0:
             if sample.frame_luma == 0.0 and sample.blur_score == 0.0:
                 luma, blur = self._compute_image_quality(small_frame)
@@ -719,7 +741,7 @@ class BlackBoxRecorder:
             sign = 1 if value > 0 else -1
             if not history or history[-1][1] != sign:
                 history.append((now_mono, sign))
-        while history and (now_mono - history[0][0]) > 3.0:
+        while history and (now_mono - history[0][0]) > 1.5:
             history.popleft()
         # 4 alternating entries = 3 sign reversals
         return len(history) >= 4

@@ -120,8 +120,9 @@ class TestPDController(unittest.TestCase):
         self.assertLessEqual(abs(out.pitch_offset), max_step + 1e-6)
 
     def test_extended_15_percent_area_deadzone(self) -> None:
+        self.pd.set_min_effective_stick(0.0)  # Explicitly test the configured 15% area band.
         out = self.pd.compute(
-            target_cx=645.0,  # 5px < deadzone_x_px (18px)
+            target_cx=645.0,  # 5px < deadzone_x_px (6px)
             current_area=11000.0,  # 10% < deadzone_area_ratio (15%)
             target_area=10000.0,
             frame_width=1280,
@@ -154,7 +155,7 @@ class TestPDController(unittest.TestCase):
         )
         self.assertLess(abs(early.roll_offset), 2.0)
 
-        # Advance 2.5s -> ramp reaches 1.0, feedforward yaw = -0.65 * 42 = -27.3
+        # Advance 2.5s -> ramp reaches 1.0 and the configured feedforward applies.
         final = early
         for _ in range(50):
             final = self.pd.compute(
@@ -169,7 +170,7 @@ class TestPDController(unittest.TestCase):
                 left_joy_cy=400.0,
             )
         self.assertAlmostEqual(final.roll_offset, 42.0, places=2)
-        self.assertAlmostEqual(final.yaw_offset, -0.65 * 42.0, places=2)
+        self.assertAlmostEqual(final.yaw_offset, -self.cfg.circle_feedforward_yaw_gain * 42.0, places=2)
         assert final.left_touch_x is not None
         self.assertLess(final.left_touch_x, 240)
 
@@ -209,13 +210,18 @@ class TestPDController(unittest.TestCase):
         self.assertGreater(out.roll_offset, 0.0)
         self.assertGreater(out.yaw_offset, 0.0)
         assert out.left_touch_x is not None and out.left_touch_y is not None
+        # A FOLLOW output can initially be inside the stick noise band.
+        for _ in range(10):
+            out = self.pd.compute(target_cx=740.0, current_area=10000.0, target_area=10000.0,
+                                  frame_width=1280, joy_cx=1000.0, joy_cy=400.0, dt=0.05,
+                                  left_joy_cx=240.0, left_joy_cy=400.0, user_ly=-0.50)
         self.assertGreater(out.left_touch_x, 240)
-        self.assertEqual(out.left_touch_y, 330)  # 400 + (-0.50 * 140) = 330
+        self.assertLess(out.left_touch_y, 330)  # Effective stick compensation is applied.
 
     def test_soft_deadzone_height_weighted_distance_and_yaw_pitch_decoupling(self) -> None:
-        # 1. Soft deadzone: crossing 18px by 1px gives err_x = 1.0 (not 19.0)
+        # 1. Soft deadzone: crossing 6px by 1px gives err_x = 1.0.
         out_edge = self.pd.compute(
-            target_cx=640.0 + 19.0,
+            target_cx=640.0 + 7.0,
             current_area=10000.0,
             target_area=10000.0,
             frame_width=1280,
@@ -226,6 +232,7 @@ class TestPDController(unittest.TestCase):
         self.assertAlmostEqual(out_edge.err_x, 1.0 / 640.0)
 
         # 2. Height-weighted distance suppresses width-only perspective distortion
+        self.pd.set_min_effective_stick(0.0)  # Exercise the full configured distance band.
         self.pd.reset()
         out_width_only = self.pd.compute(
             target_cx=640.0,
@@ -740,14 +747,16 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         self.assertTrue(
             adb.send_dual_touch((310.0, 410.0), (910.0, 410.0), 1280, 576, autonomous=False)
         )
-        self.assertEqual(len(sent_sock), 2)
+        self.assertEqual(len(sent_sock), 3)
+        self.assertEqual(sent_sock[1][1], 1)  # Scrcpy single-pointer UP precedes dual DOWN.
+        self.assertEqual(sent_sock[2][1], 0)
         self.assertTrue(adb.is_estop_latched)
 
         # (c) Clearing latch (only at intentional tracking start) re-enables autonomous sends
         adb.clear_estop_latch()
         self.assertFalse(adb.is_estop_latched)
         self.assertTrue(adb.send_dual_touch((300.0, 400.0), (900.0, 400.0), 1280, 576))
-        self.assertEqual(len(sent_sock), 3)
+        self.assertEqual(len(sent_sock), 4)
         adb._scrcpy_ctrl_sock = None
 
     def test_device_serial_propagates_to_health_guard_and_scrcpy_manager(self) -> None:
@@ -1214,7 +1223,7 @@ class TestBlackBoxRecorder(unittest.TestCase):
             session_dir = bb.start_session({"profile": "DYNAMIC"})
             assert session_dir is not None
 
-            frame = types.SimpleNamespace(size=1, tobytes=lambda: b"FAKEJPG")
+            frame = np.full((270, 480, 3), 120, dtype=np.uint8)
             base_ts = 1700000000000
             for i in range(4):
                 bb.submit_sample(
@@ -1589,14 +1598,16 @@ class TestPhase1SafetyAndReliability(unittest.TestCase):
         self.assertTrue(
             adb.send_dual_touch((310.0, 410.0), (910.0, 410.0), 1280, 576, autonomous=False)
         )
-        self.assertEqual(len(sent_sock), 2)
+        self.assertEqual(len(sent_sock), 3)
+        self.assertEqual(sent_sock[1][1], 1)  # Scrcpy single-pointer UP precedes dual DOWN.
+        self.assertEqual(sent_sock[2][1], 0)
         self.assertTrue(adb.is_estop_latched)
 
         # (c) Clearing latch (only at intentional tracking start) re-enables autonomous sends
         adb.clear_estop_latch()
         self.assertFalse(adb.is_estop_latched)
         self.assertTrue(adb.send_dual_touch((300.0, 400.0), (900.0, 400.0), 1280, 576))
-        self.assertEqual(len(sent_sock), 3)
+        self.assertEqual(len(sent_sock), 4)
         adb._scrcpy_ctrl_sock = None
 
     def test_device_serial_propagates_to_health_guard_and_scrcpy_manager(self) -> None:
@@ -1826,14 +1837,13 @@ class TestPhase2VisionAndReID(unittest.TestCase):
         vt._last_hybrid_init_ts = 10.0
         vt._last_seen_ts = 10.0
 
-        # Visible frames within 1.5s must NOT re-init hybrid tracker
+        # Even after 1.5s, visible frames never initialize the visual tracker.
         vt.evaluate_detections([d0], now=10.2)
         vt.evaluate_detections([d0], now=10.5)
-        self.assertEqual(init_calls["n"], 1)
-
-        # >= 1.5s elapsed -> allowed to re-init
         vt.evaluate_detections([d0], now=11.6)
-        self.assertEqual(init_calls["n"], 2)
+        self.assertEqual(init_calls["n"], 0)
+        vt.evaluate_detections([], now=11.7)
+        self.assertEqual(init_calls["n"], 1)
 
         # Visual fallback box jumping > 1.6x area must immediately drop to KALMAN_COAST
         class _JumpingTracker:
@@ -1846,9 +1856,8 @@ class TestPhase2VisionAndReID(unittest.TestCase):
         self.assertIsNone(vt._hybrid_tracker)
 
         # Re-ID window extends during YAW_SEARCH while visual fallback stays capped at target_lost_timeout_sec
-        self.assertAlmostEqual(vt._hybrid_max_sec, vt.config.target_lost_timeout_sec)
         vt.set_yaw_search_active(True)
-        self.assertGreater(vt._get_reid_max_sec_locked(), vt._hybrid_max_sec)
+        self.assertGreater(vt._get_reid_max_sec_locked(), vt.config.target_lost_timeout_sec)
 
 
 class TestPhase3CinematicControl(unittest.TestCase):
@@ -1865,7 +1874,7 @@ class TestPhase3CinematicControl(unittest.TestCase):
         )
         self.assertEqual((out_nan.roll_offset, out_nan.pitch_offset, out_nan.touch_x, out_nan.touch_y), (0.0, 0.0, 1000, 400))
 
-        # Huge dt=5.0 must be clamped to 0.05
+        # Huge dt=5.0 must be clamped to 0.25
         pd.reset()
         out_clamped = pd.compute(
             target_cx=1280.0,
@@ -1876,8 +1885,8 @@ class TestPhase3CinematicControl(unittest.TestCase):
             joy_cy=400.0,
             dt=5.0,
         )
-        max_step_005 = pd.right_max_radius * pd.max_stick_speed_pct_per_sec * 0.05
-        self.assertLessEqual(abs(out_clamped.roll_offset), max_step_005 + 1e-6)
+        max_step_025 = pd.right_max_radius * pd.max_stick_speed_pct_per_sec * 0.25
+        self.assertLessEqual(abs(out_clamped.roll_offset), max_step_025 + 1e-6)
 
         # Intermediate tick step_slew_only preserves D-term while advancing slew
         out_slew = pd.step_slew_only(0.016, 1000.0, 400.0)
@@ -2299,11 +2308,17 @@ class TestRTHStage1PilotAndDualModel(unittest.TestCase):
 
             def track(self, _img, **kw):
                 self.seen_classes = kw.get("classes")
+                # Ultralytics returns coordinates relative to the image passed to track().
+                factor = _img.shape[1] / 640.0
+                boxes = _FakeBoxes()
+                boxes.xyxy = types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: np.array([[100.0, 50.0, 150.0, 250.0]]) * factor))
+                scaled_kpts = kpts_inf.copy()
+                scaled_kpts[:, :, :2] *= factor
                 return [
                     types.SimpleNamespace(
-                        boxes=_FakeBoxes(),
+                        boxes=boxes,
                         keypoints=types.SimpleNamespace(
-                            data=types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: kpts_inf))
+                            data=types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(numpy=lambda: scaled_kpts))
                         ),
                     )
                 ]
@@ -2313,7 +2328,7 @@ class TestRTHStage1PilotAndDualModel(unittest.TestCase):
         vt._pose_model = pose_m  # type: ignore[assignment]
         vt.set_active_model_mode("pose")
 
-        # 1280x720 downscales to 640x360 -> scale_x = 2.0, scale_y = 2.0
+        # The model reports keypoints in the original 1280x720 source coordinates.
         frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
         res = vt.update(frame, now=1.0)
         self.assertEqual(pose_m.seen_classes, [0])
@@ -3113,6 +3128,9 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         rth_climb.start(None, safe_mode_active=False, now=0.0)
         self.assertEqual(rth_climb.state, "CLIMB_SAFE")
         out_early = rth_climb.step(frame, [det_p], dt=0.1)
+        self.assertEqual(out_early.state, "CLIMB_SAFE")
+        for _ in range(8):
+            out_early = rth_climb.step(frame, [det_p], dt=0.1)
         self.assertEqual(out_early.state, "VISUAL_APPROACH")
 
         # 2. InferenceWorker.clear_latest_result()
@@ -3190,3 +3208,237 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestPhase1CircleControl(unittest.TestCase):
+    def test_circle_yaw_continuity_and_bounded_deadzone_gain(self) -> None:
+        for direction in (-1, 1):
+            values, actual = [], []
+            for i in range(201):
+                err = -0.20 + i * 0.002
+                pd = PDController(AppConfig(safe_mode_enabled_default=False))
+                pd.set_mode("CIRCLE")
+                pd.set_orbit_direction(direction)
+                pd.set_orbit_speed(0.25)
+                pd._circle_elapsed_sec = 3.0
+                pd._prev_err_x = pd._soft_deadzone(err, pd.deadzone_x_px / 640.0)
+                out = pd.compute(target_cx=640.0 + err * 640.0, current_area=16000,
+                           target_area=16000, frame_width=1280, joy_cx=1000, joy_cy=400,
+                           dt=0.05, left_joy_cx=240, left_joy_cy=400,
+                           current_height=100, target_height=100)
+                values.append(pd._last_target_yaw / pd.left_max_radius)
+                actual.append((out.left_touch_x - 240) / pd.left_max_radius)
+            self.assertLess(max(abs(b-a) for a, b in zip(values, values[1:])), 0.012)
+            self.assertLess(max(abs(b-a) for a, b in zip(actual, actual[1:])), 0.012)
+        pd = PDController(AppConfig())
+        offsets = [i / 1000.0 for i in range(501)]
+        outputs = [pd._compensate_circle_yaw(x, 1.0, 0.5) for x in offsets]
+        self.assertEqual(outputs[0], 0.0)
+        self.assertGreater(outputs[1], 0.0)
+        self.assertTrue(all(0.0 <= (b-a) / 0.001 <= 1.300001 for a, b in zip(outputs, outputs[1:])))
+        self.assertAlmostEqual(outputs[-1], 0.5)
+
+    def test_vehicle_circle_closed_loop_synthetic(self) -> None:
+        # Simplified camera/vehicle plant with actuator lag; not a flight dynamics model.
+        import math
+        pd = PDController(AppConfig(safe_mode_enabled_default=False))
+        pd.set_mode("CIRCLE")
+        pd.set_orbit_speed(0.25)
+        err, actual_yaw = 0.18, 0.0
+        errors, yaw_samples, pitches = [], [], []
+        for i in range(720):
+            theta = 2 * math.pi * i / 720
+            width, height = 100 + 120 * abs(math.sin(theta)), 130.0
+            out = pd.compute(target_cx=640 + 640 * err, current_area=width * height,
+                             target_area=220 * height, frame_width=1280, joy_cx=1000,
+                             joy_cy=400, dt=0.05, left_joy_cx=240, left_joy_cy=400,
+                             current_height=height, target_height=height)
+            yaw = (out.left_touch_x - 240) / pd.left_max_radius
+            roll = out.roll_offset / pd.right_max_radius
+            actual_yaw += 0.1 * (yaw - actual_yaw)
+            err += (-0.2 * roll - 1.5 * actual_yaw) * 0.05
+            errors.append(abs(err)); yaw_samples.append(yaw); pitches.append(abs(out.pitch_offset))
+        self.assertLess(sum(errors[-120:]) / 120, sum(errors[40:120]) / 80 * 0.5)
+        self.assertLess(max(errors), 0.2)
+        self.assertTrue(all(yaw != 0 for yaw in yaw_samples[100:]))
+        self.assertLess(max(pitches), 1.0)
+
+    def test_inference_dt_derivative_ramp_and_control_slew(self) -> None:
+        pd = PDController(AppConfig())
+        pd.set_mode("CIRCLE")
+        args = dict(current_area=10000, target_area=10000, frame_width=1280,
+                    joy_cx=1000, joy_cy=400, left_joy_cx=240, left_joy_cy=400)
+        pd.compute(target_cx=640, dt=0.1, slew_dt=0.016, **args)
+        out = pd.compute(target_cx=740, dt=0.1, slew_dt=0.016, **args)
+        self.assertAlmostEqual(pd._circle_elapsed_sec, 0.2)
+        expected_err = (100 - pd.deadzone_x_px) / 640
+        self.assertAlmostEqual(pd._filt_d_err_x, 0.22 * expected_err / 0.1)
+        self.assertLessEqual(abs(out.roll_offset), pd.right_max_radius * pd.max_stick_speed_pct_per_sec * 0.032 + 1e-6)
+        pd.reset()
+        pd.compute(target_cx=640, dt=2.0, **args)
+        self.assertAlmostEqual(pd._circle_elapsed_sec, 0.25)
+
+    def test_omega_ema_and_rth_deadzone_outputs(self) -> None:
+        pd = PDController(AppConfig(safe_mode_enabled_default=False))
+        pd.set_mode("CIRCLE")
+        args = dict(target_cx=640, current_area=10000, target_area=10000, frame_width=1280,
+                    joy_cx=1000, joy_cy=400, dt=0.05, left_joy_cx=240, left_joy_cy=400,
+                    target_height=100)
+        pd.compute(current_height=100, **args)
+        before = pd._circle_omega_scale
+        pd.compute(current_height=250, **args)
+        self.assertGreater(pd._circle_omega_scale, before)
+        self.assertLess(pd._circle_omega_scale, 1.25)
+        pd.reset()
+        for _ in range(30):
+            out = pd.apply_open_loop_slew(0.08, 0.08, 0.08, 0.08, 0.05, 1000, 400, 240, 400)
+        self.assertGreater(out.touch_x - 1000, out.roll_offset)
+        self.assertGreater(400 - out.touch_y, out.pitch_offset)
+        self.assertGreater(out.left_touch_x - 240, out.yaw_offset)
+        self.assertGreater(400 - out.left_touch_y, 0.08 * pd.left_max_radius)
+        pd.reset()
+        for _ in range(30):
+            out = pd.compute_approach_step(700, 1280, 0.08, 0.05, 1000, 400, 240, 400)
+        self.assertGreater(400 - out.touch_y, out.pitch_offset)
+        self.assertGreater(out.left_touch_x - 240, out.yaw_offset)
+
+    def test_circle_reference_rebase_checks_id_and_measurements(self) -> None:
+        vt = VisionTracker(AppConfig(), load_model=False)
+        vt.locked_track_id = 5
+        self.assertFalse(vt.rebase_target_measurement(4, 9000, 90))
+        self.assertFalse(vt.rebase_target_measurement(5, float("nan"), 90))
+        self.assertTrue(vt.rebase_target_measurement(5, 9000, 90))
+        self.assertEqual((vt.target_area, vt.base_target_area, vt.target_height, vt.base_target_height),
+                         (9000, 9000, 90, 90))
+
+class TestPhase2VisionPipeline(unittest.TestCase):
+    def test_lazy_visual_tracker_uses_scaled_frame_and_original_coordinates(self) -> None:
+        import numpy as np
+        frame = np.full((720, 1280, 3), (80, 140, 200), dtype=np.uint8)
+        vt = VisionTracker(AppConfig(), load_model=False)
+        det = vision_mod.Detection(5, 2, "car", 0.9, 400, 200, 600, 400)
+        calls = []
+        class Visual:
+            def init(self, img, box):
+                calls.append((img.shape, box))
+                self.box = box
+            def update(self, img):
+                self.last_shape = img.shape
+                return True, self.box
+        tracker = Visual()
+        vt._create_csrt_tracker = lambda: tracker
+        vt._last_frame = frame
+        vt.select_target_at(500, 300, [det])
+        vt._last_seen_ts = 1.0
+        self.assertEqual(calls, [])
+        result = vt.evaluate_detections([], now=1.1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][:2], (360, 640))
+        self.assertEqual(tracker.last_shape[:2], (360, 640))
+        self.assertEqual(result.track_state, "VISUAL_FALLBACK")
+        self.assertAlmostEqual(result.locked_target.cx, det.cx, delta=2)
+        self.assertAlmostEqual(result.locked_target.cy, det.cy, delta=2)
+        vt.evaluate_detections([], now=1.2)
+        self.assertEqual(len(calls), 1)
+
+    def test_yolo_receives_original_and_quality_uses_640_frame(self) -> None:
+        import numpy as np
+        vt = VisionTracker(AppConfig(inference_max_width_px=640, inference_imgsz=320), load_model=False)
+        class Model:
+            def track(self, img, **kwargs):
+                self.shape, self.imgsz = img.shape, kwargs["imgsz"]
+                return []
+        model = Model()
+        vt._det_model = model
+        frame = np.random.default_rng(4).integers(0, 256, (576, 1280, 3), dtype=np.uint8)
+        vt.update(frame, now=1.0)
+        self.assertEqual(model.shape, frame.shape)
+        self.assertEqual(model.imgsz, 320)
+        reduced = cv2.resize(frame, (640, 288), interpolation=cv2.INTER_LINEAR)
+        luma, blur = vt._compute_luma_blur(reduced)
+        self.assertAlmostEqual(vt._current_frame_luma, luma)
+        self.assertAlmostEqual(vt._current_blur_score, blur)
+
+class TestPhase3Safety(unittest.TestCase):
+    def test_climb_wrist_confirmation_requires_hold_with_grace_and_id(self) -> None:
+        import numpy as np
+        from core.rth_controller import RTHController
+        cfg = AppConfig(rth_climb_enabled=True, rth_climb_duration_sec=5.0,
+                        rth_wrist_hold_sec=0.6, rth_approach_enabled=False)
+        frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+        pts = np.zeros((17, 3), dtype=float)
+        pts[5], pts[6], pts[9], pts[10] = [200, 140, .9], [250, 140, .9], [200, 90, .9], [250, 90, .9]
+        det = vision_mod.Detection(1, 0, "person", .9, 180, 80, 270, 260, keypoints=pts)
+        rth = RTHController(cfg)
+        rth.start(None, safe_mode_active=False, now=0.0)
+        self.assertEqual(rth.step(frame, [det], now=.1).state, "CLIMB_SAFE")
+        self.assertEqual(rth.step(frame, [], now=.2).state, "CLIMB_SAFE")
+        for ts in (.3, .4, .5, .6):
+            self.assertFalse(rth.step(frame, [det], now=ts).pilot_confirmed)
+        self.assertTrue(rth.step(frame, [det], now=.71).pilot_confirmed)
+        rth.start(None, safe_mode_active=False, now=1.0)
+        rth.step(frame, [det], now=1.1)
+        self.assertFalse(rth.step(frame, [det], now=1.7).pilot_confirmed)  # Gap > grace resets.
+        for ts in (1.8, 1.9, 2.0, 2.1, 2.2):
+            self.assertFalse(rth.step(frame, [det], now=ts).pilot_confirmed)
+        self.assertTrue(rth.step(frame, [det], now=2.31).pilot_confirmed)
+
+    def test_visual_fallback_predicts_once_and_updates_velocity(self) -> None:
+        import numpy as np
+        frame = np.full((300, 400, 3), (80, 140, 200), dtype=np.uint8)
+        vt = VisionTracker(AppConfig(target_lost_timeout_sec=2), load_model=False)
+        det = vision_mod.Detection(5, 2, "car", .9, 120, 80, 220, 200)
+        class Visual:
+            def update(self, _frame): return True, (142.5, 95, 75, 90)
+        vt._last_frame = frame
+        vt.select_target_at(170, 140, [det])
+        vt._last_seen_ts = 1.0
+        vt._hybrid_tracker = Visual()
+        calls = []
+        original = vt._kalman.predict
+        def predict(dt):
+            calls.append(dt)
+            return original(dt)
+        vt._kalman.predict = predict
+        result = vt.evaluate_detections([], now=1.1)
+        self.assertEqual(result.track_state, "VISUAL_FALLBACK")
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(vt._vel_x, 0)
+        vt.config.target_lost_timeout_sec = .15
+        result = vt.evaluate_detections([], now=1.4)
+        self.assertNotEqual(result.track_state, "VISUAL_FALLBACK")
+
+    def test_roi_initializes_kalman_histograms_and_light_setters_do_not_block(self) -> None:
+        import numpy as np
+        import threading
+        frame = np.full((240, 320, 3), (80, 140, 200), dtype=np.uint8)
+        vt = VisionTracker(AppConfig(), load_model=False)
+        class ROI:
+            def init(self, _frame, _box): pass
+        vt._create_csrt_tracker = lambda: ROI()
+        det = vt.select_roi(50, 50, 150, 150, frame=frame, detections=[])
+        self.assertIsNotNone(det)
+        self.assertTrue(vt._kalman.initialized)
+        self.assertAlmostEqual(vt._kalman.cx, 100)
+        self.assertIsNotNone(vt._target_hist)
+        self.assertIsNotNone(vt._anchor_hist)
+        done = threading.Event()
+        with vt._lock:
+            thread = threading.Thread(target=lambda: (vt.set_ego_motion_px(3), vt.set_yaw_search_active(True), done.set()))
+            thread.start()
+            self.assertTrue(done.wait(.3))
+        thread.join()
+        self.assertEqual(vt._ego_motion_px, 3)
+        self.assertTrue(vt._yaw_search_active)
+        self.assertEqual(vt._CLASS_NAMES[16], "Kopek")
+
+class TestPhase4BlackBox(unittest.TestCase):
+    def test_oscillation_uses_stated_one_point_five_second_window(self) -> None:
+        from collections import deque
+        from core.blackbox import BlackBoxRecorder
+        hist = deque()
+        for ts, val in ((0, 10), (.4, -10), (.8, 10)):
+            self.assertFalse(BlackBoxRecorder._check_oscillation(hist, val, ts))
+        self.assertTrue(BlackBoxRecorder._check_oscillation(hist, -10, 1.2))
+        hist = deque()
+        for ts, val in ((0, 10), (1, -10), (2, 10), (3, -10)):
+            self.assertFalse(BlackBoxRecorder._check_oscillation(hist, val, ts))
