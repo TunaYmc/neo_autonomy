@@ -108,4 +108,60 @@ client._sendPing();
 assert.equal(ws.sent[1].rtt_ms, 37);
 client.disconnect();
 assert.equal(client.lastRttMs, null); assert.equal(client.pingSentAt.size, 0);
-console.log('Faz 5 JavaScript testleri: kısayollar, çubuklar, profil, kapatma ve RTT başarılı.');
+
+// Phase 1 Audit Regressions: no undefined ldx/ldy/rdx/rdy in live blackbox push
+assert(!main.includes('adb_left_x: ldx'), 'Undefined ldx regression in main.js');
+assert(main.includes('adb_left_x: state.liveLeftStick.dx'), 'Expected state.liveLeftStick.dx');
+
+// Phase 1 Audit Regressions: emergency_stop bypasses modeSwitchPending & uses HTTP fallback when WS fails
+const estopCalls = [];
+const estopState = {
+  operatingMode: 'live_ws',
+  isTracking: true,
+  liveRth: { active: false },
+  keys: { w: true },
+  simState: { manualStickOverride: null },
+  calibrationPickMode: null,
+  bookmarkCount: 0,
+  liveLeftStick: { x: 0.5, y: 0.5, dx: 50, dy: 50 },
+  liveRightStick: { x: 0.5, y: 0.5, dx: 50, dy: 50 },
+};
+let httpShouldSucceed = true;
+const estopCtx = vm.createContext({
+  state: estopState,
+  modeSwitchPending: true,
+  wsClient: {
+    sendCommand: (cmd) => {
+      estopCalls.push(['ws', cmd]);
+      return false; // Simulate WS disconnected
+    },
+  },
+  setCalibrationPickMode: () => {},
+  syncTrackingButtonUi: () => {},
+  blackbox: { addBookmarkToLatest: () => {} },
+  valBookmarkCount: { textContent: '' },
+  showToast: (msg, isErr) => estopCalls.push(['toast', msg, Boolean(isErr)]),
+  fetch: async (url, opts) => {
+    estopCalls.push(['fetch', url, opts.method]);
+    return { ok: httpShouldSucceed, json: async () => ({ ok: httpShouldSucceed }) };
+  },
+});
+vm.runInContext(between('function sendWs(', '// ============================================================================\n// UI Helpers'), estopCtx);
+vm.runInContext(between('function handleEmergencyStop()', 'function handleBookmark()'), estopCtx);
+// 1. sendWs allows emergency_stop during modeSwitchPending
+estopCtx.sendWs('emergency_stop');
+assert.deepEqual(estopCalls.splice(0), [['ws', 'emergency_stop']]);
+// 2. When WS is offline, handleEmergencyStop fires /api/emergency_hover HTTP fallback & shows HOVER toast
+estopCtx.handleEmergencyStop();
+await new Promise((r) => setTimeout(r, 15));
+assert(estopCalls.some((c) => c[0] === 'fetch' && c[1] === '/api/emergency_hover' && c[2] === 'POST'));
+assert(estopCalls.some((c) => c[0] === 'toast' && c[1].includes('HOVER') && c[2] === false));
+// 3. When BOTH WS and HTTP fail, show critical error toast (not green HOVER)
+estopCalls.length = 0;
+httpShouldSucceed = false;
+estopCtx.handleEmergencyStop();
+await new Promise((r) => setTimeout(r, 15));
+assert(estopCalls.some((c) => c[0] === 'toast' && c[1].includes('iletilemedi') && c[2] === true));
+assert(!estopCalls.some((c) => c[0] === 'toast' && c[1].includes('HOVER')));
+
+console.log('Faz 5 + Faz 1 güvenlik JavaScript testleri başarılı.');

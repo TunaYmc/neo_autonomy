@@ -87,12 +87,15 @@ class PDController:
         self._prev_roll_offset: float = 0.0
         self._prev_pitch_offset: float = 0.0
         self._prev_yaw_offset: float = 0.0
+        self._prev_throttle_offset: float = 0.0
         self._vel_roll: float = 0.0
         self._vel_pitch: float = 0.0
         self._vel_yaw: float = 0.0
+        self._vel_throttle: float = 0.0
         self._filt_d_err_x: float = 0.0
         self._filt_d_err_y: float = 0.0
         self._filt_d_area_err: float = 0.0
+        self._circle_dist_err_filt: Optional[float] = None
 
         # Reacquire soft-ramp (0.45s) and framing lead offset
         self._reacquire_ramp_elapsed_sec: float = 0.0
@@ -122,12 +125,15 @@ class PDController:
         self._prev_roll_offset = 0.0
         self._prev_pitch_offset = 0.0
         self._prev_yaw_offset = 0.0
+        self._prev_throttle_offset = 0.0
         self._vel_roll = 0.0
         self._vel_pitch = 0.0
         self._vel_yaw = 0.0
+        self._vel_throttle = 0.0
         self._filt_d_err_x = 0.0
         self._filt_d_err_y = 0.0
         self._filt_d_area_err = 0.0
+        self._circle_dist_err_filt = None
         self._reacquire_ramp_elapsed_sec = 0.0
         self._reacquire_ramp_duration_sec = 0.0
         self._lead_offset_x = float(self.config.framing_offset_x_ratio)
@@ -153,12 +159,15 @@ class PDController:
         self._prev_roll_offset = 0.0
         self._prev_pitch_offset = 0.0
         self._prev_yaw_offset = 0.0
+        self._prev_throttle_offset = 0.0
         self._vel_roll = 0.0
         self._vel_pitch = 0.0
         self._vel_yaw = 0.0
+        self._vel_throttle = 0.0
         self._filt_d_err_x = 0.0
         self._filt_d_err_y = 0.0
         self._filt_d_area_err = 0.0
+        self._circle_dist_err_filt = None
         self._last_target_roll = 0.0
         self._last_target_pitch = 0.0
         self._last_target_yaw = 0.0
@@ -476,7 +485,17 @@ class PDController:
             if (self.mode == "FOLLOW" and self.min_effective_stick > 1e-6)
             else self.deadzone_area_ratio
         )
-        norm_area_err = self._soft_deadzone(raw_dist_err, eff_dist_dz)
+        if self.mode == "CIRCLE":
+            # Smooth out periodic aspect-ratio height swings on asymmetric vehicles at steep angles
+            if self._circle_dist_err_filt is None:
+                self._circle_dist_err_filt = raw_dist_err
+            else:
+                alpha_c = 1.0 - math.exp(-safe_dt / 0.65)
+                self._circle_dist_err_filt += alpha_c * (raw_dist_err - self._circle_dist_err_filt)
+            norm_area_err = self._soft_deadzone(self._circle_dist_err_filt, eff_dist_dz)
+        else:
+            self._circle_dist_err_filt = None
+            norm_area_err = self._soft_deadzone(raw_dist_err, eff_dist_dz)
         raw_d_area = (
             0.0
             if self._prev_norm_area_err is None
@@ -541,17 +560,22 @@ class PDController:
                 base_turn = self._circle_omega_base
             p_yaw = (self.kp_yaw * 1.05) * err_x * left_max_offset
             d_yaw = (self.kd_yaw * 0.55) * d_err_x * left_max_offset
-            # Anti-windup adaptive yaw trim removes steady-state err_x during continuous orbit
+            # Leaky/tapered anti-windup yaw trim: zero step cliff at boundary and no large-error windup
+            c_weight = max(0.0, min(1.0, (0.50 - abs(err_x)) / 0.25))
             if abs(err_x) < 1e-6:
-                self._circle_yaw_integral *= 0.94
-            elif abs(err_x) <= 0.35:
-                self._circle_yaw_integral = self._clamp(
-                    self._circle_yaw_integral + (err_x * 0.35 * safe_dt * left_max_offset),
-                    0.14 * left_max_offset,
-                )
+                self._circle_yaw_integral *= math.exp(-safe_dt / 0.25)
+            else:
+                c_cap = 0.16 * left_max_offset * c_weight
+                if c_weight > 0.0:
+                    self._circle_yaw_integral = self._clamp(
+                        self._circle_yaw_integral + (err_x * 0.45 * c_weight * safe_dt * left_max_offset),
+                        c_cap,
+                    )
+                else:
+                    self._circle_yaw_integral *= math.exp(-safe_dt / 0.20)
             raw_pd = p_yaw + d_yaw
             pre_expo_yaw = base_turn + raw_pd
-            yaw_pd = (0.55 * raw_pd) + (0.45 * self._apply_expo(raw_pd, left_max_offset))
+            yaw_pd = (0.65 * raw_pd) + (0.35 * self._apply_expo(raw_pd, left_max_offset))
             yaw_target = self._clamp(base_turn + yaw_pd + self._circle_yaw_integral, left_max_offset)
             # Fade the turn floor continuously as the target approaches the rear.
             signed = err_x * turn_sign
@@ -605,15 +629,19 @@ class PDController:
             if left_joy_cx is not None and left_joy_cy is not None:
                 p_yaw = (self.kp_yaw * 1.35) * err_x * left_max_offset
                 d_yaw = (self.kd_yaw * 1.15) * d_err_x * left_max_offset
-                if self.min_effective_stick > 1e-6 and abs(err_x) <= 0.40:
-                    self._follow_yaw_integral = self._clamp(
-                        self._follow_yaw_integral + (err_x * 0.65 * safe_dt * left_max_offset),
-                        0.22 * left_max_offset,
-                    )
+                if self.min_effective_stick > 1e-6:
+                    fy_weight = max(0.0, min(1.0, (0.55 - abs(err_x)) / 0.25))
+                    if fy_weight > 0.0:
+                        self._follow_yaw_integral = self._clamp(
+                            self._follow_yaw_integral + (err_x * 0.65 * fy_weight * safe_dt * left_max_offset),
+                            0.22 * left_max_offset * fy_weight,
+                        )
+                    else:
+                        self._follow_yaw_integral *= math.exp(-safe_dt / 0.20)
                 yaw_raw = p_yaw + d_yaw + self._follow_yaw_integral
                 pre_expo_yaw = yaw_raw
-                yaw_expo = (0.70 * self._clamp(yaw_raw, left_max_offset)) + (
-                    0.30 * self._apply_expo(yaw_raw, left_max_offset)
+                yaw_expo = (0.78 * self._clamp(yaw_raw, left_max_offset)) + (
+                    0.22 * self._apply_expo(yaw_raw, left_max_offset)
                 )
                 self._last_target_yaw = yaw_expo
                 yaw_ai = self._apply_slew_limit(
@@ -652,16 +680,24 @@ class PDController:
             if norm_area_err < 0.0
             else self.kp_pitch
         )
+        if self.mode == "CIRCLE":
+            # Damp geometric height-swing pitch pumping during steep-angle orbit without affecting FOLLOW
+            kp_pitch_eff *= 0.55
         p_pitch = kp_pitch_eff * norm_area_err * pitch_decouple
         d_pitch = self.kd_pitch * d_norm_area_err * pitch_decouple
-        if self.mode == "FOLLOW" and self.min_effective_stick > 1e-6 and abs(norm_area_err) <= 0.45:
-            self._follow_pitch_integral = self._clamp(
-                self._follow_pitch_integral + (norm_area_err * 0.45 * safe_dt * right_max_offset),
-                0.20 * right_max_offset,
-            )
+        if self.mode == "FOLLOW" and self.min_effective_stick > 1e-6:
+            fp_weight = max(0.0, min(1.0, (0.60 - abs(norm_area_err)) / 0.25))
+            if fp_weight > 0.0:
+                self._follow_pitch_integral = self._clamp(
+                    self._follow_pitch_integral + (norm_area_err * 0.45 * fp_weight * safe_dt * right_max_offset),
+                    0.20 * right_max_offset * fp_weight,
+                )
+            else:
+                self._follow_pitch_integral *= math.exp(-safe_dt / 0.20)
         pitch_raw = (p_pitch + d_pitch + (self._follow_pitch_integral if self.mode == "FOLLOW" else 0.0)) * circle_ramp
-        pitch_expo = (0.65 * self._clamp(pitch_raw, right_max_offset)) + (
-            0.35 * self._apply_expo(pitch_raw, right_max_offset)
+        pitch_lim = (0.45 * right_max_offset) if self.mode == "CIRCLE" else right_max_offset
+        pitch_expo = (0.65 * self._clamp(pitch_raw, pitch_lim)) + (
+            0.35 * self._apply_expo(pitch_raw, pitch_lim)
         )
         self._last_target_pitch = pitch_expo
         pitch_offset = self._apply_slew_limit(
@@ -817,9 +853,11 @@ class PDController:
         left_joy_cx: float,
         left_joy_cy: float,
     ) -> PDOutput:
-        """Rotate camera in-place (roll=0, pitch=0) during YAW_SEARCH."""
+        """Rotate camera in-place while smoothly slewing residual roll/pitch to zero."""
         safe_dt = max(1e-3, min(0.05, float(dt)))
         dir_sign = 1.0 if direction >= 0 else -1.0
+        right_lim = self.right_max_radius * self.speed_limit_pct
+        left_lim = self.left_max_radius * self.speed_limit_pct
         yaw_target = dir_sign * self.left_max_radius * max(0.0, min(self.speed_limit_pct, float(speed_pct)))
         roll_offset = self._apply_slew_limit(0.0, self._prev_roll_offset, safe_dt, self.right_max_radius, axis="roll")
         pitch_offset = self._apply_slew_limit(0.0, self._prev_pitch_offset, safe_dt, self.right_max_radius, axis="pitch")
@@ -827,18 +865,21 @@ class PDController:
         self._prev_roll_offset = roll_offset
         self._prev_pitch_offset = pitch_offset
         self._prev_yaw_offset = yaw_ai
+        eff_roll = self._compensate_deadzone(roll_offset, float(self.right_max_radius), right_lim)
+        eff_pitch = self._compensate_deadzone(pitch_offset, float(self.right_max_radius), right_lim)
+        eff_yaw = self._compensate_rth_deadzone(yaw_ai, float(self.left_max_radius), left_lim)
         return PDOutput(
-            touch_x=int(round(joy_cx)),
-            touch_y=int(round(joy_cy)),
-            roll_offset=0.0,
-            pitch_offset=0.0,
+            touch_x=int(round(joy_cx + eff_roll)),
+            touch_y=int(round(joy_cy - eff_pitch)),
+            roll_offset=roll_offset,
+            pitch_offset=pitch_offset,
             err_x=0.0,
             norm_area_err=0.0,
-            left_touch_x=int(round(left_joy_cx + yaw_ai)),
+            left_touch_x=int(round(left_joy_cx + eff_yaw)),
             left_touch_y=int(round(left_joy_cy)),
             yaw_offset=yaw_ai,
-            post_slew_roll=0.0,
-            post_slew_pitch=0.0,
+            post_slew_roll=roll_offset,
+            post_slew_pitch=pitch_offset,
             post_slew_yaw=yaw_ai,
         )
 
@@ -861,7 +902,7 @@ class PDController:
         roll_target = self._clamp(float(roll_pct) * self.right_max_radius, right_lim)
         pitch_target = self._clamp(float(pitch_pct) * self.right_max_radius, right_lim)
         yaw_target = self._clamp(float(yaw_pct) * self.left_max_radius, left_lim)
-        throttle_offset = self._clamp(float(throttle_pct) * self.left_max_radius, left_lim)
+        throttle_target = self._clamp(float(throttle_pct) * self.left_max_radius, left_lim)
 
         roll_offset = self._apply_slew_limit(
             roll_target, self._prev_roll_offset, safe_dt, self.right_max_radius, axis="roll"
@@ -872,9 +913,13 @@ class PDController:
         yaw_ai = self._apply_slew_limit(
             yaw_target, self._prev_yaw_offset, safe_dt, self.left_max_radius, axis="yaw"
         )
+        throttle_offset = self._apply_slew_limit(
+            throttle_target, self._prev_throttle_offset, safe_dt, self.left_max_radius, axis="throttle"
+        )
         self._prev_roll_offset = roll_offset
         self._prev_pitch_offset = pitch_offset
         self._prev_yaw_offset = yaw_ai
+        self._prev_throttle_offset = throttle_offset
 
         return PDOutput(
             touch_x=int(round(joy_cx + self._compensate_rth_deadzone(roll_offset, self.right_max_radius, right_lim))),

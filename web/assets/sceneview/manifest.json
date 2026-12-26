@@ -21,7 +21,7 @@
     },
     "bus": {
       "source": "glb:/static/assets/models/car.glb",
-      "scale": 1.65,
+      "scale": 1.0,
       "yawOffset": 0.0,
       "yOffset": 0.0,
       "color": "#848B96",
@@ -30,7 +30,7 @@
     },
     "truck": {
       "source": "glb:/static/assets/models/car.glb",
-      "scale": 1.45,
+      "scale": 1.0,
       "yawOffset": 0.0,
       "yOffset": 0.0,
       "color": "#878D97",

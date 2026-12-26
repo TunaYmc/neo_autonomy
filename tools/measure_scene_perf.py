@@ -35,7 +35,7 @@ def poll_diag(base_url: str, cookie: str, samples: int, interval: float) -> Dict
         with urllib.request.urlopen(req, timeout=2.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         sys_blk = data.get("system") or {}
-        vid_blk = data.get("video") or {}
+        vid_blk = data.get("preview") or {}
         cpu_vals.append(float(sys_blk.get("proc_cpu_pct", 0.0)))
         ram_vals.append(float(sys_blk.get("proc_ram_mb", 0.0)))
         enc_vals.append(float(vid_blk.get("encode_ms", 0.0)))
@@ -57,7 +57,7 @@ def poll_diag(base_url: str, cookie: str, samples: int, interval: float) -> Dict
 def main() -> int:
     parser = argparse.ArgumentParser(description="Neo Autonomy Sahne Görünümü performans ölçüm betiği")
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="Sunucu adresi")
-    parser.add_argument("--cookie", default="", help="Oturum çerezi (session=...)")
+    parser.add_argument("--cookie", default="", help="Oturum çerezi (neo_session=...)")
     parser.add_argument("--samples", type=int, default=10, help="Örnek sayısı")
     parser.add_argument("--interval", type=float, default=0.5, help="Örnek aralığı (sn)")
     args = parser.parse_args()

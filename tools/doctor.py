@@ -19,14 +19,22 @@ def _check(label: str, ok: bool, detail: str = "") -> bool:
 def main() -> int:
     print("=== Neo Autonomy Doctor ===")
     print(f"OS: {platform.system()} {platform.release()} ({platform.machine()})")
-    _check("Python >= 3.10", sys.version_info >= (3, 10), sys.version.split()[0])
+    ok_all = _check("Python >= 3.10", sys.version_info >= (3, 10), sys.version.split()[0])
 
-    for mod in ("cv2", "numpy", "fastapi", "uvicorn", "pygame"):
+    for mod in ("cv2", "numpy", "fastapi", "uvicorn", "websockets", "pygame"):
         try:
             __import__(mod)
             _check(f"Module '{mod}'", True)
         except Exception as exc:
+            ok_all = False
             _check(f"Module '{mod}'", False, str(exc))
+
+    for opt_mod in ("ultralytics", "av", "mss"):
+        try:
+            __import__(opt_mod)
+            _check(f"Module '{opt_mod}'", True)
+        except Exception as exc:
+            _check(f"Module '{opt_mod}'", False, str(exc))
 
     try:
         import torch
@@ -39,6 +47,7 @@ def main() -> int:
             dev = "CPU"
         _check("PyTorch device", True, dev)
     except Exception as exc:
+        ok_all = False
         _check("PyTorch", False, str(exc))
 
     for tool in ("adb", "scrcpy"):
@@ -52,7 +61,7 @@ def main() -> int:
 
     cal = root / "calibration_profile.json"
     _check("calibration_profile.json", cal.is_file(), "present" if cal.is_file() else "not calibrated yet")
-    return 0
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":

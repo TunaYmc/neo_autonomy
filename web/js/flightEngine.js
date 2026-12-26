@@ -222,7 +222,11 @@ export function unprojectScreenToGround(sx, sy, dronePos, droneYawRad, targetZ =
   const cosP = Math.cos(GIMBAL_PITCH_RAD);
   const sinP = Math.sin(GIMBAL_PITCH_RAD);
   const denom = normY * cosP + sinP;
-  const depth = Math.abs(denom) > 0.08 ? clamp(dZ / denom, 2.5, 38.0) : 6.8;
+  // Below-horizon rays have denom < -0.08 when dZ < 0; clamp above-horizon rays to max range (38m)
+  const depth =
+    dZ < 0
+      ? (denom < -0.08 ? clamp(dZ / denom, 2.5, 38.0) : 38.0)
+      : (Math.abs(denom) > 0.08 ? clamp(dZ / denom, 2.5, 38.0) : 38.0);
   const forward = depth * cosP - normY * depth * sinP;
   const right = normX * depth;
   const sinY = Math.sin(droneYawRad);
@@ -815,10 +819,14 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
     const cx = (activeBox.x1 + activeBox.x2) / 2;
     const cy = (activeBox.y1 + activeBox.y2) / 2;
     const h = activeBox.y2 - activeBox.y1;
-    const desiredHeight = BASE_BBOX_HEIGHT_PX / params.followDistanceMultiplier;
-    next.errX = clamp((cx - VIEWPORT_WIDTH / 2) / (VIEWPORT_WIDTH / 2), -1, 1);
-    next.errY = clamp((VIEWPORT_HEIGHT / 2 - cy) / (VIEWPORT_HEIGHT / 2), -1, 1);
-    next.errDist = clamp((desiredHeight - h) / desiredHeight, -1, 1);
+    const distMult =
+      Number.isFinite(params.followDistanceMultiplier) && params.followDistanceMultiplier > 0.1
+        ? params.followDistanceMultiplier
+        : 1.0;
+    const desiredHeight = BASE_BBOX_HEIGHT_PX / distMult;
+    next.errX = Number.isFinite(cx) ? clamp((cx - VIEWPORT_WIDTH / 2) / (VIEWPORT_WIDTH / 2), -1, 1) : 0;
+    next.errY = Number.isFinite(cy) ? clamp((VIEWPORT_HEIGHT / 2 - cy) / (VIEWPORT_HEIGHT / 2), -1, 1) : 0;
+    next.errDist = Number.isFinite(h) && h > 0 ? clamp((desiredHeight - h) / desiredHeight, -1, 1) : 0;
   } else {
     next.errX = 0;
     next.errY = 0;
@@ -932,18 +940,10 @@ export function stepSimulator(state, params, _keys, dtSecRaw, isTargetDragging) 
     ? rawThrottle
     : applyAsymmetricSlew(state.throttle, rawThrottle, dtSec, preset.accelSlew, effDecelSlew);
 
-  if (!rthDriving && Boolean(params.externalControl) && params.flightMode !== 'Manual') {
-    const stickSmooth = clamp(dtSec * 18.0, 0.18, 0.52);
-    next.yaw = state.yaw + (slewedYaw - state.yaw) * stickSmooth;
-    next.pitch = state.pitch + (slewedPitch - state.pitch) * stickSmooth;
-    next.roll = state.roll + (slewedRoll - state.roll) * stickSmooth;
-    next.throttle = state.throttle + (slewedThr - state.throttle) * stickSmooth;
-  } else {
-    next.yaw = slewedYaw;
-    next.pitch = slewedPitch;
-    next.roll = slewedRoll;
-    next.throttle = slewedThr;
-  }
+  next.yaw = Number.isFinite(slewedYaw) ? slewedYaw : 0;
+  next.pitch = Number.isFinite(slewedPitch) ? slewedPitch : 0;
+  next.roll = Number.isFinite(slewedRoll) ? slewedRoll : 0;
+  next.throttle = Number.isFinite(slewedThr) ? slewedThr : 0;
 
   const dYaw = next.yaw - next.prevYaw;
   const dPitch = next.pitch - next.prevPitch;

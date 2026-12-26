@@ -2919,15 +2919,44 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         defaults = get_default_settings_dict()
         self.assertAlmostEqual(float(defaults["pilot_max_capture_height_ratio"]), 0.65)
 
-        # Verify safety lock contract: Ev İçi (>=0.75) forces rth_approach_enabled=False
-        cfg = AppConfig()
-        vals_indoor = {"pilot_max_capture_height_ratio": 0.85, "rth_approach_enabled": True}
-        for k, v in vals_indoor.items():
-            setattr(cfg, k, v)
-        if float(cfg.pilot_max_capture_height_ratio) >= 0.75:
-            cfg.rth_approach_enabled = False
-        self.assertAlmostEqual(cfg.pilot_max_capture_height_ratio, 0.85)
-        self.assertFalse(cfg.rth_approach_enabled)
+        # Verify real production RTHController indoor (>=0.75) safety lock
+        import numpy as np
+        from core.rth_controller import RTHController
+
+        frame = np.full((360, 640, 3), 120, dtype=np.uint8)
+        kpts = np.zeros((17, 3), dtype=float)
+        kpts[5] = [290, 140, 0.9]
+        kpts[6] = [350, 140, 0.9]
+        kpts[9] = [285, 85, 0.9]
+        kpts[10] = [355, 85, 0.9]
+        det_raised = vision_mod.Detection(10, 0, "Insan", 0.9, 260, 60, 380, 300, keypoints=kpts)
+
+        cfg_in = AppConfig(
+            pilot_max_capture_height_ratio=0.85,
+            rth_approach_enabled=True,
+            rth_climb_enabled=False,
+            rth_wrist_hold_sec=0.5,
+        )
+        rth_in = RTHController(cfg_in)
+        rth_in.start(profile=None, safe_mode_active=False, now=0.0)
+        rth_in.step(frame, [], now=1.0)
+        rth_in.step(frame, [det_raised], now=1.4)
+        out_in = rth_in.step(frame, [det_raised], now=2.0)
+        self.assertEqual(out_in.state, "PILOT_FOUND_HOVER")
+        self.assertTrue(out_in.finished)
+
+        cfg_out = AppConfig(
+            pilot_max_capture_height_ratio=0.65,
+            rth_approach_enabled=True,
+            rth_climb_enabled=False,
+            rth_wrist_hold_sec=0.5,
+        )
+        rth_out = RTHController(cfg_out)
+        rth_out.start(profile=None, safe_mode_active=False, now=0.0)
+        rth_out.step(frame, [], now=1.0)
+        rth_out.step(frame, [det_raised], now=1.4)
+        out_out = rth_out.step(frame, [det_raised], now=2.0)
+        self.assertEqual(out_out.state, "VISUAL_APPROACH")
 
     def test_bytetrack_reset_is_deferred_and_preserves_tracker_callbacks(self) -> None:
         import numpy as np
@@ -3205,10 +3234,6 @@ class TestRTHStage3ApproachAndTelemetry(unittest.TestCase):
         self.assertGreater(abs(out_pd.pre_expo_yaw), 1.0)
 
 
-
-if __name__ == "__main__":
-    unittest.main()
-
 class TestPhase1CircleControl(unittest.TestCase):
     def test_circle_yaw_continuity_and_bounded_deadzone_gain(self) -> None:
         for direction in (-1, 1):
@@ -3442,3 +3467,412 @@ class TestPhase4BlackBox(unittest.TestCase):
         hist = deque()
         for ts, val in ((0, 10), (1, -10), (2, 10), (3, -10)):
             self.assertFalse(BlackBoxRecorder._check_oscillation(hist, val, ts))
+
+
+class TestAuditPhase1Safety(unittest.TestCase):
+    def test_adb_dual_to_single_touch_releases_pointer1(self) -> None:
+        from core.adb_bridge import ADBBridge
+
+        sent = []
+
+        class _Sock:
+            def sendall(self, data: bytes) -> None:
+                sent.append(data)
+
+            def close(self) -> None:
+                pass
+
+        adb = ADBBridge()
+        adb._screen_w, adb._screen_h = 2400, 1080
+        adb._touch_device = None
+        adb._scrcpy_ctrl_sock = _Sock()  # type: ignore[assignment]
+        self.assertTrue(adb.send_dual_touch((300, 500), (1000, 500), 1280, 720))
+        self.assertTrue(adb._dual_touch_active)
+        sent.clear()
+        ok, _, _ = adb.send_touch_move(1040, 510, 1280, 720)
+        self.assertTrue(ok)
+        self.assertFalse(adb._dual_touch_active)
+        # Expect ACTION_UP (1) for pointer 0 and pointer 1 before ACTION_DOWN (0) for pointer 0
+        raw = b"".join(sent)
+        self.assertGreaterEqual(len(raw), 32 * 3)
+        actions = [
+            (raw[i + 1], int.from_bytes(raw[i + 2 : i + 10], "big"))
+            for i in range(0, len(raw), 32)
+        ]
+        self.assertIn((1, 0), actions)
+        self.assertIn((1, 1), actions)
+        self.assertEqual(actions[-1], (0, 0))
+
+    def test_dualsense_exception_disconnect_and_override_latch_reset(self) -> None:
+        import threading
+        from unittest import mock
+        from core.dualsense_guard import DualSenseGuard
+
+        guard = DualSenseGuard.__new__(DualSenseGuard)
+        guard._on_override = None
+        manual_calls = []
+        guard._on_manual_sticks = lambda *a: manual_calls.append(a)
+        guard.deadzone = 0.12
+        guard.manual_deadzone = 0.10
+        guard.triangle_button_index = 3
+        guard.bookmark_debounce_sec = 0.5
+        guard.estop_button_index = 1
+        guard.pilot_save_button_index = 2
+        guard.rth_button_index = 9
+        guard.rth_hold_sec = 0.8
+        guard.joystick = None
+        guard._connected = True
+        guard._override_latched = True
+        guard._override_pending = False
+        guard._bookmark_pending = False
+        guard._prev_triangle_pressed = False
+        guard._last_bookmark_ts = 0.0
+        guard._estop_pending = False
+        guard._prev_estop_pressed = False
+        guard._pilot_save_pending = False
+        guard._prev_pilot_save_pressed = False
+        guard._rth_hold_start_ts = None
+        guard._rth_wait_release = False
+        guard._rth_hold_pending = False
+        guard._disconnect_pending = False
+        guard._autonomous_active = False
+        guard._manual_was_active = True
+        guard._latest_axes = (0.5, 0.5, 0.5, 0.5)
+        guard._latest_manual_active = True
+        guard._axis_indices = (0, 1, 2, 3)
+        guard._poll_counter = 0
+        guard._lock = threading.Lock()
+
+        guard.set_autonomous_active(True)
+        self.assertFalse(guard._override_latched)
+
+        # Simulate pygame.error during poll -> must arm disconnect failsafe
+        class _BrokenJoy:
+            def get_init(self) -> bool:
+                return True
+
+            def get_numaxes(self) -> int:
+                raise RuntimeError("usb unplugged")
+
+        guard.joystick = _BrokenJoy()  # type: ignore[assignment]
+        guard._manual_was_active = True
+        with mock.patch.object(
+            sys.modules["pygame"].joystick, "get_count", return_value=1
+        ):
+            guard.poll()
+        self.assertFalse(guard.is_connected())
+        self.assertTrue(guard.consume_disconnect_event())
+        self.assertEqual(guard.get_latest_sticks(), (0.0, 0.0, 0.0, 0.0, False))
+        self.assertTrue(manual_calls and manual_calls[-1] == (0.0, 0.0, 0.0, 0.0, False))
+
+        # Linux/BT HID axis 2 resting at -1.0 (L2 trigger) remaps right stick to (3, 4)
+        class _LinuxDualSense:
+            def get_numaxes(self) -> int:
+                return 6
+
+            def get_axis(self, idx: int) -> float:
+                return [0.0, 0.0, -1.0, 0.02, -0.01, -1.0][idx]
+
+        guard.joystick = _LinuxDualSense()  # type: ignore[assignment]
+        guard._calibrate_axis_mapping()
+        self.assertEqual(guard._axis_indices, (0, 1, 3, 4))
+
+    def test_health_guard_detects_awake_android_keyguard_lockscreen(self) -> None:
+        from unittest import mock
+        from core.health_guard import HealthGuard
+
+        def _fake_run(_cmd, **_kw):
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "mWakefulness=Awake\n"
+                    "Display Power: state=ON\n"
+                    "isInteractive=true\n"
+                    "mShowingLockscreen=true\n"
+                    "isStatusBarKeyguard=true\n"
+                ),
+            )
+
+        with mock.patch("subprocess.run", side_effect=_fake_run):
+            self.assertTrue(HealthGuard.is_screen_locked())
+
+
+class TestAuditPhase2ControlAndVision(unittest.TestCase):
+    def test_pd_integral_boundary_continuity_and_no_large_error_windup(self) -> None:
+        cfg = AppConfig()
+        for mode in ("FOLLOW", "CIRCLE"):
+            # Sweep across integral transition bands (0.20 .. 0.65) in 0.005 steps
+            prev_lx = None
+            max_lx_step = 0
+            for k in range(40, 131):
+                ex = k * 0.005
+                pd = PDController(cfg)
+                pd.set_mode(mode)
+                pd.set_speed_limit(0.60)
+                pd._circle_elapsed_sec = 5.0
+                out = None
+                for _ in range(120):
+                    out = pd.compute(
+                        640.0 + ex * 640.0, 10000.0, 10000.0, 1280,
+                        1006.0, 540.0, 1 / 60.0,
+                        left_joy_cx=338.0, left_joy_cy=540.0,
+                        current_height=120.0, target_height=120.0,
+                        target_cy=360.0, frame_height=720,
+                    )
+                assert out is not None and out.left_touch_x is not None
+                if prev_lx is not None:
+                    max_lx_step = max(max_lx_step, abs(out.left_touch_x - prev_lx))
+                prev_lx = out.left_touch_x
+            self.assertLessEqual(max_lx_step, 3, f"{mode} yaw step {max_lx_step} > 3 px")
+
+            # Verify large error does not wind up integral
+            pd_big = PDController(cfg)
+            pd_big.set_mode(mode)
+            pd_big.set_speed_limit(0.60)
+            pd_big._circle_elapsed_sec = 5.0
+            for _ in range(60):
+                pd_big.compute(
+                    640.0 + 0.85 * 640.0, 10000.0, 10000.0, 1280,
+                    1006.0, 540.0, 1 / 60.0,
+                    left_joy_cx=338.0, left_joy_cy=540.0,
+                    current_height=120.0, target_height=120.0,
+                    target_cy=360.0, frame_height=720,
+                )
+            self.assertAlmostEqual(pd_big._circle_yaw_integral, 0.0, places=3)
+            self.assertAlmostEqual(pd_big._follow_yaw_integral, 0.0, places=3)
+
+        # FOLLOW distance integral boundary sweep (scale 1.20 .. 1.65 in 0.005 steps)
+        prev_ty = None
+        max_ty_step = 0
+        for k in range(240, 331):
+            sc = k * 0.005
+            pd = PDController(cfg)
+            pd.set_mode("FOLLOW")
+            pd.set_speed_limit(0.60)
+            out = None
+            for _ in range(120):
+                out = pd.compute(
+                    640.0, 10000.0 * sc * sc, 10000.0, 1280,
+                    1006.0, 540.0, 1 / 60.0,
+                    left_joy_cx=338.0, left_joy_cy=540.0,
+                    current_height=120.0 * sc, target_height=120.0,
+                    target_cy=360.0, frame_height=720,
+                )
+            assert out is not None
+            if prev_ty is not None:
+                max_ty_step = max(max_ty_step, abs(out.touch_y - prev_ty))
+            prev_ty = out.touch_y
+        self.assertLessEqual(max_ty_step, 3, f"FOLLOW pitch step {max_ty_step} > 3 px")
+
+    def test_circle_34_and_75_deg_asymmetric_car_pitch_stability_and_follow_intact(self) -> None:
+        import math
+
+        W, H, FX, FY, JOY_R = 1280, 720, 816.0, 816.0, 140
+        JOY_RX, JOY_RY, JOY_LX, JOY_LY = 1006.0, 540.0, 338.0, 540.0
+
+        def dji(px: float, c: float) -> float:
+            n = max(-1.0, min(1.0, (px - c) / float(JOY_R)))
+            return 0.0 if abs(n) < 0.15 else math.copysign((abs(n) - 0.15) / 0.85, n)
+
+        def proj(dp, dyaw, cp_rad, dims):
+            L, Wo, Ho = dims
+            cyd, syd = math.cos(dyaw), math.sin(dyaw)
+            cp, sp = math.cos(cp_rad), math.sin(cp_rad)
+            xs, ys = [], []
+            for sx in (-0.5, 0.5):
+                for sy in (-0.5, 0.5):
+                    for sz in (0.0, 1.0):
+                        rx, ry, rz = sx * Wo - dp[0], sy * L - dp[1], sz * Ho - dp[2]
+                        bx = rx * cyd - ry * syd
+                        by = rx * syd + ry * cyd
+                        zc = by * cp - rz * sp
+                        if zc <= 0.2:
+                            return None
+                        xs.append(W * 0.5 + FX * (bx / zc))
+                        ys.append(H * 0.5 + FY * ((-by * sp - rz * cp) / zc))
+            return (max(0.0, min(W, min(xs))), max(0.0, min(H, min(ys))),
+                    max(0.0, min(W, max(xs))), max(0.0, min(H, max(ys))))
+
+        cfg = AppConfig()
+        for pitch_deg, dist, max_allowed_p2p in ((34, 8.0, 32.0), (75, 3.2, 50.0)):
+            pd = PDController(cfg)
+            pd.set_mode("CIRCLE")
+            pd.set_orbit_speed(0.25)
+            pd.set_speed_limit(0.60)
+            pr = math.radians(pitch_deg)
+            dp = [0.0, -dist, dist * math.tan(pr) + 0.75]
+            dyaw = 0.0
+            b0 = proj(dp, dyaw, pr, (4.5, 1.8, 1.5))
+            assert b0 is not None
+            ta, th = (b0[2] - b0[0]) * (b0[3] - b0[1]), (b0[3] - b0[1])
+            pitches = []
+            for i in range(18 * 60):
+                if i % 3 == 0:
+                    b = proj(dp, dyaw, pr, (4.5, 1.8, 1.5))
+                    if b:
+                        bw, bh = b[2] - b[0], b[3] - b[1]
+                        out = pd.compute(
+                            (b[0] + b[2]) * 0.5, bw * bh, ta, W, JOY_RX, JOY_RY, 0.05,
+                            left_joy_cx=JOY_LX, left_joy_cy=JOY_LY,
+                            current_height=bh, target_height=th,
+                            target_cy=(b[1] + b[3]) * 0.5, frame_height=H, slew_dt=1 / 60.0,
+                        )
+                    else:
+                        out = pd.step_slew_only(1 / 60.0, JOY_RX, JOY_RY, JOY_LX, JOY_LY)
+                else:
+                    out = pd.step_slew_only(1 / 60.0, JOY_RX, JOY_RY, JOY_LX, JOY_LY)
+                pitches.append(out.pitch_offset)
+                rc = dji(out.touch_x, JOY_RX)
+                pc = -dji(out.touch_y, JOY_RY)
+                yc = dji(out.left_touch_x if out.left_touch_x is not None else JOY_LX, JOY_LX)
+                dyaw += yc * 1.4 / 60.0
+                cyd, syd = math.cos(dyaw), math.sin(dyaw)
+                dp[0] += (rc * 4.5 * cyd + pc * 4.5 * syd) / 60.0
+                dp[1] += (-rc * 4.5 * syd + pc * 4.5 * cyd) / 60.0
+            p2p = max(pitches) - min(pitches)
+            self.assertLess(p2p, max_allowed_p2p, f"{pitch_deg}deg pitch p2p {p2p:.1f} >= {max_allowed_p2p}")
+
+        # Verify FOLLOW pitch responsiveness is NOT blunted when target recedes
+        pd_f = PDController(cfg)
+        pd_f.set_mode("FOLLOW")
+        pd_f.set_speed_limit(0.60)
+        for _ in range(45):
+            out_f = pd_f.compute(
+                640.0, 5000.0, 10000.0, W, JOY_RX, JOY_RY, 1 / 60.0,
+                left_joy_cx=JOY_LX, left_joy_cy=JOY_LY,
+                current_height=85.0, target_height=120.0,
+                target_cy=360.0, frame_height=H,
+            )
+        self.assertGreater(out_f.pitch_offset, 50.0)
+
+    def test_open_loop_throttle_slew_and_yaw_search_roll_ramp(self) -> None:
+        pd = PDController(AppConfig())
+        out1 = pd.apply_open_loop_slew(0.0, 0.0, 0.0, 0.22, 1 / 60.0, 1006.0, 540.0, 338.0, 540.0)
+        self.assertLess(abs(out1.left_touch_y - 540), 10)  # slewed, not 40px 1-tick jump
+
+        pd.reset()
+        pd._prev_roll_offset = 60.0
+        ys = pd.compute_yaw_search(1, 0.18, 1 / 60.0, 1006.0, 540.0, 338.0, 540.0)
+        self.assertGreater(ys.roll_offset, 0.0)  # smoothly slewing down, not 60->0 cliff
+        self.assertLess(ys.roll_offset, 60.0)
+
+    def test_vision_fallback_timeout_cap_ema_and_kalman_coast_isolation(self) -> None:
+        import numpy as np
+
+        cfg = AppConfig(target_lost_timeout_sec=1.20)
+        vt = VisionTracker(cfg, load_model=False)
+        frame = np.full((720, 1280, 3), 110, dtype=np.uint8)
+        frame[300:420, 570:710] = [220, 70, 30]
+        d0 = vision_mod.Detection(1, 2, "Arac", 0.9, 570, 300, 710, 420)
+        vt._last_frame = frame
+        vt.select_target_at(640, 360, [d0])
+        vt.evaluate_detections([d0], now=1.0)
+
+        # Long occlusion (1.70s > 1.20s) MUST return target_lost=True even with hybrid reference
+        res_lost = vt.evaluate_detections([], now=2.70)
+        self.assertTrue(res_lost.target_lost)
+        self.assertEqual(res_lost.track_state, "LOST")
+
+        # KALMAN_COAST returns non-None smooth_height and excludes ego_px from smooth_cx
+        vt2 = VisionTracker(cfg, load_model=False)
+        vt2._last_frame = None
+        vt2.select_target_at(640, 360, [d0])
+        vt2.evaluate_detections([d0], now=1.0)
+        vt2.set_ego_motion_px(90.0)
+        rc = vt2.evaluate_detections([], now=1.2)
+        self.assertEqual(rc.track_state, "KALMAN_COAST")
+        self.assertIsNotNone(rc.smooth_height)
+        self.assertLess(abs((rc.smooth_cx or 0.0) - 640.0), 10.0)
+        self.assertGreater((rc.kalman_pred[0] if rc.kalman_pred else 0.0) - 640.0, 80.0)
+
+
+class TestAuditPhase3ConcurrencyAndBlackBox(unittest.TestCase):
+    def test_blackbox_zero_luma_does_not_trigger_spurious_image_degraded(self) -> None:
+        import tempfile
+        import time
+        from pathlib import Path
+        from core.blackbox import BlackBoxRecorder, BlackBoxSample
+
+        with tempfile.TemporaryDirectory() as td:
+            bb = BlackBoxRecorder(AppConfig(), base_dir=Path(td))
+            bb.start_session()
+            for k in range(10):
+                bb.submit_sample(
+                    BlackBoxSample(
+                        timestamp_ms=10000 + k * 50,
+                        dt_ms=16.6,
+                        frame_age_ms=10.0,
+                        yolo_inf_ms=12.0,
+                        adb_write_ms=1.0,
+                        dropped_frames=0,
+                        track_state="LOCKED",
+                        frame_luma=0.0,
+                    ),
+                    None,
+                )
+            time.sleep(0.20)
+            bb.stop_session()
+            incidents = list(Path(td).rglob("*IMAGE_DEGRADED*"))
+            self.assertEqual(incidents, [])
+
+    def test_health_poll_worker_get_latest_reports_frame_freeze_independently(self) -> None:
+        from core.desktop_workers import HealthPollWorker
+        from core.health_guard import Alert
+
+        class _StubHealth:
+            def check_frame_freeze(self, is_flying: bool = False):
+                if is_flying:
+                    return Alert("critical", "Görüntü Dondu", "Akış kesildi.")
+                return None
+
+        hw = HealthPollWorker(
+            AppConfig(),
+            adb=types.SimpleNamespace(),  # type: ignore[arg-type]
+            dualsense=types.SimpleNamespace(),  # type: ignore[arg-type]
+            health=_StubHealth(),  # type: ignore[arg-type]
+            tracker=types.SimpleNamespace(device="cpu"),  # type: ignore[arg-type]
+        )
+        hw.set_context(is_demo=False, is_flying=True, frame_w=1280, frame_h=720, is_streaming=True)
+        _, alert = hw.get_latest()
+        self.assertEqual(alert.severity, "critical")
+        self.assertEqual(alert.title, "Görüntü Dondu")
+
+    def test_inference_worker_clear_generation_drops_stale_inflight_result(self) -> None:
+        import threading
+        import time
+        import numpy as np
+        from core.desktop_workers import InferenceWorker
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _SlowTracker:
+            models_ready = True
+
+            def update(self, _frame, frame_ts=0.0):
+                entered.set()
+                release.wait(timeout=1.0)
+                return vision_mod.TrackResult(
+                    detections=[vision_mod.Detection(77, 0, "Insan", 0.9, 10, 10, 50, 90)],
+                    locked_target=None,
+                    target_lost=False,
+                    missing_duration_sec=0.0,
+                    seq=99,
+                )
+
+        iw = InferenceWorker(_SlowTracker())  # type: ignore[arg-type]
+        iw.start()
+        try:
+            iw.submit_frame(np.zeros((64, 64, 3), dtype=np.uint8), frame_ts=1.0)
+            self.assertTrue(entered.wait(timeout=1.0))
+            iw.clear_latest_result()
+            release.set()
+            time.sleep(0.10)
+            res, _, _ = iw.get_latest_result()
+            self.assertEqual(res.detections, [])
+        finally:
+            iw.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

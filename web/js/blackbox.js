@@ -11,10 +11,11 @@ export class BlackboxBuffer {
   }
 
   push(frame) {
-    if (this.frames.length >= MAX_BLACKBOX_FRAMES) {
-      this.frames.shift();
-    }
     this.frames.push(frame);
+    // Batch-trim to avoid O(n) shift() on every 60 Hz frame once full
+    if (this.frames.length > MAX_BLACKBOX_FRAMES + 512) {
+      this.frames = this.frames.slice(this.frames.length - MAX_BLACKBOX_FRAMES);
+    }
   }
 
   getFrames() {

@@ -10,7 +10,12 @@ export async function createSceneViewController(canvasEl, options = {}) {
   if (!SCENE_VIEW_ENABLED || !canvasEl) return null;
   const renderer = new SceneViewRenderer(canvasEl, options);
   const tracker = new SceneObjectTracker();
-  await renderer.initAssets();
+  try {
+    await renderer.initAssets();
+  } catch (err) {
+    renderer.dispose();
+    throw err;
+  }
 
   let lastDetRef = null;
   let lastDetTime = 0;
@@ -39,7 +44,7 @@ export async function createSceneViewController(canvasEl, options = {}) {
           opts.dronePose ?? null,
         );
       } else {
-        tracks = tracker.predictStep(dtSec, camCfg?.syncOffsetMs ?? 0, opts.dronePose ?? null);
+        tracks = tracker.predictStep(dtSec, camCfg?.syncOffsetMs ?? 0, opts.dronePose ?? null, nowMs);
       }
       renderer.setLandmarks(opts.landmarks, opts.dronePos, opts.droneYawRad, opts.showLandmarks);
       return renderer.render(tracks, camCfg, dtSec, nowMs, {

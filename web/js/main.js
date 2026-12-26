@@ -607,10 +607,10 @@ const wsClient = new GcsWsClient({
         post_slew_roll: state.liveRightStick.x,
         post_slew_throttle: state.liveLeftStick.y,
         cmd_jerk: state.liveCmdJerk,
-        adb_left_x: ldx,
-        adb_left_y: ldy,
-        adb_right_x: rdx,
-        adb_right_y: rdy,
+        adb_left_x: state.liveLeftStick.dx,
+        adb_left_y: state.liveLeftStick.dy,
+        adb_right_x: state.liveRightStick.dx,
+        adb_right_y: state.liveRightStick.dy,
         bookmark: false,
         environment: 'live_ws',
         profile: state.profile || 'CINEMATIC',
@@ -643,7 +643,10 @@ const wsClient = new GcsWsClient({
 });
 
 function sendWs(cmd, payload = {}, cb = null) {
-  if (state.operatingMode === 'simulator' || (modeSwitchPending && cmd !== 'stop_control')) {
+  if (
+    state.operatingMode === 'simulator' ||
+    (modeSwitchPending && cmd !== 'stop_control' && cmd !== 'emergency_stop')
+  ) {
     if (cb) cb({ ok: false, reason: 'simulator', d: {} });
     return false;
   }
@@ -902,16 +905,60 @@ function handleEmergencyStop() {
         body: JSON.stringify({ action: 'cancel' }),
       }).catch(() => {});
     }
+    blackbox.addBookmarkToLatest('ACİL DURDURMA / HOVER');
+    state.bookmarkCount++;
+    valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
+    showToast('ACİL DURDURMA — Tüm eksenler sıfırlandı (HOVER)');
   } else {
     state.liveLeftStick = { x: 0, y: 0, dx: 0, dy: 0 };
     state.liveRightStick = { x: 0, y: 0, dx: 0, dy: 0 };
-    sendWs('emergency_stop');
-  }
+    blackbox.addBookmarkToLatest('ACİL DURDURMA / HOVER');
+    state.bookmarkCount++;
+    valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
 
-  blackbox.addBookmarkToLatest('ACİL DURDURMA / HOVER');
-  state.bookmarkCount++;
-  valBookmarkCount.textContent = `${state.bookmarkCount} işaret`;
-  showToast('ACİL DURDURMA — Tüm eksenler sıfırlandı (HOVER)');
+    let confirmed = false;
+    const confirmHover = () => {
+      if (confirmed) return;
+      confirmed = true;
+      showToast('ACİL DURDURMA — Tüm eksenler sıfırlandı (HOVER)');
+    };
+    const fireHttpFallback = () =>
+      fetch('/api/emergency_hover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        keepalive: true,
+      })
+        .then((res) => (res && res.ok ? res.json().catch(() => ({ ok: true })) : { ok: false }))
+        .then((data) => {
+          if (data && data.ok !== false) {
+            confirmHover();
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+
+    const wsSent = sendWs('emergency_stop', {}, (ack) => {
+      if (ack && ack.ok) {
+        confirmHover();
+      } else if (!confirmed) {
+        fireHttpFallback().then((httpOk) => {
+          if (!httpOk && !confirmed) {
+            showToast('Acil durdurma iletilemedi — kontrolü devralın!', true);
+          }
+        });
+      }
+    });
+
+    if (!wsSent) {
+      fireHttpFallback().then((httpOk) => {
+        if (!httpOk && !confirmed) {
+          showToast('Acil durdurma iletilemedi — kontrolü devralın!', true);
+        }
+      });
+    }
+  }
 }
 
 function handleBookmark() {
@@ -1130,6 +1177,7 @@ btnWsConnect.addEventListener('click', () => {
   ) {
     wsClient.disconnect(true);
     state.mjpegReady = false;
+    state.mjpegImg.src = '';
     state.mjpegImg.removeAttribute('src');
     return;
   }
@@ -1826,7 +1874,7 @@ function openModal(modalEl) {
   lastFocusedBeforeModal = /** @type {HTMLElement | null} */ (document.activeElement);
   modalEl.hidden = false;
   const focusables = modalEl.querySelectorAll(
-    'button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
+    'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
   );
   if (focusables.length > 0) {
     /** @type {HTMLElement} */ (focusables[0]).focus();
@@ -1863,7 +1911,7 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Tab') {
       const focusables = Array.from(
         activeModal.querySelectorAll(
-          'button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
+          'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
         ),
       );
       if (focusables.length === 0) return;
@@ -1903,7 +1951,10 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (matchesShortcut(e.key, state.shortcuts.toggle_tracking) && !e.repeat) {
+  if (matchesShortcut(e.key, state.shortcuts.toggle_tracking) && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (e.key === ' ' && (tag === 'BUTTON' || tag === 'SUMMARY')) {
+      return;
+    }
     e.preventDefault();
     if (state.operatingMode === 'live_ws') {
       triggerLiveToggleTracking();
@@ -1991,7 +2042,12 @@ function refreshBlackboxModal() {
     summary.bookmarks.forEach((bm, idx) => {
       const item = document.createElement('div');
       item.className = 'bookmark-item';
-      item.innerHTML = `<span>#${idx + 1} · ${bm.note}</span><span class="tabular-val bookmark-meta">+${bm.relSec.toFixed(2)}s · ${bm.flight_mode}</span>`;
+      const leftSpan = document.createElement('span');
+      leftSpan.textContent = `#${idx + 1} · ${bm.note ?? ''}`;
+      const rightSpan = document.createElement('span');
+      rightSpan.className = 'tabular-val bookmark-meta';
+      rightSpan.textContent = `+${bm.relSec.toFixed(2)}s · ${bm.flight_mode ?? ''}`;
+      item.append(leftSpan, rightSpan);
       bmList.appendChild(item);
     });
   }
@@ -2440,6 +2496,8 @@ function updateSimulationYolo(now) {
         simYoloInFlight = false;
         return;
       }
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 1800) : null;
       try {
         const res = await fetch('/api/sim/infer', {
           method: 'POST',
@@ -2448,6 +2506,7 @@ function updateSimulationYolo(now) {
             'X-Allowed-Classes': [...state.allowedClasses].join(','),
           },
           body: blob,
+          signal: ctrl?.signal,
         });
         if (!res.ok) {
           if (reqEpoch === simInferEpoch) {
@@ -2477,6 +2536,7 @@ function updateSimulationYolo(now) {
         state.simYoloDetections = null;
         state.simYoloReason = 'network_error';
       } finally {
+        if (timer !== null) clearTimeout(timer);
         simYoloInFlight = false;
       }
     },
@@ -2854,22 +2914,35 @@ let tabHoverSent = false;
 function triggerTabCloseHover() {
   if (tabHoverSent) return;
   tabHoverSent = true;
+  const wasSim = state.operatingMode === 'simulator';
   state.isTracking = false;
   state.preApproachActive = false;
   state.simRthActive = false;
   state.simYoloLockedId = null;
   if (state.wsStatus === 'connected') {
     try {
-      wsClient.sendCommand(state.operatingMode === 'simulator' ? 'stop_control' : 'emergency_stop', {});
+      wsClient.sendCommand(wasSim ? 'stop_control' : 'emergency_stop', {});
     } catch {}
   }
-  try {
-    navigator.sendBeacon?.('/api/emergency_hover', '{}');
-  } catch {}
+  if (!wasSim) {
+    try {
+      const payload = new Blob(['{}'], { type: 'application/json' });
+      navigator.sendBeacon?.('/api/emergency_hover', payload);
+    } catch {}
+  }
 }
 
 window.addEventListener('pagehide', triggerTabCloseHover);
 window.addEventListener('beforeunload', triggerTabCloseHover);
+document.addEventListener('visibilitychange', () => {
+  if (
+    document.visibilityState === 'hidden' &&
+    state.operatingMode === 'live_ws' &&
+    (state.isTracking || state.liveRth?.active)
+  ) {
+    handleEmergencyStop();
+  }
+});
 window.addEventListener('pageshow', () => {
   tabHoverSent = false;
 });

@@ -22,11 +22,16 @@ HAS_WEB_DEPS = (
     and importlib.util.find_spec("uvicorn") is not None
     and importlib.util.find_spec("websockets") is not None
 )
+HAS_HTTPX = importlib.util.find_spec("httpx") is not None
+HAS_REAL_CV2_NP = (
+    importlib.util.find_spec("cv2") is not None
+    and importlib.util.find_spec("numpy") is not None
+)
 
 # Allow importing engine/server when optional desktop/cv deps aren't in this Python
 for mod_name, attrs in (
     ("cv2", {}),
-    ("numpy", {"zeros": lambda *_a, **_k: None, "ndarray": object, "uint8": int}),
+    ("numpy", {"zeros": lambda *_a, **_k: None, "full": lambda *_a, **_k: None, "ndarray": object, "uint8": int}),
     (
         "pygame",
         {
@@ -657,9 +662,6 @@ class TestWebServer(unittest.TestCase):
         self.assertEqual(self.engine.cmds[-1].name, "emergency_stop")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class TestPreviewNotifications(unittest.TestCase):
     def test_waiters_wake_on_frame_cancel_and_shutdown(self) -> None:
         from server.video import PreviewEncoder
@@ -685,6 +687,7 @@ class TestPreviewNotifications(unittest.TestCase):
             self.assertEqual(len(preview._waiters), 0)
         asyncio.run(check())
 
+    @unittest.skipUnless(HAS_REAL_CV2_NP, "cv2 and numpy required for JPEG preview encoding")
     def test_encoder_publishes_jpeg_to_waiter(self) -> None:
         import numpy as np
         from server.video import PreviewEncoder
@@ -774,6 +777,7 @@ class TestPhase4UploadAndLock(unittest.TestCase):
             kernel.GetLastError = lambda: 87
             self.assertFalse(process_lock._is_pid_alive(100))
 
+    @unittest.skipUnless(HAS_WEB_DEPS and HAS_HTTPX, "fastapi/uvicorn/websockets/httpx required")
     def test_server_logs_upload_rtt_and_diagnostics(self) -> None:
         from unittest.mock import patch
         from fastapi.testclient import TestClient
@@ -863,3 +867,83 @@ else:
             self.assertEqual(sum("acquired" in out for out in outputs), 1)
             self.assertEqual(sum("rejected" in out for out in outputs), 4)
             self.assertFalse((root / ".neo_autonomy.lock").exists())
+
+
+class TestAuditPhase4ServerSecurity(unittest.TestCase):
+    def test_preview_encoder_survives_frame_getter_exception(self) -> None:
+        from server.video import PreviewEncoder
+
+        calls = {"n": 0}
+
+        def _flaky_getter():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient frame error")
+            return (None, 0, 0.0)
+
+        preview = PreviewEncoder(_flaky_getter, target_fps=30)
+        preview.add_client()
+        preview.start()
+        try:
+            time.sleep(0.12)
+            self.assertTrue(preview._thread is not None and preview._thread.is_alive())
+            self.assertGreaterEqual(calls["n"], 2)
+        finally:
+            preview.remove_client()
+            preview.stop()
+
+    def test_measure_scene_perf_reads_preview_key(self) -> None:
+        from unittest.mock import patch
+        from tools import measure_scene_perf
+
+        fake_diag = json.dumps(
+            {
+                "system": {"proc_cpu_pct": 12.5, "proc_ram_mb": 140.0},
+                "preview": {"encode_ms": 3.5, "preview_fps": 28.0, "clients": 1},
+            }
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                return fake_diag
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp()):
+            res = measure_scene_perf.poll_diag("http://127.0.0.1:8000", "neo_session=abc", 1, 0.0)
+        self.assertEqual(res["encode_avg_ms"], 3.5)
+        self.assertEqual(res["preview_fps_avg"], 28.0)
+        self.assertEqual(res["clients_max"], 1)
+
+    @unittest.skipUnless(HAS_WEB_DEPS and HAS_HTTPX, "fastapi/uvicorn/websockets/httpx required")
+    def test_single_use_bootstrap_origin_and_nan_validation(self) -> None:
+        from fastapi.testclient import TestClient
+        from server.app import create_app
+
+        port, token = 46782, generate_session_token()
+        engine = _StubEngine()
+        app = create_app(engine, port=port, session_token=token)
+        with TestClient(app, base_url=f"http://127.0.0.1:{port}") as client:
+            r1 = client.get(f"/?token={token}", follow_redirects=False)
+            self.assertEqual(r1.status_code, 302)
+            # Second bootstrap attempt with same token must fail (single-use)
+            r2 = client.get(f"/?token={token}", follow_redirects=False)
+            self.assertEqual(r2.status_code, 401)
+            # Cross-origin POST must be rejected (403)
+            r_orig = client.post(
+                "/api/emergency_hover",
+                headers={"Origin": "http://127.0.0.1:9999"},
+                json={},
+            )
+            self.assertEqual(r_orig.status_code, 403)
+            # Invalid Host must be rejected (403)
+            r_host = client.get("/api/diag", headers={"Host": "evil.example.com"})
+            self.assertEqual(r_host.status_code, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

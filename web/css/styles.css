@@ -426,12 +426,25 @@ textarea:focus-visible {
   top: 78px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 28;
+  z-index: 35;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
   pointer-events: none;
+}
+
+@media (max-width: 1360px) {
+  .top-floating-bar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+}
+
+@media (max-width: 640px) {
+  .floating-banner-stack {
+    top: 136px;
+  }
 }
 
 .floating-banner {

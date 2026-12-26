@@ -169,7 +169,13 @@ export class SceneViewRenderer {
   async initAssets() {
     const manifest = await loadSceneManifest();
     const { resolved } = await loadSceneAssets(THREE, GLTFLoader, manifest, this.onWarning);
-    if (this.disposed) return;
+    if (this.disposed) {
+      for (const entry of Object.values(resolved)) {
+        entry.geometry?.dispose?.();
+        entry.material?.dispose?.();
+      }
+      return;
+    }
 
     for (const [clsName, entry] of Object.entries(resolved)) {
       const im = new THREE.InstancedMesh(entry.geometry, entry.material, 40);
@@ -198,6 +204,11 @@ export class SceneViewRenderer {
     if (!this.canvas || this.disposed) return;
     const w = Math.max(240, window.innerWidth);
     const h = Math.max(180, window.innerHeight);
+    if (this._lastW !== w || this._lastH !== h) {
+      this._lastW = w;
+      this._lastH = h;
+      this.renderer.setSize(w, h, false);
+    }
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
@@ -249,6 +260,11 @@ export class SceneViewRenderer {
 
     const w = Math.max(240, window.innerWidth);
     const h = Math.max(180, window.innerHeight);
+    if (this._lastW !== w || this._lastH !== h) {
+      this._lastW = w;
+      this._lastH = h;
+      this.renderer.setSize(w, h, false);
+    }
     const rawCamH = Number(camCfg?.camHeightM);
     const camH = clamp(Number.isFinite(rawCamH) ? rawCamH : 3.5, 0.5, 60);
     const rawPitch = Number(camCfg?.pitchRad);
@@ -419,8 +435,10 @@ export class SceneViewRenderer {
     for (const pool of this.instancedPools.values()) {
       pool.mesh.geometry?.dispose();
       pool.mesh.material?.dispose();
+      pool.mesh.dispose?.();
     }
     this.instancedPools.clear();
+    this.keyLight?.shadow?.map?.dispose?.();
     const disposeObjectTree = (obj) => {
       if (!obj) return;
       obj.traverse?.((child) => {

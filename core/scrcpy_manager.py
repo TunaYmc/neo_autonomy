@@ -388,13 +388,24 @@ class ScrcpyManager:
         self._cached_bounds_ts = 0.0
         self.is_running = False
         if self._scrcpy_proc is not None:
-            try:
-                self._scrcpy_proc.terminate()
-                self._scrcpy_proc.wait(timeout=1.5)
-            except (OSError, subprocess.SubprocessError):
-                self._scrcpy_proc.kill()
-            finally:
+            lock = getattr(self, "_lifecycle_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._lifecycle_lock = lock
+            with lock:
+                self._intentional_stop = True
+                proc = self._scrcpy_proc
                 self._scrcpy_proc = None
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
 
     def start_demo_video(self, video_path: str) -> bool:
         """Open a demo video (.mp4/.mov/.avi) or static image (.png/.jpg/.webp/.bmp)."""
@@ -463,6 +474,10 @@ class ScrcpyManager:
             bounds = self._find_bounds_macos()
         elif sys.platform == "win32":
             bounds = self._find_bounds_windows()
+        else:
+            if not getattr(self, "_logged_linux_unsupported", False):
+                self._logged_linux_unsupported = True
+                print("[SCRCPY-WARN] Linux pencere yakalama desteklenmiyor; --source direct kullanin.")
 
         if bounds is not None:
             self._cached_bounds = bounds
@@ -476,6 +491,8 @@ class ScrcpyManager:
         if self._scrcpy_proc is None:
             return None
         if self._scrcpy_proc.poll() is not None:
+            if getattr(self, "_intentional_stop", False):
+                return None
             if not self._tried_minimal_fallback:
                 self._tried_minimal_fallback = True
                 print("[SCRCPY-FALLBACK] Minimal argumanlarla yeniden deneniyor...")
@@ -570,6 +587,8 @@ class ScrcpyManager:
             return None
 
         if self._scrcpy_proc.poll() is not None:
+            if getattr(self, "_intentional_stop", False):
+                return None
             if not self._tried_minimal_fallback:
                 self._tried_minimal_fallback = True
                 print("[SCRCPY-FALLBACK] Minimal argumanlarla yeniden deneniyor...")
@@ -630,10 +649,12 @@ class ScrcpyManager:
                     kernel32.CloseHandle(snap)
                 return pids, exe_map
 
-            # 1. Fast-path: direct FindWindowW by exact window title (must be visible)
+            # 1. Fast-path: direct FindWindowW by exact window title (restore if minimized/iconic)
             hwnd = user32.FindWindowW(None, self.window_title)
             if hwnd and not user32.IsWindowVisible(hwnd):
                 hwnd = None
+            if hwnd and user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
 
             # 2. Fallback: EnumWindows for visible scrcpy* / target PID / title,
             #    then visible large (>=200x200) SDL* window (excluding own Python PID)
@@ -867,7 +888,12 @@ class ScrcpyManager:
             bmi.biBitCount = 32
             bmi.biCompression = 0  # BI_RGB
 
-            buf = ctypes.create_string_buffer(width * height * 4)
+            buf_size = width * height * 4
+            cached_buf = getattr(self, "_win_gdi_buf", None)
+            if cached_buf is None or len(cached_buf) != buf_size:
+                cached_buf = ctypes.create_string_buffer(buf_size)
+                self._win_gdi_buf = cached_buf
+            buf = cached_buf
             lines = gdi32.GetDIBits(
                 mem_dc, hbmp, 0, height, buf, ctypes.byref(bmi), 0
             )

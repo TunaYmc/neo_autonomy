@@ -131,6 +131,23 @@ async def save_async_streamed_upload(upload_dir: Path, original_name: str, chunk
         rand_name = f"demo_{secrets.token_hex(12)}{ext}"
         os.replace(temp_path, upload_dir / rand_name)
         temp_path = None
+        # Prune oldest uploaded files beyond 10 files or 1 GB total directory quota
+        try:
+            existing = sorted(
+                (p for p in upload_dir.glob("demo_*") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+            )
+            total_bytes = sum(p.stat().st_size for p in existing)
+            while (len(existing) > 10 or total_bytes > 4 * MAX_UPLOAD_BYTES) and len(existing) > 1:
+                oldest = existing.pop(0)
+                try:
+                    sz = oldest.stat().st_size
+                    oldest.unlink(missing_ok=True)
+                    total_bytes -= sz
+                except OSError:
+                    break
+        except OSError:
+            pass
         return (True, rand_name, "ok")
     except OSError:
         return (False, "", "write_failed")

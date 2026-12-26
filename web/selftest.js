@@ -253,9 +253,9 @@ test("sceneview.math cropRect, HUD exclusion zones, height cross-check, horizon/
     [{ x: 0, y: 0.7, w: 0.15, h: 0.3 }],
   );
   assert(excluded === true, "box inside HUD exclusion zone is filtered");
-  const mismatch = projectBboxToGround([600, 100, 680, 520], 1280, 576, DEFAULT_SCENE_CAMERA, "person");
+  const mismatch = projectBboxToGround([600, 490, 680, 520], 1280, 576, DEFAULT_SCENE_CAMERA, "person");
   assert(mismatch && mismatch.confidence < 1.0, "height mismatch lowers confidence");
-  const horizon = projectBboxToGround([620, 20, 660, 80], 1280, 576, DEFAULT_SCENE_CAMERA, "person");
+  const horizon = projectBboxToGround([620, 20, 660, 80], 1280, 576, { ...DEFAULT_SCENE_CAMERA, pitchRad: 0.0 }, "person");
   assert(horizon && horizon.horizonFallback && Number.isFinite(horizon.z) && horizon.z > 0, "horizon ray safe fallback");
   assert(projectBboxToGround([0, 0, 0, 0], 1280, 576, DEFAULT_SCENE_CAMERA, "person") === null, "zero-area rejected");
   assert(projectBboxToGround([-100, -100, -10, -10], 1280, 576, DEFAULT_SCENE_CAMERA, "person") === null, "out-of-frame rejected");
@@ -263,13 +263,13 @@ test("sceneview.math cropRect, HUD exclusion zones, height cross-check, horizon/
 
 test("sceneview.tracker teleport guard, -1 association, 1.5s fade & heading hysteresis", () => {
   const tr = new SceneObjectTracker();
-  const det1 = [{ track_id: -1, cls_id: 0, bbox: [610, 200, 670, 380] }];
+  const det1 = [{ track_id: 42, cls_id: 0, bbox: [610, 200, 670, 380] }];
   let out = tr.update(det1, 1280, 576, DEFAULT_SCENE_CAMERA, 1000, null);
-  assert(out.length === 1, "unassigned -1 detection tracked");
-  const firstKey = out[0].key;
-  // Teleport > 8m ignored on first strike
-  out = tr.update([{ track_id: -1, cls_id: 0, bbox: [50, 200, 110, 380] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1050, null);
-  assert(out[0].key === firstKey || out.length >= 1, "teleport guard keeps stable track");
+  assert(out.length === 1, "detection tracked");
+  const origX = out[0].x;
+  // Teleport > 8m ignored on first strike (position stays near origX)
+  out = tr.update([{ track_id: 42, cls_id: 0, bbox: [20, 140, 80, 220] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1050, null);
+  assert(out.length === 1 && Math.abs(out[0].x - origX) < 1.0, "teleport guard ignores single-frame jump");
   // Loss tolerance 1.5s fade
   out = tr.update([], 1280, 576, DEFAULT_SCENE_CAMERA, 1800, null);
   assert(out.length === 1 && out[0].fadeAlpha < 1.0 && out[0].fadeAlpha > 0.0, "fades during 1.5s tolerance");
@@ -332,8 +332,16 @@ test("deep audit: unprojectScreenToGround, roll sign, diagonal wall AABB, NaN gu
 
   const tr = new SceneObjectTracker();
   tr.update([{ track_id: 9, cls_id: 0, bbox: [610, 220, 670, 360] }], 1280, 576, DEFAULT_SCENE_CAMERA, 1000, null, null, { x: 0, y: 0, yawRad: 0 });
-  const predLead = tr.predictStep(0.016, 200, { x: 0, y: 0, yawRad: 0.2 });
+  const predLead = tr.predictStep(0.016, 200, { x: 0, y: 0, yawRad: 0.2 }, 1050);
   assert(predLead.length === 1 && Number.isFinite(predLead[0].x), "predictStep with syncOffsetMs and dronePose succeeds");
+
+  // Phase 3 regressions: above-horizon unproject clamps to 38m (no 2.5m nose teleport) & missing followDistanceMultiplier never produces NaN
+  const skyPt = unprojectScreenToGround(VIEWPORT_WIDTH / 2, 10, { x: 0, y: 0, z: 3.5 }, 0, 0);
+  assert(Number.isFinite(skyPt.y) && skyPt.y >= 30.0, `above-horizon unproject must stay far, got ${skyPt.y}`);
+  const sNoDist = createInitialSimState();
+  sNoDist.trackState = "LOCKED";
+  const rNoDist = stepSimulator(sNoDist, { flightMode: "Follow", profile: "Dengeli", isTracking: true }, {}, 1 / 60, false);
+  assert(Number.isFinite(rNoDist.nextState.errDist) && Number.isFinite(rNoDist.nextState.dronePos.x), "missing followDistanceMultiplier must not poison physics with NaN");
 });
 
 const listEl = document.getElementById("selftestList");

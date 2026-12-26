@@ -126,6 +126,7 @@ export class SceneObjectTracker {
           wvy: 0,
           hasWorld: hasPose,
           yawRad: 0,
+          worldYawRad: 0,
           hasHeading: false,
           confidence: proj.confidence,
           fadeAlpha: 1.0,
@@ -146,7 +147,6 @@ export class SceneObjectTracker {
       // Teleport guard: ignore single-frame >8 m jumps unless confirmed twice consecutively
       if (jumpDist > TELEPORT_JUMP_M && prev.teleportStrike < 1) {
         prev.teleportStrike += 1;
-        prev.lastSeenMs = nowMs;
         prev.isLocked = isIdLocked;
         continue;
       }
@@ -203,20 +203,47 @@ export class SceneObjectTracker {
       prev.lastSeenMs = nowMs;
       prev.fadeAlpha = Math.min(1.0, prev.fadeAlpha + 0.35);
 
-      const speed = Math.hypot(prev.vx, prev.vz);
+      const droneYawSafe = hasPose && Number.isFinite(dronePose.yawRad) ? dronePose.yawRad : 0;
+      const speed = hasPose && prev.hasWorld
+        ? Math.hypot(prev.wvx, prev.wvy)
+        : Math.hypot(prev.vx, prev.vz);
       if (speed >= MIN_HEADING_SPEED_MS) {
-        const targetYaw = Math.atan2(prev.vx, prev.vz);
-        if (!prev.hasHeading) {
-          prev.yawRad = targetYaw;
-          prev.hasHeading = true;
+        if (hasPose && prev.hasWorld) {
+          const targetWorldYaw = Math.atan2(prev.wvx, prev.wvy);
+          if (!prev.hasHeading) {
+            prev.worldYawRad = targetWorldYaw;
+            prev.hasHeading = true;
+          } else {
+            let diff = targetWorldYaw - prev.worldYawRad;
+            while (diff > Math.PI) diff -= 2 * Math.PI;
+            while (diff < -Math.PI) diff += 2 * Math.PI;
+            if (Math.abs(diff) > 0.12) {
+              prev.worldYawRad += diff * 0.25;
+            }
+          }
+          let relYaw = prev.worldYawRad - droneYawSafe;
+          while (relYaw > Math.PI) relYaw -= 2 * Math.PI;
+          while (relYaw < -Math.PI) relYaw += 2 * Math.PI;
+          prev.yawRad = relYaw;
         } else {
-          let diff = targetYaw - prev.yawRad;
-          while (diff > Math.PI) diff -= 2 * Math.PI;
-          while (diff < -Math.PI) diff += 2 * Math.PI;
-          if (Math.abs(diff) > 0.12) {
-            prev.yawRad += diff * 0.25;
+          const targetYaw = Math.atan2(prev.vx, prev.vz);
+          if (!prev.hasHeading) {
+            prev.yawRad = targetYaw;
+            prev.hasHeading = true;
+          } else {
+            let diff = targetYaw - prev.yawRad;
+            while (diff > Math.PI) diff -= 2 * Math.PI;
+            while (diff < -Math.PI) diff += 2 * Math.PI;
+            if (Math.abs(diff) > 0.12) {
+              prev.yawRad += diff * 0.25;
+            }
           }
         }
+      } else if (hasPose && prev.hasWorld && prev.hasHeading) {
+        let relYaw = prev.worldYawRad - droneYawSafe;
+        while (relYaw > Math.PI) relYaw -= 2 * Math.PI;
+        while (relYaw < -Math.PI) relYaw += 2 * Math.PI;
+        prev.yawRad = relYaw;
       }
     }
 
@@ -226,9 +253,12 @@ export class SceneObjectTracker {
       }
     }
 
-    // Apply 1.5s loss tolerance & fade out missing tracks
+    // Apply 1.5s loss tolerance & fade out missing tracks; clear stale lock if another ID is locked
     for (const [k, tr] of this.tracks) {
       if (matchedKeys.has(k)) continue;
+      if (lockedTrackId !== null && tr.trackId !== lockedTrackId) {
+        tr.isLocked = false;
+      }
       const missingMs = nowMs - tr.lastSeenMs;
       if (missingMs > LOST_TOLERANCE_MS) {
         this.tracks.delete(k);
@@ -241,13 +271,24 @@ export class SceneObjectTracker {
     return this.getSortedTracks(camCfg?.syncOffsetMs ?? 0);
   }
 
-  predictStep(dtSec = 0.016, syncOffsetMs = 0, dronePose = null) {
+  predictStep(dtSec = 0.016, syncOffsetMs = 0, dronePose = null, nowMs = null) {
     const dt = clamp(Number(dtSec) || 0.016, 0.004, 0.05);
     const damp = Math.pow(0.92, dt * 60);
     const hasPose = Boolean(dronePose && Number.isFinite(dronePose.x) && Number.isFinite(dronePose.y));
-    const sinY = hasPose ? Math.sin(dronePose.yawRad || 0) : 0;
-    const cosY = hasPose ? Math.cos(dronePose.yawRad || 0) : 1;
-    for (const tr of this.tracks.values()) {
+    const yaw = hasPose && Number.isFinite(dronePose.yawRad) ? dronePose.yawRad : 0;
+    const sinY = hasPose ? Math.sin(yaw) : 0;
+    const cosY = hasPose ? Math.cos(yaw) : 1;
+    for (const [k, tr] of this.tracks) {
+      if (nowMs !== null && Number.isFinite(nowMs)) {
+        const missingMs = nowMs - tr.lastSeenMs;
+        if (missingMs > LOST_TOLERANCE_MS) {
+          this.tracks.delete(k);
+          continue;
+        }
+        if (missingMs > 120) {
+          tr.fadeAlpha = clamp(1 - missingMs / LOST_TOLERANCE_MS, 0.05, 1.0);
+        }
+      }
       if (hasPose && tr.hasWorld) {
         tr.wx += tr.wvx * dt;
         tr.wy += tr.wvy * dt;
@@ -259,6 +300,12 @@ export class SceneObjectTracker {
         tr.z = dx * sinY + dy * cosY;
         tr.vx = tr.wvx * cosY - tr.wvy * sinY;
         tr.vz = tr.wvx * sinY + tr.wvy * cosY;
+        if (tr.hasHeading) {
+          let relYaw = (tr.worldYawRad || 0) - yaw;
+          while (relYaw > Math.PI) relYaw -= 2 * Math.PI;
+          while (relYaw < -Math.PI) relYaw += 2 * Math.PI;
+          tr.yawRad = relYaw;
+        }
       } else {
         tr.x += tr.vx * dt;
         tr.z += tr.vz * dt;

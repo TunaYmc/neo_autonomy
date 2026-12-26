@@ -267,7 +267,8 @@ export class Simulator3D {
     const wall = sim.occlusionWall;
     this.wall.visible = Boolean(wall);
     if (wall) { this.wall.position.set(-wall.x, wall.z, wall.y); this.wall.scale.set(wall.sx, wall.sz, wall.sy); this.wall.rotation.y = -wall.yaw || 0; }
-    const p = sim.dronePos, yaw = sim.droneYawRad || 0;
+    const p = sim.dronePos, yaw = Number.isFinite(sim.droneYawRad) ? sim.droneYawRad : 0;
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return false;
     const pitch = GIMBAL_PITCH_RAD + (sim.dronePitchDeg || 0) * Math.PI / 180 * .35;
     this.camera.position.set(-p.x, p.z, p.y);
     this.camera.up.set(0, 1, 0);
@@ -285,11 +286,26 @@ export class Simulator3D {
     }
     this.mixers.forEach((m) => m.mixer?.stopAllAction?.());
     this.mixers = [];
-    this.scene?.traverse?.((obj) => {
-      obj.geometry?.dispose?.();
-      if (Array.isArray(obj.material)) obj.material.forEach((m) => m?.dispose?.());
-      else obj.material?.dispose?.();
-    });
+    const disposeMat = (m) => {
+      if (!m) return;
+      for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap']) {
+        m[k]?.dispose?.();
+      }
+      m.dispose?.();
+    };
+    const disposeTree = (root) => {
+      root?.traverse?.((obj) => {
+        obj.geometry?.dispose?.();
+        if (Array.isArray(obj.material)) obj.material.forEach(disposeMat);
+        else disposeMat(obj.material);
+      });
+    };
+    disposeTree(this.scene);
+    if (this.models) {
+      disposeTree(this.models.person);
+      disposeTree(this.models.car);
+    }
+    this.sun?.shadow?.map?.dispose?.();
     this.groups.clear();
     this.renderer?.dispose?.();
   }

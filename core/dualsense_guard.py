@@ -63,10 +63,49 @@ class DualSenseGuard:
         self._manual_was_active: bool = False
         self._latest_axes: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._latest_manual_active: bool = False
+        self._axis_indices: Tuple[int, int, int, int] = self._ANALOG_AXES
         self._poll_counter: int = 0
         self._lock = threading.Lock()
 
         self._init_pygame_and_joystick()
+
+    def _calibrate_axis_mapping(self) -> None:
+        """Detect Linux/BT raw HID DualSense layout where Axis 2 is L2 trigger resting at -1.0."""
+        self._axis_indices = self._ANALOG_AXES
+        if self.joystick is None:
+            return
+        try:
+            num_axes = int(self.joystick.get_numaxes())
+            if num_axes >= 6:
+                a2 = float(self.joystick.get_axis(2))
+                a3 = float(self.joystick.get_axis(3))
+                a4 = float(self.joystick.get_axis(4))
+                if a2 <= -0.85 and abs(a3) < 0.35 and abs(a4) < 0.35:
+                    self._axis_indices = (0, 1, 3, 4)
+        except Exception:
+            self._axis_indices = self._ANALOG_AXES
+
+    def _handle_disconnect(self) -> None:
+        """Atomically clear controller state and arm disconnect failsafe event."""
+        with self._lock:
+            was_connected = self._connected
+            self._connected = False
+            self._latest_axes = (0.0, 0.0, 0.0, 0.0)
+            self._latest_manual_active = False
+            if was_connected:
+                self._disconnect_pending = True
+        self.joystick = None
+        self._axis_indices = self._ANALOG_AXES
+        self._override_latched = False
+        self._prev_estop_pressed = False
+        self._rth_hold_start_ts = None
+        self._rth_wait_release = False
+        self._prev_triangle_pressed = False
+        self._prev_pilot_save_pressed = False
+        if self._manual_was_active:
+            self._manual_was_active = False
+            if self._on_manual_sticks is not None:
+                self._on_manual_sticks(0.0, 0.0, 0.0, 0.0, False)
 
     def _init_pygame_and_joystick(self) -> None:
         """Initialize pygame + joystick on the Main Thread and attach controller 0 if present."""
@@ -81,6 +120,7 @@ class DualSenseGuard:
             if pygame.joystick.get_count() > 0:
                 self.joystick = pygame.joystick.Joystick(0)
                 self.joystick.init()
+                self._calibrate_axis_mapping()
                 with self._lock:
                     self._connected = True
                 print("[DUALSENSE] Baglandi")
@@ -102,6 +142,7 @@ class DualSenseGuard:
             self._autonomous_active = active
             if active:
                 self._manual_was_active = False
+                self._override_latched = False
 
     def is_connected(self) -> bool:
         with self._lock:
@@ -263,24 +304,7 @@ class DualSenseGuard:
             count = pygame.joystick.get_count()
             if count == 0:
                 if self._connected or self._manual_was_active:
-                    was_connected = self._connected
-                    with self._lock:
-                        self._connected = False
-                        self._latest_axes = (0.0, 0.0, 0.0, 0.0)
-                        self._latest_manual_active = False
-                        if was_connected:
-                            self._disconnect_pending = True
-                    self.joystick = None
-                    self._override_latched = False
-                    self._prev_estop_pressed = False
-                    self._rth_hold_start_ts = None
-                    self._rth_wait_release = False
-                    self._prev_triangle_pressed = False
-                    self._prev_pilot_save_pressed = False
-                    if self._manual_was_active:
-                        self._manual_was_active = False
-                        if self._on_manual_sticks is not None:
-                            self._on_manual_sticks(0.0, 0.0, 0.0, 0.0, False)
+                    self._handle_disconnect()
                 # Re-probe every ~2 seconds for hot-plugged controllers
                 if self._poll_counter % 120 == 0:
                     pygame.joystick.quit()
@@ -288,12 +312,14 @@ class DualSenseGuard:
                     if pygame.joystick.get_count() > 0:
                         self.joystick = pygame.joystick.Joystick(0)
                         self.joystick.init()
+                        self._calibrate_axis_mapping()
                         with self._lock:
                             self._connected = True
                         self._log_pressed_buttons_on_connect()
             elif self.joystick is None or not self.joystick.get_init():
                 self.joystick = pygame.joystick.Joystick(0)
                 self.joystick.init()
+                self._calibrate_axis_mapping()
                 with self._lock:
                     self._connected = True
                 self._log_pressed_buttons_on_connect()
@@ -302,7 +328,7 @@ class DualSenseGuard:
                 num_axes = self.joystick.get_numaxes()
                 raw = tuple(
                     self.joystick.get_axis(idx) if idx < num_axes else 0.0
-                    for idx in self._ANALOG_AXES
+                    for idx in self._axis_indices
                 )
                 override_fired, (lx, ly, rx, ry), is_manual = self.process_stick_sample(
                     (raw[0], raw[1], raw[2], raw[3])
@@ -356,9 +382,7 @@ class DualSenseGuard:
                             self._on_manual_sticks(0.0, 0.0, 0.0, 0.0, False)
                 return (lx, ly, rx, ry, is_manual)
         except Exception:
-            with self._lock:
-                self._connected = False
-            self.joystick = None
+            self._handle_disconnect()
 
         return (0.0, 0.0, 0.0, 0.0, False)
 

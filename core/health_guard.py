@@ -208,10 +208,14 @@ class HealthGuard:
 
     @staticmethod
     def is_screen_locked(device_serial: Optional[str] = None) -> Optional[bool]:
-        """Query `adb shell dumpsys power`; return None (fail-closed) on ADB failure."""
+        """Query `adb shell` power + window keyguard state; return None (fail-closed) on ADB failure."""
         try:
             res = subprocess.run(
-                HealthGuard._adb_cmd(device_serial, "shell", "dumpsys", "power"),
+                HealthGuard._adb_cmd(
+                    device_serial,
+                    "shell",
+                    "dumpsys power; dumpsys window policy",
+                ),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -233,6 +237,12 @@ class HealthGuard:
         if "Display Power: state=OFF" in out:
             return True
         if "isInteractive=false" in out:
+            return True
+        if (
+            "mDreamingLockscreen=true" in out
+            or "isStatusBarKeyguard=true" in out
+            or "mShowingLockscreen=true" in out
+        ):
             return True
         return False
 

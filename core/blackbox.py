@@ -212,6 +212,7 @@ class BlackBoxRecorder:
         self._frame_slots = threading.BoundedSemaphore(2)
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._io_lock = threading.Lock()
         self._active = False
         self._session_dir: Optional[Path] = None
         self._incidents_dir: Optional[Path] = None
@@ -239,29 +240,29 @@ class BlackBoxRecorder:
         self._pitch_signs: Deque[Tuple[float, int]] = deque(maxlen=64)
         self._incident_cooldowns: Dict[str, float] = {}
 
-        # Summary stats for flight_report.md
+        # Summary stats for flight_report.md (bounded to prevent unbounded RAM growth on long flights)
         self._sample_count: int = 0
-        self._dt_samples: List[float] = []
-        self._inf_samples: List[float] = []
-        self._adb_samples: List[float] = []
-        self._age_samples: List[float] = []
+        self._dt_samples: Deque[float] = deque(maxlen=20000)
+        self._inf_samples: Deque[float] = deque(maxlen=20000)
+        self._adb_samples: Deque[float] = deque(maxlen=20000)
+        self._age_samples: Deque[float] = deque(maxlen=20000)
         self._max_dropped: int = 0
-        self._thermal_history: List[str] = []
+        self._thermal_history: Deque[str] = deque(maxlen=5000)
         self._saturation_frames: int = 0
         self._coast_frames: int = 0
         self._lost_frames: int = 0
-        self._jerk_samples: List[float] = []
+        self._jerk_samples: Deque[float] = deque(maxlen=20000)
         self._jerk_exceed_count: int = 0
-        self._circle_err_dist_samples: List[float] = []
+        self._circle_err_dist_samples: Deque[float] = deque(maxlen=20000)
         self._visual_fallback_sec: float = 0.0
         self._rth_duration_sec: float = 0.0
         self._rth_states_seen: List[str] = []
         self._rth_max_scan_step: int = 0
-        self._rth_fps_samples: List[float] = []
+        self._rth_fps_samples: Deque[float] = deque(maxlen=10000)
         self._rth_stop_reason: str = ""
-        self._proc_cpu_samples: List[float] = []
-        self._proc_ram_samples: List[float] = []
-        self._sys_ram_samples: List[float] = []
+        self._proc_cpu_samples: Deque[float] = deque(maxlen=5000)
+        self._proc_ram_samples: Deque[float] = deque(maxlen=5000)
+        self._sys_ram_samples: Deque[float] = deque(maxlen=5000)
         self._incident_log: List[Dict[str, Any]] = []
 
     @property
@@ -320,6 +321,7 @@ class BlackBoxRecorder:
         # Reset state
         max_q = max(1, int(getattr(self.config, "blackbox_max_queue_size", 180)))
         self._queue = queue.Queue(maxsize=max_q)
+        self._frame_slots = threading.BoundedSemaphore(2)
         self._dropped_blackbox_samples = 0
         self._ring_buffer.clear()
         self._pending_incidents.clear()
@@ -410,21 +412,23 @@ class BlackBoxRecorder:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=4.0)
+        still_alive = self._thread is not None and self._thread.is_alive()
         self._thread = None
 
-        # Finalize any remaining pending incidents with frames collected so far
-        for pending in list(self._pending_incidents):
-            self._write_incident_to_disk(pending)
-        self._pending_incidents.clear()
+        with self._io_lock:
+            if not still_alive:
+                for pending in list(self._pending_incidents):
+                    self._write_incident_to_disk(pending)
+                self._pending_incidents.clear()
 
-        self._flush_csv_batch()
-        if self._csv_file is not None:
-            try:
-                self._csv_file.close()
-            except Exception:
-                pass
-            self._csv_file = None
-            self._csv_writer = None
+                self._flush_csv_batch()
+                if self._csv_file is not None:
+                    try:
+                        self._csv_file.close()
+                    except Exception:
+                        pass
+                    self._csv_file = None
+                    self._csv_writer = None
 
         report_path = self._write_flight_report()
         return report_path
@@ -704,10 +708,9 @@ class BlackBoxRecorder:
         else:
             self._saturation_start_mono = None
 
-        # 7. IMAGE_DEGRADED (glare / darkness / severe motion blur for >= 3 frames)
+        # 7. IMAGE_DEGRADED (only when frame luma was actually measured > 0.0)
         is_degraded = (
-            sample.frame_luma >= 235.0
-            or sample.frame_luma <= 18.0
+            (sample.frame_luma > 0.0 and (sample.frame_luma >= 235.0 or sample.frame_luma <= 18.0))
             or (0.0 < sample.blur_score < 22.0)
         )
         if is_degraded:

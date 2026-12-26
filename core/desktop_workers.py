@@ -65,11 +65,13 @@ class CaptureWorker:
             t0 = time.perf_counter()
             ok, frame = self._scrcpy.read_frame()
             now_mono = time.monotonic()
+            is_stale = bool(getattr(self._scrcpy, "last_frame_is_stale", False))
             with self._lock:
                 self._latest_ok = ok
                 if ok and frame is not None:
                     self._latest_frame = frame
-                    self._latest_frame_ts = now_mono
+                    if not is_stale or self._latest_frame_ts <= 0.0:
+                        self._latest_frame_ts = now_mono
                 elif not ok:
                     self._latest_frame = None
                     self._latest_frame_ts = 0.0
@@ -130,6 +132,7 @@ class InferenceWorker:
     def clear_latest_result(self) -> None:
         """Drop any pending frame and stale cached detections (e.g. on det <-> pose switch)."""
         with self._lock:
+            self._clear_generation = getattr(self, "_clear_generation", 0) + 1
             self._pending_frame = None
             self._pending_frame_ts = 0.0
             self._latest_result = TrackResult(
@@ -164,6 +167,7 @@ class InferenceWorker:
                 frame = self._pending_frame
                 frame_ts = self._pending_frame_ts
                 self._pending_frame = None
+                gen_before = getattr(self, "_clear_generation", 0)
 
             if frame is None or not self._tracker.models_ready:
                 continue
@@ -184,9 +188,10 @@ class InferenceWorker:
             latency_ms = (time.perf_counter() - t0) * 1000.0
             done_ts = time.monotonic()
             with self._lock:
-                self._latest_result = res
-                self._latest_latency_ms = latency_ms
-                self._latest_result_ts = done_ts
+                if getattr(self, "_clear_generation", 0) == gen_before:
+                    self._latest_result = res
+                    self._latest_latency_ms = latency_ms
+                    self._latest_result_ts = done_ts
                 self._consecutive_errors = 0
                 self._inference_failed = False
                 self._last_error = ""
@@ -248,7 +253,16 @@ class HealthPollWorker:
 
     def get_latest(self) -> Tuple[Tuple[bool, bool, bool, bool, str, bool], Alert]:
         with self._lock:
-            return (self._latest_status, self._latest_alert)
+            status = self._latest_status
+            alert = self._latest_alert
+            flying = self._is_flying
+            demo = self._is_demo_mode
+        # Independent lock-free frame_freeze check so slow ADB dumpsys calls never delay freeze alerts
+        if flying and not demo and alert.severity != "critical":
+            freeze_alert = self._health.check_frame_freeze(is_flying=True)
+            if freeze_alert is not None:
+                alert = freeze_alert
+        return (status, alert)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -264,6 +278,19 @@ class HealthPollWorker:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
+
+    def _start_control_bridge_async(self) -> None:
+        """Launch scrcpy control bridge off the health loop so ADB stalls never delay alerts."""
+        cur = getattr(self, "_bridge_thread", None)
+        if cur is not None and cur.is_alive():
+            return
+        t = threading.Thread(
+            target=self._adb.start_scrcpy_control_bridge,
+            name="ScrcpyBridgeInitThread",
+            daemon=True,
+        )
+        self._bridge_thread = t
+        t.start()
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -293,13 +320,13 @@ class HealthPollWorker:
                     )
                 touch_dev = self._adb.query_touch_device()
                 if touch_dev is None:
-                    self._adb.start_scrcpy_control_bridge()
+                    self._start_control_bridge_async()
                 self._adb.query_screen_size()
                 self._adb.query_screen_rotation()
                 self._adb_probed = True
             elif phone_ok:
                 if self._adb.touch_device is None and not self._adb.supports_dual_touch:
-                    self._adb.start_scrcpy_control_bridge()
+                    self._start_control_bridge_async()
                 self._rot_poll_counter += 1
                 if self._rot_poll_counter >= 2:
                     self._rot_poll_counter = 0

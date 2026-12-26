@@ -125,35 +125,62 @@ export class GcsWsClient {
         }, this.retryMs);
       };
     } catch {
-      this.handlers.onStatusChange("disconnected");
+      this.handlers.onStatusChange("reconnecting");
+      this.reconnectTimer = window.setTimeout(() => {
+        if (!this.manualDisconnect) {
+          this.retryMs = Math.min(3000, this.retryMs * 2);
+          this.connect(this.url);
+        }
+      }, this.retryMs);
     }
   }
 
   _sendPing() {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const now = performance.now();
+      // Half-open TCP watchdog: if oldest unacked ping is > 3000 ms old, close to trigger reconnect
+      if (this.pingSentAt.size > 0) {
+        const oldestTs = this.pingSentAt.values().next().value;
+        if (Number.isFinite(oldestTs) && now - oldestTs > 3000) {
+          try {
+            this.ws.close();
+          } catch {}
+          return;
+        }
+      }
       const n = this.pingSeq++;
-      this.pingSentAt.set(n, performance.now());
+      this.pingSentAt.set(n, now);
       if (this.pingSentAt.size > 32) {
         const oldest = this.pingSentAt.keys().next().value;
         this.pingSentAt.delete(oldest);
       }
       const ping = { t: "ping", n };
       if (Number.isFinite(this.lastRttMs)) ping.rtt_ms = this.lastRttMs;
-      this.ws.send(JSON.stringify(ping));
+      try {
+        this.ws.send(JSON.stringify(ping));
+      } catch {}
     }
   }
 
   sendCommand(name, args = {}, cb = null) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       const id = this.cmdSeq++;
+      let timeout = null;
       if (typeof cb === "function") {
-        const timeout = window.setTimeout(() => {
+        timeout = window.setTimeout(() => {
           if (this.pendingAcks.delete(id)) cb({ ok: false, reason: "timeout", d: {} });
         }, 2000);
         this.pendingAcks.set(id, (ack) => { clearTimeout(timeout); cb(ack); });
       }
-      this.ws.send(JSON.stringify({ t: "cmd", id, name, args }));
-      return true;
+      try {
+        this.ws.send(JSON.stringify({ t: "cmd", id, name, args }));
+        return true;
+      } catch {
+        if (timeout !== null) clearTimeout(timeout);
+        this.pendingAcks.delete(id);
+        if (typeof cb === "function") cb({ ok: false, reason: "send_failed", d: {} });
+        return false;
+      }
     }
     if (typeof cb === "function") cb({ ok: false, reason: "offline", d: {} });
     return false;

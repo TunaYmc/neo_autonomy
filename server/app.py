@@ -172,17 +172,23 @@ def create_app(
 
     engine.add_event_listener(_on_engine_event)
     engine.add_ack_listener(_on_engine_ack)
+    bootstrap_consumed = False
 
     @app.middleware("http")
     async def _security_headers_mw(request: Request, call_next):
-        if request.url.path.startswith("/api/"):
+        path = request.url.path
+        if path.startswith("/api/") or path in ("/", "/video"):
             host_hdr = request.headers.get("host", "")
-            if host_hdr and not is_allowed_host(host_hdr, port):
+            if not host_hdr or not is_allowed_host(host_hdr, port):
                 return JSONResponse({"detail": "forbidden_host"}, status_code=403)
+        if request.method in ("POST", "PUT", "DELETE", "PATCH") and path.startswith("/api/"):
+            origin_hdr = request.headers.get("origin")
+            if origin_hdr is not None and not is_allowed_origin(origin_hdr, port):
+                return JSONResponse({"detail": "forbidden_origin"}, status_code=403)
         response = await call_next(request)
         for k, v in sec_headers.items():
             response.headers[k] = v
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -192,9 +198,11 @@ def create_app(
 
     @app.get("/")
     async def get_index(request: Request, token: Optional[str] = None):
+        nonlocal bootstrap_consumed
         if token is not None:
-            if not verify_token(token, session_token):
+            if bootstrap_consumed or not verify_token(token, session_token):
                 raise HTTPException(status_code=401, detail="invalid_token")
+            bootstrap_consumed = True
             resp = RedirectResponse(url="/", status_code=302)
             resp.set_cookie(
                 key=SESSION_COOKIE_NAME,
@@ -310,8 +318,15 @@ def create_app(
         _require_cookie(request)
         if not hasattr(engine, "infer_simulation_frame"):
             raise HTTPException(status_code=501, detail="not_supported")
-        raw = await request.body()
-        if not raw or len(raw) > 512 * 1024:
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > 512 * 1024:
+                raise HTTPException(status_code=400, detail="invalid_frame_size")
+        raw = bytes(buf)
+        if not raw:
             raise HTTPException(status_code=400, detail="invalid_frame_size")
         import cv2
         import numpy as np
@@ -339,6 +354,8 @@ def create_app(
             fy = float(body.get("fy", -1))
         except (ValueError, TypeError, AttributeError):
             raise HTTPException(status_code=400, detail="invalid_payload")
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            raise HTTPException(status_code=400, detail="invalid_payload")
         res = await asyncio.to_thread(engine.select_simulation_target, fx, fy)
         return JSONResponse(res)
 
@@ -352,6 +369,8 @@ def create_app(
             action = str(body.get("action", "step"))
             dt = float(body.get("dt", 0.05))
         except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=400, detail="invalid_payload")
+        if not math.isfinite(dt) or dt < 0.0 or dt > 1.0:
             raise HTTPException(status_code=400, detail="invalid_payload")
         res = await asyncio.to_thread(engine.step_simulation_rth, action=action, dt=dt)
         return JSONResponse(res)
@@ -552,8 +571,7 @@ def create_app(
             except Exception as exc:
                 print(f"[WEB-WS-ERR] sender_loop: {exc}")
 
-        sender_task = asyncio.create_task(_sender_loop())
-        try:
+        async def _recv_loop() -> None:
             while True:
                 raw = await ws.receive_text()
                 if len(raw.encode("utf-8")) > MAX_WS_MSG_BYTES:
@@ -596,13 +614,14 @@ def create_app(
                     cmd_id = msg.get("id")
                     name = msg.get("name")
                     args = msg.get("args", {})
-                    if not isinstance(cmd_id, int) or not isinstance(name, str) or not isinstance(args, dict):
+                    valid_cmd_id = isinstance(cmd_id, int) and not isinstance(cmd_id, bool)
+                    if not valid_cmd_id or not isinstance(name, str) or not isinstance(args, dict):
                         try:
                             slot.event_queue.put_nowait(
                                 {
                                     "t": "ack",
                                     "schema_version": SCHEMA_VERSION,
-                                    "id": cmd_id if isinstance(cmd_id, int) else 0,
+                                    "id": cmd_id if valid_cmd_id else 0,
                                     "ok": False,
                                     "reason": "invalid_args",
                                     "d": {},
@@ -672,10 +691,24 @@ def create_app(
                             flush=True,
                         )
                     engine.enqueue_command(Command(cmd_id=cmd_id, name=name, args=args))
+
+        sender_task = asyncio.create_task(_sender_loop())
+        recv_task = asyncio.create_task(_recv_loop())
+        try:
+            done, pending = await asyncio.wait(
+                {sender_task, recv_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for t in pending:
+                t.cancel()
+            for t in done:
+                exc = t.exception() if not t.cancelled() else None
+                if exc is not None and not isinstance(exc, WebSocketDisconnect):
+                    raise exc
         except WebSocketDisconnect:
             pass
         finally:
             sender_task.cancel()
+            recv_task.cancel()
             clients.discard(slot)
             _record_diag("ws_disconnected", controller=slot.is_controller, clients=len(clients))
             if slot is controller_slot:

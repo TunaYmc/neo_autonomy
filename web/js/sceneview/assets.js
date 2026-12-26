@@ -5,8 +5,8 @@ export const FALLBACK_MANIFEST = {
   classes: {
     person: { source: 'primitive:person', scale: 1, yawOffset: 0, yOffset: 0, color: '#9AA0AA', priorHeightM: 1.72 },
     car: { source: 'primitive:car', scale: 1, yawOffset: 0, yOffset: 0, color: '#8E949E', priorHeightM: 1.52 },
-    bus: { source: 'primitive:car', scale: 1.65, yawOffset: 0, yOffset: 0, color: '#848B96', priorHeightM: 2.95 },
-    truck: { source: 'primitive:car', scale: 1.45, yawOffset: 0, yOffset: 0, color: '#878D97', priorHeightM: 2.6 },
+    bus: { source: 'primitive:car', scale: 1, yawOffset: 0, yOffset: 0, color: '#848B96', priorHeightM: 2.95 },
+    truck: { source: 'primitive:car', scale: 1, yawOffset: 0, yOffset: 0, color: '#878D97', priorHeightM: 2.6 },
     bicycle: { source: 'primitive:bicycle', scale: 1, yawOffset: 0, yOffset: 0, color: '#969CA6', priorHeightM: 1.1 },
     motorcycle: { source: 'primitive:motorcycle', scale: 1, yawOffset: 0, yOffset: 0, color: '#9298A2', priorHeightM: 1.18 },
     boat: { source: 'primitive:boat', scale: 1, yawOffset: 0, yOffset: 0, color: '#8C939E', priorHeightM: 1.35 },
@@ -26,8 +26,13 @@ export async function loadSceneManifest(url = '/static/assets/sceneview/manifest
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const parsed = await res.json();
-    if (!parsed || typeof parsed.classes !== 'object') throw new Error('Invalid manifest');
-    return parsed;
+    if (!parsed || !parsed.classes || typeof parsed.classes !== 'object' || Array.isArray(parsed.classes)) {
+      throw new Error('Invalid manifest');
+    }
+    return {
+      ...parsed,
+      classes: { ...FALLBACK_MANIFEST.classes, ...parsed.classes },
+    };
   } catch (err) {
     console.warn('[SceneView] Manifest yüklenemedi, yerleşik yedek kullanılıyor:', err);
     return FALLBACK_MANIFEST;
@@ -64,6 +69,7 @@ function mergeBakedGeometries(THREE, geometries) {
   let totalVerts = 0;
   const nonIndexed = geometries.map((g) => {
     const ni = g.index ? g.toNonIndexed() : g;
+    if (g.index) g.dispose();
     if (!ni.attributes?.normal) ni.computeVertexNormals();
     totalVerts += ni.attributes.position.count;
     return ni;

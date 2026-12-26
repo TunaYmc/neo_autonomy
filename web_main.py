@@ -208,53 +208,60 @@ def main(argv: Optional[list[str]] = None) -> int:
         signal.signal(signal.SIGTERM, _signal_handler)
     _enable_windows_dpi_awareness()
 
-    port = cli_args.port if cli_args.port > 0 else _find_free_port()
-    token = generate_session_token()
-    cfg = AppConfig()
-    if cli_args.source == "direct":
-        engine = FlightEngine(cfg, load_models_async=True, start_workers=False)
-        direct_src = DirectStreamSource(
-            max_size=cfg.scrcpy_max_size,
-            bitrate=cfg.scrcpy_bitrate,
-            max_fps=cfg.scrcpy_max_fps,
-            device_serial=cfg.adb_device_serial,
-        )
-        win_src = WindowCaptureSource(engine.scrcpy, engine.capture_worker)
-        engine.frame_source = AutoFallbackFrameSource(direct_src, win_src)
-        engine.inference_worker.start()
-        engine.health_worker.start()
-        engine.dualsense.start()
-        engine.start_watchdog()
-    else:
-        engine = FlightEngine(cfg, load_models_async=True, start_workers=True)
-    _ACTIVE_ENGINE = engine
-
-    def _request_engine_shutdown() -> None:
-        print("[WEB] Birincil tarayıcı sekmesi kapandı (2.5 sn içinde yeniden bağlanılmadı); güvenli kapanış başlatılıyor.")
-        try:
-            engine.adb.release_touch(emergency=True)
-        except Exception:
-            pass
-        engine._shutdown_requested = True
-        engine._stop_event.set()
-
-    app = create_app(
-        engine,
-        port=port,
-        session_token=token,
-        controller_shutdown_grace_sec=2.5,
-        on_server_shutdown_requested=_request_engine_shutdown,
-    )
-    uv_config = uvicorn.Config(
-        app, host="127.0.0.1", port=port, log_level="warning", access_log=False, ws_max_size=MAX_WS_MSG_BYTES
-    )
-    server = uvicorn.Server(uv_config)
-    srv_thread = threading.Thread(
-        target=server.run, name="UvicornServerThread", daemon=True
-    )
-    srv_thread.start()
-
+    engine = None
+    app = None
+    server = None
+    srv_thread = None
     try:
+        if cli_args.port != 0 and not (1 <= cli_args.port <= 65535):
+            print(f"[WEB-ERR] Geçersiz port: {cli_args.port}", file=sys.stderr)
+            return 1
+        port = cli_args.port if cli_args.port > 0 else _find_free_port()
+        token = generate_session_token()
+        cfg = AppConfig()
+        if cli_args.source == "direct":
+            engine = FlightEngine(cfg, load_models_async=True, start_workers=False)
+            direct_src = DirectStreamSource(
+                max_size=cfg.scrcpy_max_size,
+                bitrate=cfg.scrcpy_bitrate,
+                max_fps=cfg.scrcpy_max_fps,
+                device_serial=cfg.adb_device_serial,
+            )
+            win_src = WindowCaptureSource(engine.scrcpy, engine.capture_worker)
+            engine.frame_source = AutoFallbackFrameSource(direct_src, win_src)
+            engine.inference_worker.start()
+            engine.health_worker.start()
+            engine.dualsense.start()
+            engine.start_watchdog()
+        else:
+            engine = FlightEngine(cfg, load_models_async=True, start_workers=True)
+        _ACTIVE_ENGINE = engine
+
+        def _request_engine_shutdown() -> None:
+            print("[WEB] Birincil tarayıcı sekmesi kapandı (2.5 sn içinde yeniden bağlanılmadı); güvenli kapanış başlatılıyor.")
+            try:
+                engine.adb.release_touch(emergency=True)
+            except Exception:
+                pass
+            engine._shutdown_requested = True
+            engine._stop_event.set()
+
+        app = create_app(
+            engine,
+            port=port,
+            session_token=token,
+            controller_shutdown_grace_sec=2.5,
+            on_server_shutdown_requested=_request_engine_shutdown,
+        )
+        uv_config = uvicorn.Config(
+            app, host="127.0.0.1", port=port, log_level="warning", access_log=False, ws_max_size=MAX_WS_MSG_BYTES
+        )
+        server = uvicorn.Server(uv_config)
+        srv_thread = threading.Thread(
+            target=server.run, name="UvicornServerThread", daemon=True
+        )
+        srv_thread.start()
+
         if not _wait_for_health(port, timeout_sec=15.0):
             print(
                 f"[WEB-ERR] Sunucu 127.0.0.1:{port} üzerinde 15 sn içinde hazır olmadı.",
@@ -271,21 +278,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         else:
             print(
-                f"[WEB] Arayüz hazır: {launch_url} "
-                "(Sekme kapatılırsa ~1.5 sn içinde otomatik HOVER devreye girer.)"
+                f"[WEB] Arayüz hazır: http://127.0.0.1:{port}/ "
+                "(Tek seferlik açılış bağlantısı hazır; --no-browser modunda tarayıcı açılmadı.)"
             )
 
         # Main thread runs DualSense + control loop (SDL2 requirement)
         engine.run_loop()
         return 0
     finally:
-        notify_shutdown = getattr(app.state, "notify_server_shutdown", None)
+        notify_shutdown = getattr(app.state, "notify_server_shutdown", None) if app is not None else None
         if callable(notify_shutdown):
             notify_shutdown()
             time.sleep(0.15)
-        server.should_exit = True
-        engine.shutdown()
-        srv_thread.join(timeout=2.0)
+        if server is not None:
+            server.should_exit = True
+        if engine is not None:
+            engine.shutdown()
+        if srv_thread is not None:
+            srv_thread.join(timeout=2.0)
         release_process_lock(_LOCK_PATH)
 
 

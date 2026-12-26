@@ -225,7 +225,8 @@ class RTHController:
                 self._wrist_last_seen_ts = ts
                 if ts - self._wrist_hold_start_ts >= self.config.rth_wrist_hold_sec:
                     self._last_corr = climb_corr
-                    if self.config.rth_approach_enabled and not self._safe_mode_active:
+                    indoor_mode = float(self.config.pilot_max_capture_height_ratio) >= 0.75
+                    if self.config.rth_approach_enabled and not self._safe_mode_active and not indoor_mode:
                         self.state = "VISUAL_APPROACH"
                         self._approach_lost_frames = 0
                         return RTHStepOutput(
@@ -316,7 +317,8 @@ class RTHController:
                         self._wrist_hold_start_ts = ts
                         self._wrist_track_id = tid if tid >= 0 else None
                     elif (ts - self._wrist_hold_start_ts) >= self.config.rth_wrist_hold_sec:
-                        if self.config.rth_approach_enabled and not self._safe_mode_active:
+                        indoor_mode = float(self.config.pilot_max_capture_height_ratio) >= 0.75
+                        if self.config.rth_approach_enabled and not self._safe_mode_active and not indoor_mode:
                             self.state = "VISUAL_APPROACH"
                             self._approach_lost_frames = 0
                             return RTHStepOutput(

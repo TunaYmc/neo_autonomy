@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install fastapi uvicorn numpy pytest
+      - run: python -m pip install fastapi uvicorn numpy pytest httpx websockets opencv-python-headless
       - run: python -W ignore -m unittest tests.test_core tests.test_engine tests.test_scene_context tests.test_server
 
   js-syntax:
@@ -25,4 +25,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: node --check web/js/*.js web/js/sceneview/*.js web/selftest.js
+      - run: |
+          for f in web/js/*.js web/js/sceneview/*.js web/selftest.js tests/test_phase5.mjs; do
+            node --check "$f" || exit 1
+          done
+      - run: node tests/test_phase5.mjs
+      - run: |
+          node --input-type=module -e '
+            const els = {
+              selftestList: { items: [], appendChild(el) { this.items.push(el.textContent); } },
+              selftestSummary: { textContent: "", className: "" },
+              selftestBadge: { textContent: "", className: "" },
+            };
+            globalThis.window = { location: { protocol: "http:", host: "127.0.0.1:8000" }, setInterval, setTimeout, clearInterval, clearTimeout };
+            globalThis.location = globalThis.window.location;
+            globalThis.document = {
+              getElementById: (id) => els[id] || { textContent: "", className: "", appendChild() {} },
+              createElement: () => ({ textContent: "", style: {} }),
+            };
+            await import("./web/selftest.js");
+            console.log(els.selftestSummary.textContent);
+            const fails = els.selftestList.items.filter((x) => x.startsWith("FAIL"));
+            if (fails.length) { console.error(fails.join("\n")); process.exit(1); }
+          '

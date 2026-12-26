@@ -490,6 +490,30 @@ class ADBBridge:
             if autonomous and self._estop_latched:
                 return (False, self._last_x, self._last_y)
 
+            # Release any active 2-finger touch before transitioning to single-finger touch
+            if self._dual_touch_active:
+                if self._touch_device is not None:
+                    self._write_cmd_locked(
+                        self.build_dual_release_commands(), reset_touch_flags=False
+                    )
+                elif self._scrcpy_ctrl_sock is not None:
+                    lx, ly = self._scrcpy_last_left
+                    rx, ry = self._scrcpy_last_right
+                    dw_rel, dh_rel = self._scrcpy_last_dims
+                    u0 = self.build_scrcpy_touch_packet(1, 0, lx, ly, dw_rel, dh_rel, 0)
+                    u1 = self.build_scrcpy_touch_packet(1, 1, rx, ry, dw_rel, dh_rel, 0)
+                    try:
+                        self._scrcpy_ctrl_sock.sendall(u0 + u1)
+                    except OSError as exc:
+                        self._on_scrcpy_ctrl_disconnected_locked(str(exc))
+                        self._dual_touch_active = False
+                        self._scrcpy_single_active = False
+                        self._touch_active = False
+                        return (False, self._last_x, self._last_y)
+                self._dual_touch_active = False
+                self._scrcpy_single_active = False
+                self._touch_active = False
+
             if self._touch_device is None and self._scrcpy_ctrl_sock is not None:
                 if self._phys_long is not None and self._phys_short is not None:
                     dw, dh = (
@@ -698,17 +722,22 @@ class ADBBridge:
                         self._on_scrcpy_ctrl_disconnected_locked(str(exc))
                 return
 
-    def _cleanup_scrcpy_control_locked(self) -> None:
-        if self._scrcpy_ctrl_sock is not None:
+    def _teardown_scrcpy_resources(
+        self,
+        sock: Optional[socket.socket],
+        port: Optional[int],
+        proc: Optional[subprocess.Popen],
+    ) -> None:
+        """Close socket, remove port forward, and terminate proc without holding self._lock."""
+        if sock is not None:
             try:
-                self._scrcpy_ctrl_sock.close()
+                sock.close()
             except OSError:
                 pass
-            self._scrcpy_ctrl_sock = None
-        if self._scrcpy_ctrl_port is not None:
+        if port is not None:
             try:
                 subprocess.run(
-                    self._adb_cmd("forward", "--remove", f"tcp:{self._scrcpy_ctrl_port}"),
+                    self._adb_cmd("forward", "--remove", f"tcp:{port}"),
                     capture_output=True,
                     timeout=1.5,
                     check=False,
@@ -716,17 +745,35 @@ class ADBBridge:
                 )
             except (FileNotFoundError, subprocess.SubprocessError):
                 pass
-            self._scrcpy_ctrl_port = None
-        if self._scrcpy_ctrl_proc is not None:
+        if proc is not None:
             try:
-                self._scrcpy_ctrl_proc.terminate()
-                self._scrcpy_ctrl_proc.wait(timeout=1.0)
+                proc.terminate()
+                proc.wait(timeout=1.0)
             except (OSError, subprocess.SubprocessError):
                 try:
-                    self._scrcpy_ctrl_proc.kill()
+                    proc.kill()
                 except OSError:
                     pass
-            self._scrcpy_ctrl_proc = None
+
+    def _cleanup_scrcpy_control_locked(self, async_teardown: bool = True) -> None:
+        """Detach scrcpy control resources immediately under lock; run blocking teardown off-lock."""
+        sock = self._scrcpy_ctrl_sock
+        port = self._scrcpy_ctrl_port
+        proc = self._scrcpy_ctrl_proc
+        self._scrcpy_ctrl_sock = None
+        self._scrcpy_ctrl_port = None
+        self._scrcpy_ctrl_proc = None
+        if sock is None and port is None and proc is None:
+            return
+        if async_teardown:
+            threading.Thread(
+                target=self._teardown_scrcpy_resources,
+                args=(sock, port, proc),
+                name="ScrcpyCtrlCleanupThread",
+                daemon=True,
+            ).start()
+        else:
+            self._teardown_scrcpy_resources(sock, port, proc)
 
     def start_scrcpy_control_bridge(self) -> bool:
         """Start lightweight control-only `scrcpy-server` for non-root 2-finger touch."""
@@ -756,6 +803,9 @@ class ADBBridge:
             return False
 
         server_path, version = found
+        port: Optional[int] = None
+        proc: Optional[subprocess.Popen] = None
+        sock: Optional[socket.socket] = None
         try:
             push_res = subprocess.run(
                 self._adb_cmd("push", server_path, "/data/local/tmp/scrcpy-ctrl-server.jar"),
@@ -843,31 +893,37 @@ class ADBBridge:
                     time.sleep(0.08)
 
             if sock is None:
+                self._teardown_scrcpy_resources(None, port, proc)
                 with self._lock:
-                    self._scrcpy_ctrl_proc = proc
-                    self._scrcpy_ctrl_port = port
                     self._cleanup_scrcpy_control_locked()
                     self._scrcpy_ctrl_failed = True
                     self._scrcpy_ctrl_retry_after = time.monotonic() + 3.0
                 return False
 
+            with self._lock:
+                self._scrcpy_ctrl_proc = proc
+                self._scrcpy_ctrl_port = port
+                self._scrcpy_ctrl_sock = sock
             threading.Thread(
                 target=self._drain_ctrl_sock,
                 args=(sock,),
                 daemon=True,
             ).start()
-            with self._lock:
-                self._scrcpy_ctrl_proc = proc
-                self._scrcpy_ctrl_port = port
-                self._scrcpy_ctrl_sock = sock
             print(f"[ADB-TOUCH] scrcpy kontrol koprusu hazir (v{version}, 2-parmak multi-touch aktif)")
             return True
         except Exception as exc:
             print(f"[ADB-ERR] scrcpy kontrol koprusu baslatilamadi: {exc}")
             with self._lock:
+                detach_local = (
+                    self._scrcpy_ctrl_sock is not sock
+                    or self._scrcpy_ctrl_port != port
+                    or self._scrcpy_ctrl_proc is not proc
+                )
                 self._cleanup_scrcpy_control_locked()
                 self._scrcpy_ctrl_failed = True
                 self._scrcpy_ctrl_retry_after = time.monotonic() + 3.0
+            if detach_local:
+                self._teardown_scrcpy_resources(sock, port, proc)
             return False
 
     def send_dual_touch(

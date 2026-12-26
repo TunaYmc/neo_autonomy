@@ -1575,10 +1575,12 @@ class VisionTracker:
                     pred_dt = max(0.005, min(0.1, current_ts - last_pred_ts))
                 self._last_coast_predict_ts = current_ts
                 k_cx, k_cy = self._kalman.predict(pred_dt)
-                pred_cx = 0.5 * k_cx + 0.5 * lin_cx + ego_px
+                coast_cx = 0.5 * k_cx + 0.5 * lin_cx
+                pred_cx = coast_cx + ego_px
                 pred_cy = 0.5 * k_cy + 0.5 * lin_cy
             else:
-                pred_cx, pred_cy = lin_cx + ego_px, lin_cy
+                coast_cx = lin_cx
+                pred_cx, pred_cy = coast_cx + ego_px, lin_cy
 
             reject_reason = ""
             reid_max_sec = self._get_reid_max_sec_locked()
@@ -1631,13 +1633,15 @@ class VisionTracker:
             # Hybrid visual appearance lock (75% core tracker + HSV check) when YOLO confidence drops
             vis_limit = float(self.config.target_lost_timeout_sec)
             if (
-                self._hybrid_tracker is not None
+                missing_sec < reid_max_sec
+                and missing_sec < vis_limit
+                and self._hybrid_tracker is not None
                 and self._is_bgr_frame(self._last_frame)
                 and not self._roi_mode
             ):
                 if self._visual_fallback_start_ts is None:
-                    self._visual_fallback_start_ts = current_ts
-                vis_elapsed = max(0.0, current_ts - self._visual_fallback_start_ts)
+                    self._visual_fallback_start_ts = self._last_seen_ts if self._last_seen_ts is not None else current_ts
+                vis_elapsed = max(missing_sec, max(0.0, current_ts - self._visual_fallback_start_ts))
                 if vis_elapsed < vis_limit:
                     try:
                         visual_frame = self._last_frame
@@ -1707,10 +1711,28 @@ class VisionTracker:
                                     self._vel_x = 0.35 * vx + 0.65 * self._vel_x
                                     self._vel_y = 0.35 * vy + 0.65 * self._vel_y
                                 self._last_visual_ts = current_ts
-                                self._smooth_cx = vis_det.cx
-                                self._smooth_cy = vis_det.cy
-                                self._smooth_area = vis_det.area
-                                self._smooth_height = vis_det.height
+                                ap = self.alpha_pos
+                                aa = self.alpha_area
+                                self._smooth_cx = (
+                                    vis_det.cx
+                                    if self._smooth_cx is None
+                                    else (ap * vis_det.cx + (1.0 - ap) * self._smooth_cx)
+                                )
+                                self._smooth_cy = (
+                                    vis_det.cy
+                                    if self._smooth_cy is None
+                                    else (ap * vis_det.cy + (1.0 - ap) * self._smooth_cy)
+                                )
+                                self._smooth_area = (
+                                    vis_det.area
+                                    if self._smooth_area is None
+                                    else (aa * vis_det.area + (1.0 - aa) * self._smooth_area)
+                                )
+                                self._smooth_height = (
+                                    vis_det.height
+                                    if self._smooth_height is None
+                                    else (aa * vis_det.height + (1.0 - aa) * self._smooth_height)
+                                )
                                 self._last_box_w = max(20.0, vis_det.width)
                                 self._in_kalman_coast = False
                                 return TrackResult(
@@ -1767,9 +1789,10 @@ class VisionTracker:
                 locked_target=None,
                 target_lost=False,
                 missing_duration_sec=missing_sec,
-                smooth_cx=pred_cx,
+                smooth_cx=coast_cx,
                 smooth_cy=pred_cy,
                 smooth_area=self._smooth_area,
+                smooth_height=self._smooth_height,
                 is_coasting=True,
                 track_state="KALMAN_COAST",
                 ema_bbox=self._current_ema_bbox(),

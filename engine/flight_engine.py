@@ -212,6 +212,8 @@ class FlightEngine:
         # Link & concurrency primitives
         self._cmd_queue = CommandQueue()
         self._estop_flag = threading.Event()
+        self._disconnect_pending = threading.Event()
+        self._disconnect_release_ok: bool = True
         self._stop_event = threading.Event()
         self._shutdown_requested = False
         self._state_lock = threading.Lock()
@@ -331,8 +333,8 @@ class FlightEngine:
     def enqueue_command(self, cmd: Command) -> Optional[CommandAck]:
         """Thread-safe command submission from server thread."""
         if cmd.name == "emergency_stop":
-            self.request_emergency_stop()
-            ack = CommandAck(cmd.cmd_id, True, "ok")
+            rel_ok = self.request_emergency_stop()
+            ack = CommandAck(cmd.cmd_id, bool(rel_ok), "ok" if rel_ok else "release_failed")
             self._emit_ack(ack)
             return ack
         rej = self._cmd_queue.enqueue(cmd)
@@ -341,9 +343,14 @@ class FlightEngine:
             self._emit_ack(rej)
         return rej
 
-    def request_emergency_stop(self) -> None:
-        """Immediate flag: handled at the very start of next tick without waiting in queue."""
+    def request_emergency_stop(self) -> bool:
+        """Immediately release touch off-loop and flag main thread for state cleanup."""
+        try:
+            rel_ok = bool(self.adb.release_touch(emergency=True))
+        except Exception:
+            rel_ok = False
         self._estop_flag.set()
+        return rel_ok
 
     def get_state_snapshot(self) -> Dict[str, Any]:
         with self._state_lock:
@@ -785,7 +792,8 @@ class FlightEngine:
         }
 
     def get_diag_snapshot(self) -> Dict[str, Any]:
-        dts = sorted(self._dt_samples_ms)
+        with self._state_lock:
+            dts = sorted(self._dt_samples_ms)
         if dts:
             p50 = dts[len(dts) // 2]
             p99 = dts[min(len(dts) - 1, int(len(dts) * 0.99))]
@@ -839,17 +847,53 @@ class FlightEngine:
         self._publish_snapshot()
 
     def on_controller_disconnected(self) -> None:
+        """Release touch immediately (thread-safe) and defer FSM/blackbox cleanup to main tick."""
         self._controller_connected = False
         self._controller_active = False
         was_active = self._is_tracking or self._rth_active
-        ok = True
+        was_rth = self._rth_active
         try:
-            if self._rth_active:
-                ok = bool(self._stop_rth("DISCONNECT", emergency=True)) and ok
-            if self._is_tracking:
-                ok = bool(self._set_tracking(False, emergency=True)) and ok
-            if not was_active:
-                ok = bool(self.adb.release_touch(emergency=True)) and ok
+            rel_ok = bool(self.adb.release_touch(emergency=True))
+        except Exception:
+            rel_ok = False
+        self._is_tracking = False
+        self._rth_active = False
+        self._pretrack_pitch_active = False
+        self._disconnect_was_active = was_active
+        self._disconnect_was_rth = was_rth
+        self._disconnect_release_ok = rel_ok
+        if not rel_ok:
+            title = "Sanal Joystick Bırakılamadı! Kontrolü Devralın"
+            msg = "Arayüz bağlantısı koptu; sanal joystick bırakılamadı. Kontrolü derhal devralın."
+            self._critical_overlay = msg
+            self._latest_alert = Alert("critical", title, msg)
+        elif was_active:
+            msg = "Arayüz bağlantısı koptu. Dron sabitlendi (HOVER)."
+            self._critical_overlay = msg
+            self._latest_alert = Alert("critical", "Bağlantı Koptu", msg)
+        self._disconnect_pending.set()
+
+    def _process_controller_disconnect_main_thread(self) -> None:
+        """Apply controller-disconnect cleanup safely on the main flight thread."""
+        rel_ok = self._disconnect_release_ok
+        was_active = getattr(self, "_disconnect_was_active", False)
+        was_rth = getattr(self, "_disconnect_was_rth", False)
+        ok = rel_ok
+        try:
+            if was_rth or self.rth.is_active:
+                self.rth.cancel("DISCONNECT", is_emergency=True)
+                self._rth_last_stop_reason = "DISCONNECT"
+                self._rth_last_output = None
+                self._rth_result_until = 0.0
+                self.tracker.set_active_model_mode("det")
+                self.inference_worker.clear_latest_result()
+                self.tracker.clear_target()
+            self._yaw_search_active = False
+            self._was_coasting = False
+            self.tracker.set_yaw_search_active(False)
+            self.tracker.set_ego_motion_px(0.0)
+            self.dualsense.set_autonomous_active(False)
+            self._stop_blackbox_async()
         except Exception:
             ok = False
         if not ok:
@@ -984,7 +1028,19 @@ class FlightEngine:
             "max_speed_pct": self._max_speed_pct,
             "advanced_settings": self._collect_settings_dict(),
         }
-        save_profile_atomic(self._profile_path(), payload)
+        path = self._profile_path()
+        if self._autonomy_active and not self._closed:
+            # Never block the 60 Hz flight control loop with synchronous os.fsync()
+            t = threading.Thread(
+                target=save_profile_atomic,
+                args=(path, payload),
+                name="ProfileSaveThread",
+                daemon=True,
+            )
+            self._profile_save_thread = t
+            t.start()
+        else:
+            save_profile_atomic(path, payload)
 
     @staticmethod
     def _clamp_frame_touch(
@@ -1075,10 +1131,27 @@ class FlightEngine:
                         print(f"[ENGINE-ERR] release_touch failed: {rel_exc}")
                     self._is_tracking = False
                     self._rth_active = False
+                    self._pretrack_pitch_active = False
+                    self._touch_anchored = False
+                    self._yaw_search_active = False
+                    self._was_coasting = False
+                    try:
+                        if self.rth.is_active:
+                            self.rth.cancel("LOOP_ERROR", is_emergency=True)
+                        self.tracker.set_yaw_search_active(False)
+                        self.tracker.set_active_model_mode("det")
+                        self.dualsense.set_autonomous_active(False)
+                        self._stop_blackbox_async()
+                    except Exception:
+                        pass
                     msg = f"Kontrol döngüsü hatası: {exc}"
                     self._critical_overlay = msg
                     self._latest_alert = Alert("critical", "Kontrol Hatası", msg)
                     self._emit_event("critical", {"title": "Kontrol Hatası", "instruction": msg})
+                    try:
+                        self._publish_snapshot()
+                    except Exception:
+                        pass
                     print(f"[ENGINE-ERR] {msg}")
 
                 elapsed = time.perf_counter() - tick_start
@@ -1108,6 +1181,10 @@ class FlightEngine:
                 self._is_tracking = False
                 self._rth_active = False
                 self._pretrack_pitch_active = False
+                self._touch_anchored = False
+                self._yaw_search_active = False
+                self._was_coasting = False
+                self.tracker.set_yaw_search_active(False)
                 if was_rth:
                     if self.rth.is_active:
                         self.rth.cancel("WATCHDOG", is_emergency=True)
@@ -1138,9 +1215,15 @@ class FlightEngine:
         now = time.perf_counter()
         dt = max(1e-4, now - self._last_tick_ts)
         self._last_tick_ts = now
-        self._dt_samples_ms.append(dt * 1000.0)
+        with self._state_lock:
+            self._dt_samples_ms.append(dt * 1000.0)
 
-        # Immediate emergency stop flag bypasses command queue
+        # Immediate emergency stop / controller disconnect flags bypass command queue
+        if self._disconnect_pending.is_set():
+            self._disconnect_pending.clear()
+            self._process_controller_disconnect_main_thread()
+            return
+
         if self._estop_flag.is_set():
             self._estop_flag.clear()
             self.emergency_stop()
@@ -1155,10 +1238,7 @@ class FlightEngine:
         lx, ly, rx, ry, ds_active = self.dualsense.poll()
         self._last_ds_sticks = (lx, ly, rx, ry, ds_active)
         if self.dualsense.consume_estop_event():
-            if self._rth_active:
-                self._stop_rth("USER_CANCEL", emergency=False)
-            else:
-                self.emergency_stop()
+            self.emergency_stop()
             self._publish_snapshot()
             return
         if hasattr(self.dualsense, "consume_rth_hold_event") and self.dualsense.consume_rth_hold_event() and not self._simulation_interlock:
@@ -1323,22 +1403,47 @@ class FlightEngine:
                             and track_res.smooth_cx is not None
                         ):
                             taper_scale = min(0.5, track_res.coast_taper)
-                            pd_out = self.pd.compute(
-                                target_cx=track_res.smooth_cx,
-                                current_area=self.tracker.target_area,
-                                target_area=self.tracker.target_area,
-                                frame_width=fw,
-                                joy_cx=jcx,
-                                joy_cy=jcy,
-                                dt=dt,
-                                left_joy_cx=ljcx,
-                                left_joy_cy=ljcy,
-                                user_lx=lx,
-                                user_ly=ly,
-                                speed_scale=taper_scale,
-                                target_cy=track_res.smooth_cy,
-                                frame_height=fh,
-                            )
+                            if track_res.seq != self._last_track_seq:
+                                inf_dt = (
+                                    (track_res.frame_ts - self._last_inf_frame_ts)
+                                    if (
+                                        self._last_inf_frame_ts > 0.0
+                                        and track_res.frame_ts > self._last_inf_frame_ts
+                                    )
+                                    else dt
+                                )
+                                self._last_track_seq = track_res.seq
+                                self._last_inf_frame_ts = track_res.frame_ts
+                                pd_out = self.pd.compute(
+                                    target_cx=track_res.smooth_cx,
+                                    current_area=self.tracker.target_area,
+                                    target_area=self.tracker.target_area,
+                                    frame_width=fw,
+                                    joy_cx=jcx,
+                                    joy_cy=jcy,
+                                    dt=inf_dt,
+                                    slew_dt=dt,
+                                    left_joy_cx=ljcx,
+                                    left_joy_cy=ljcy,
+                                    user_lx=lx,
+                                    user_ly=ly,
+                                    current_height=track_res.smooth_height,
+                                    target_height=self.tracker.target_height,
+                                    speed_scale=taper_scale,
+                                    target_cy=track_res.smooth_cy,
+                                    frame_height=fh,
+                                )
+                            else:
+                                pd_out = self.pd.step_slew_only(
+                                    dt=dt,
+                                    joy_cx=jcx,
+                                    joy_cy=jcy,
+                                    left_joy_cx=ljcx,
+                                    left_joy_cy=ljcy,
+                                    user_lx=lx,
+                                    user_ly=ly,
+                                    speed_scale=taper_scale,
+                                )
                         else:
                             pd_out = PDOutput(
                                 touch_x=int(round(jcx)),
@@ -1356,7 +1461,8 @@ class FlightEngine:
                     elif track_res.locked_target is not None or (
                         track_res.smooth_cx is not None and track_res.smooth_area is not None
                     ):
-                        if self._was_coasting or track_res.reacquired:
+                        is_new_track_seq = track_res.seq != self._last_track_seq
+                        if self._was_coasting or (track_res.reacquired and is_new_track_seq):
                             self._was_coasting = False
                             self.pd.begin_reacquire_ramp(0.45)
 
@@ -1552,7 +1658,8 @@ class FlightEngine:
                         else dt
                     )
                     rth_has_new_inf = (prev_rth_seq == 0) or (track_res.seq > prev_rth_seq)
-                    if rth_has_new_inf or self._rth_last_output is None:
+                    rth_open_loop_phase = self.rth.state in ("CLIMB_SAFE", "STEP_SCAN")
+                    if rth_has_new_inf or rth_open_loop_phase or self._rth_last_output is None:
                         rth_out = self.rth.step(frame, track_res.detections, now=time.monotonic())
                         self._rth_last_output = rth_out
                         self._rth_last_corr = rth_out.matched_corr
@@ -1601,23 +1708,32 @@ class FlightEngine:
                             rth_out.state == "VISUAL_APPROACH"
                             and rth_out.matched_det is not None
                         ):
-                            pd_out = self.pd.compute_approach_step(
-                                target_cx=rth_out.matched_det.cx,
-                                frame_width=fw,
-                                pitch_pct=rth_out.pitch_pct,
-                                dt=inf_dt,
-                                joy_cx=jcx,
-                                joy_cy=jcy,
-                                left_joy_cx=ljcx,
-                                left_joy_cy=ljcy,
-                            )
+                            if rth_has_new_inf:
+                                pd_out = self.pd.compute_approach_step(
+                                    target_cx=rth_out.matched_det.cx,
+                                    frame_width=fw,
+                                    pitch_pct=rth_out.pitch_pct,
+                                    dt=dt,
+                                    joy_cx=jcx,
+                                    joy_cy=jcy,
+                                    left_joy_cx=ljcx,
+                                    left_joy_cy=ljcy,
+                                )
+                            else:
+                                pd_out = self.pd.step_slew_only(
+                                    dt=dt,
+                                    joy_cx=jcx,
+                                    joy_cy=jcy,
+                                    left_joy_cx=ljcx,
+                                    left_joy_cy=ljcy,
+                                )
                         else:
                             pd_out = self.pd.apply_open_loop_slew(
                                 rth_out.roll_pct,
                                 rth_out.pitch_pct,
                                 rth_out.yaw_pct,
                                 rth_out.throttle_pct,
-                                inf_dt,
+                                dt,
                                 jcx,
                                 jcy,
                                 ljcx,
@@ -1945,7 +2061,7 @@ class FlightEngine:
                 )
                 self._stop_rth(reason, emergency=True)
             else:
-                rel_ok = self._set_tracking(False)
+                rel_ok = self._set_tracking(False, emergency=True)
                 if rel_ok:
                     self._critical_overlay = alert.instruction
                     self._latest_alert = alert
@@ -1968,10 +2084,30 @@ class FlightEngine:
 
         if not phone_ok and self._scrcpy_started and not is_demo:
             self._scrcpy_started = False
-            self.frame_source.stop()
+            if self._autonomy_active:
+                threading.Thread(
+                    target=self.frame_source.stop,
+                    name="FrameSourceStopThread",
+                    daemon=True,
+                ).start()
+            else:
+                self.frame_source.stop()
         elif phone_ok and not self._scrcpy_started and not is_demo:
-            self._scrcpy_started = True
-            self.frame_source.start()
+            if not getattr(self, "_frame_source_starting", False):
+                self._frame_source_starting = True
+
+                def _start_src() -> None:
+                    try:
+                        if self.frame_source.start():
+                            self._scrcpy_started = True
+                    finally:
+                        self._frame_source_starting = False
+
+                threading.Thread(
+                    target=_start_src,
+                    name="FrameSourceStartThread",
+                    daemon=True,
+                ).start()
 
         if self._step == 1 and (is_demo or phone_ok):
             self._set_step(3 if self._joystick_center is not None else 2)
@@ -2016,11 +2152,12 @@ class FlightEngine:
                 return CommandAck(cmd.cmd_id, bool(ok), "ok" if ok else "release_failed", {"simulation_interlock": True})
             if any(abs(float(axis)) > 0.10 for axis in self._last_ds_sticks[:4]):
                 return CommandAck(cmd.cmd_id, False, "sticks_not_centered")
-            self._simulation_interlock = False
-            self._simulation_pd = None
-            self._sim_tracker = None
-            self._sim_rth = None
-            self._sim_rth_active = False
+            with self._sim_tracker_lock:
+                self._simulation_interlock = False
+                self._simulation_pd = None
+                self._sim_tracker = None
+                self._sim_rth = None
+                self._sim_rth_active = False
             return CommandAck(cmd.cmd_id, True, "ok", {"simulation_interlock": False})
         if name in ("simulation_apply_settings", "simulation_reset_settings"):
             if not self._simulation_interlock or self._simulation_pd is None:
@@ -2217,6 +2354,8 @@ class FlightEngine:
             return CommandAck(cmd.cmd_id, False, "invalid_file")
         if name == "demo_stop":
             if self.demo_source.is_demo_mode:
+                if self._rth_active:
+                    self._stop_rth("USER_CANCEL", emergency=True)
                 self._set_tracking(False)
                 self.demo_source.stop()
                 self._scrcpy_started = False
@@ -2611,6 +2750,8 @@ class FlightEngine:
 
     def _on_recalibrate(self) -> None:
         """PORT: MainWindow._on_recalibrate"""
+        if self._rth_active:
+            self._stop_rth("USER_CANCEL", emergency=True)
         self._set_tracking(False)
         self._joystick_center = None
         self._left_joystick_center = None
@@ -2829,17 +2970,30 @@ class FlightEngine:
     def _ui_watchdog_loop(self) -> None:
         """Release immediately; the control thread alone applies the state transition."""
         while not self._watchdog_stop_event.wait(0.05):
-            if self._watchdog_fired.is_set() or not (self._autonomy_active or self._pretrack_pitch_active):
+            manual_active = bool(self._last_ds_sticks[4]) or bool(
+                getattr(self.adb, "is_touch_active", False)
+            )
+            if self._watchdog_fired.is_set() or not (
+                self._autonomy_active or self._pretrack_pitch_active or manual_active
+            ):
                 continue
             elapsed = time.monotonic() - self._heartbeat_ts
             if elapsed > self.config.ui_watchdog_timeout_sec:
                 was_rth = self._rth_active
                 self._watchdog_fired.set()
+                ok = False
                 try:
-                    ok = bool(self.adb.release_touch(emergency=True))
-                except Exception:
-                    ok = False
-                self.dualsense.set_autonomous_active(False)
+                    try:
+                        ok = bool(self.adb.release_touch(emergency=True))
+                    except Exception:
+                        ok = False
+                    try:
+                        self.dualsense.set_autonomous_active(False)
+                    except Exception:
+                        pass
+                finally:
+                    with self._watchdog_pending_lock:
+                        self._watchdog_pending = (was_rth, elapsed, ok)
                 if not ok:
                     title = "Sanal Joystick Bırakılamadı! Kontrolü Devralın"
                     instr = "UI donması sonrası sanal joystick bırakma komutu başarısız oldu!"
@@ -2849,8 +3003,6 @@ class FlightEngine:
                 else:
                     title = "UI Donması Algılandı (Watchdog)"
                     instr = f"Arayüz {elapsed:.2f} sn yanıt vermedi. Güvenlik için joystick bırakıldı."
-                with self._watchdog_pending_lock:
-                    self._watchdog_pending = (was_rth, elapsed, ok)
                 self._emit_event("critical", {"title": title, "instruction": instr})
 
     def _set_tracking(self, active: bool, emergency: bool = False) -> bool:
@@ -3330,7 +3482,13 @@ class FlightEngine:
                     or (
                         self._rth_enabled
                         and self.tracker.models_ready
-                        and (is_demo or self._joystick_center is not None)
+                        and (
+                            is_demo
+                            or (
+                                self._joystick_center is not None
+                                and self._left_joystick_center is not None
+                            )
+                        )
                     )
                 ),
                 rth_state=self.rth.state if self._rth_active else "",
@@ -3373,6 +3531,9 @@ class FlightEngine:
         self._watchdog_stop_event.set()
         if self._watchdog_thread is not None:
             self._watchdog_thread.join(timeout=1.0)
+        prof_t = getattr(self, "_profile_save_thread", None)
+        if prof_t is not None and prof_t.is_alive():
+            prof_t.join(timeout=1.5)
         self._save_calibration_profile()
         self._wait_blackbox_stop()
         self.blackbox.stop_session()

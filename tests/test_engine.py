@@ -1113,7 +1113,7 @@ class CenterLockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig()
             cfg.calibration_profile_path = str(Path(tmp) / "cal.json")
-            cfg.blackbox_dir = str(Path(tmp) / "bb")
+            cfg.blackbox_logs_dir = str(Path(tmp) / "bb")
             cfg.blackbox_enabled = True
             cfg.ui_timer_interval_ms = 16
             cfg.circle_ramp_up_sec = 0.05
@@ -1277,7 +1277,7 @@ class CenterLockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig()
             cfg.calibration_profile_path = str(Path(tmp) / "cal.json")
-            cfg.blackbox_dir = str(Path(tmp) / "bb")
+            cfg.blackbox_logs_dir = str(Path(tmp) / "bb")
             cfg.blackbox_enabled = False
             adb = _SpyADB(dual_touch=True, dual_ok=True)
             adb.dual_calls = []  # type: ignore[attr-defined]
@@ -1967,9 +1967,6 @@ class CenterLockTests(unittest.TestCase):
             eng.shutdown()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class Phase1SettingsTests(unittest.TestCase):
     def test_defaults_and_explicit_overrides_are_not_rewritten(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2234,3 +2231,158 @@ class Phase4TelemetryTests(unittest.TestCase):
                 self.assertEqual((eng._flight_profile, eng._follow_distance_pct, eng._max_speed_pct), ("BALANCED", 0, 50))
             finally:
                 eng.shutdown()
+
+
+class TestAuditPhase1EngineSafety(unittest.TestCase):
+    def _make_engine(self, tmp: str):
+        cfg = AppConfig(
+            calibration_profile_path=str(Path(tmp) / "cal.json"),
+            blackbox_enabled=False,
+            rth_enabled=True,
+        )
+        adb = _SpyADB()
+        ds = _FakeDualSense()
+        eng = FlightEngine(
+            cfg,
+            adb=adb,
+            dualsense=ds,
+            load_models_async=False,
+            start_workers=False,
+        )
+        return eng, adb, ds
+
+    def test_request_emergency_stop_releases_immediately_and_reports_ack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, _ = self._make_engine(tmp)
+            try:
+                ack = eng.enqueue_command(Command(101, "emergency_stop", {}))
+                self.assertIsNotNone(ack)
+                self.assertTrue(ack.ok)
+                self.assertEqual(adb.release_calls, [True])
+
+                adb.release_touch = lambda emergency=False: False  # type: ignore[method-assign]
+                ack2 = eng.enqueue_command(Command(102, "emergency_stop", {}))
+                self.assertIsNotNone(ack2)
+                self.assertFalse(ack2.ok)
+                self.assertEqual(ack2.reason, "release_failed")
+            finally:
+                eng.shutdown()
+
+    def test_dualsense_estop_during_rth_uses_emergency_true(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, ds = self._make_engine(tmp)
+            try:
+                eng._rth_active = True
+                ds.consume_estop_event = lambda: True  # type: ignore[method-assign]
+                eng.step_tick()
+                self.assertFalse(eng._rth_active)
+                self.assertIn(True, adb.release_calls)
+            finally:
+                eng.shutdown()
+
+    def test_demo_stop_and_recalibrate_cancel_active_rth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, _ = self._make_engine(tmp)
+            try:
+                eng._rth_active = True
+                orig_demo = eng.demo_source
+                eng.demo_source = types.SimpleNamespace(is_demo_mode=True, stop=lambda: None)  # type: ignore[assignment]
+                try:
+                    eng._handle_command(Command(201, "demo_stop", {}))
+                    self.assertFalse(eng._rth_active)
+                    self.assertIn(True, adb.release_calls)
+                finally:
+                    eng.demo_source = orig_demo
+
+                adb.release_calls.clear()
+                eng._rth_active = True
+                eng._on_recalibrate()
+                self.assertFalse(eng._rth_active)
+                self.assertIn(True, adb.release_calls)
+            finally:
+                eng.shutdown()
+
+    def test_on_controller_disconnected_releases_immediately_and_cleans_on_tick(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, _ = self._make_engine(tmp)
+            try:
+                eng._is_tracking = True
+                eng.on_controller_disconnected()
+                # Immediate ADB release from caller thread, deferred worker/snapshot cleanup on main tick
+                self.assertEqual(adb.release_calls, [True])
+                self.assertFalse(eng._is_tracking)
+                self.assertTrue(eng._disconnect_pending.is_set())
+                eng.step_tick()
+                self.assertFalse(eng._disconnect_pending.is_set())
+            finally:
+                eng.shutdown()
+
+    def test_watchdog_covers_dualsense_manual_touch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, adb, _ = self._make_engine(tmp)
+            try:
+                eng.config.ui_watchdog_timeout_sec = 0.05
+                eng._heartbeat_ts = time.monotonic() - 1.0
+                eng._last_ds_sticks = (0.0, 0.0, 0.5, 0.0, True)
+                eng.start_watchdog()
+                deadline = time.monotonic() + 1.0
+                while not eng._watchdog_fired.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(eng._watchdog_fired.is_set())
+                self.assertIn(True, adb.release_calls)
+            finally:
+                eng.shutdown()
+
+
+class TestAuditPhase2EngineControl(unittest.TestCase):
+    def test_rth_ready_requires_both_joysticks_in_live_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                calibration_profile_path=str(Path(tmp) / "cal.json"),
+                blackbox_enabled=False,
+                rth_enabled=True,
+            )
+            eng = FlightEngine(cfg, adb=_SpyADB(), dualsense=_FakeDualSense(), load_models_async=False, start_workers=False)
+            try:
+                eng.tracker._det_model = object()  # type: ignore[assignment]
+                eng.tracker._pose_model = object()  # type: ignore[assignment]
+                eng._joystick_center = (900.0, 500.0)
+                eng._left_joystick_center = None
+                eng._publish_snapshot()
+                self.assertFalse(eng.get_state_snapshot()["rth"]["ready"])
+
+                eng._left_joystick_center = (300.0, 500.0)
+                eng._publish_snapshot()
+                self.assertTrue(eng.get_state_snapshot()["rth"]["ready"])
+            finally:
+                eng.shutdown()
+
+    def test_reacquire_ramp_not_reset_on_duplicate_track_seq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng, *_ = _make_engine(tmp)
+            try:
+                ramp_calls = []
+                orig_ramp = eng.pd.begin_reacquire_ramp
+                eng.pd.begin_reacquire_ramp = lambda dur=0.45: (ramp_calls.append(dur), orig_ramp(dur))  # type: ignore[method-assign]
+                eng._joystick_center = (900.0, 500.0)
+                eng._left_joystick_center = (300.0, 500.0)
+                eng._is_tracking = True
+                eng.tracker.target_area = 10000.0
+                eng.tracker.target_height = 100.0
+                det = Detection(1, 2, "Arac", 0.9, 590, 310, 690, 410)
+                tr = TrackResult(
+                    detections=[det], locked_target=det, target_lost=False,
+                    missing_duration_sec=0.0, smooth_cx=640.0, smooth_cy=360.0,
+                    smooth_area=10000.0, smooth_height=100.0, reacquired=True,
+                    track_state="LOCKED", frame_ts=time.monotonic(), seq=42,
+                )
+                eng.inference_worker.next_res = tr  # type: ignore[attr-defined]
+                eng.step_tick()
+                eng.step_tick()
+                self.assertEqual(len(ramp_calls), 1)
+            finally:
+                eng.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

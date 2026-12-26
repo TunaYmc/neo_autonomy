@@ -302,16 +302,31 @@ class DirectStreamSource:
             stderr=subprocess.PIPE,
             creationflags=_win_no_window_flags(),
         )
+        # Drain stderr continuously so scrcpy-server never deadlocks on a full pipe buffer
+        stderr_pipe = self._proc.stderr
+        stderr_lines: list[str] = []
+
+        def _drain_stderr_pipe() -> None:
+            if stderr_pipe is None:
+                return
+            try:
+                for raw_line in iter(stderr_pipe.readline, b""):
+                    if len(stderr_lines) < 20:
+                        stderr_lines.append(raw_line.decode("utf-8", errors="replace").strip())
+            except Exception:
+                pass
+            finally:
+                try:
+                    stderr_pipe.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_drain_stderr_pipe, name="DirectStreamStderrDrain", daemon=True).start()
 
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and not self._stop_event.is_set():
             if self._proc.poll() is not None:
-                err = ""
-                if self._proc.stderr is not None:
-                    try:
-                        err = self._proc.stderr.read().decode("utf-8", errors="replace").strip()
-                    except Exception:
-                        pass
+                err = " | ".join(l for l in stderr_lines if l)
                 self.last_error = f"scrcpy-server erken kapandı: {err}"
                 return None
             try:
@@ -330,19 +345,29 @@ class DirectStreamSource:
         return None
 
     def _cleanup_transport(self) -> None:
-        if self._sock is not None:
+        tlock = getattr(self, "_transport_lock", None)
+        if tlock is None:
+            tlock = threading.RLock()
+            self._transport_lock = tlock
+        with tlock:
+            sock = self._sock
+            port = self._fwd_port
+            proc = self._proc
+            self._sock = None
+            self._fwd_port = None
+            self._proc = None
+        if sock is not None:
             try:
-                self._sock.close()
+                sock.close()
             except OSError:
                 pass
-            self._sock = None
-        if self._fwd_port is not None:
+        if port is not None:
             adb_exe = shutil.which("adb")
             if adb_exe is not None:
                 adb_prefix = [adb_exe, "-s", self._device_serial] if self._device_serial else [adb_exe]
                 try:
                     subprocess.run(
-                        [*adb_prefix, "forward", "--remove", f"tcp:{self._fwd_port}"],
+                        [*adb_prefix, "forward", "--remove", f"tcp:{port}"],
                         capture_output=True,
                         timeout=1.5,
                         check=False,
@@ -350,17 +375,15 @@ class DirectStreamSource:
                     )
                 except Exception:
                     pass
-            self._fwd_port = None
-        if self._proc is not None:
+        if proc is not None:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=1.0)
+                proc.terminate()
+                proc.wait(timeout=1.0)
             except Exception:
                 try:
-                    self._proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
-            self._proc = None
 
     def _create_codec(self) -> Any:
         av = self._get_av()
@@ -408,49 +431,51 @@ class DirectStreamSource:
 
     def _decode_loop(self, initial_sock: socket.socket) -> None:
         sock: Optional[socket.socket] = initial_sock
-        while not self._stop_event.is_set():
-            if sock is None:
-                sock = self._open_scrcpy_socket()
-                if sock is None:
-                    self._stop_event.wait(0.5)
-                    continue
-            try:
-                codec = self._create_codec()
-            except Exception as exc:
-                self.last_error = f"PyAV H.264 codec hatası: {exc}"
-                break
-
-            synced = False
-            sync_buf = bytearray()
+        try:
             while not self._stop_event.is_set():
+                if sock is None:
+                    sock = self._open_scrcpy_socket()
+                    if sock is None:
+                        self._stop_event.wait(0.5)
+                        continue
                 try:
-                    data = sock.recv(16384)
-                    if not data:
+                    codec = self._create_codec()
+                except Exception as exc:
+                    self.last_error = f"PyAV H.264 codec hatası: {exc}"
+                    break
+
+                synced = False
+                sync_buf = bytearray()
+                while not self._stop_event.is_set():
+                    try:
+                        data = sock.recv(16384)
+                        if not data:
+                            self._dropped_frames += 1
+                            break
+                        if not synced:
+                            sync_buf.extend(data)
+                            payload = self.strip_scrcpy_header(sync_buf)
+                            if payload is None:
+                                continue
+                            synced = True
+                            self.feed_h264_bytes(codec, payload)
+                        else:
+                            self.feed_h264_bytes(codec, data)
+                    except (TimeoutError, socket.timeout):
+                        if self._latest_frame is not None and (time.monotonic() - self._last_fresh_frame_ts) >= 1.5:
+                            self._last_frame_is_stale = True
+                        continue
+                    except OSError:
                         self._dropped_frames += 1
                         break
-                    if not synced:
-                        sync_buf.extend(data)
-                        payload = self.strip_scrcpy_header(sync_buf)
-                        if payload is None:
-                            continue
-                        synced = True
-                        self.feed_h264_bytes(codec, payload)
-                    else:
-                        self.feed_h264_bytes(codec, data)
-                except (TimeoutError, socket.timeout):
-                    # Allow brief USB/encoder jitter; mark stale only after 1.5s without a frame
-                    # so static/low-motion screens do not falsely block Start Tracking with stale_frame.
-                    if self._latest_frame is not None and (time.monotonic() - self._last_fresh_frame_ts) >= 1.5:
-                        self._last_frame_is_stale = True
-                    continue
-                except OSError:
-                    self._dropped_frames += 1
-                    break
-                except Exception:
-                    self._dropped_frames += 1
-                    continue
+                    except Exception:
+                        self._dropped_frames += 1
+                        continue
+                self._cleanup_transport()
+                sock = None
+        finally:
             self._cleanup_transport()
-            sock = None
+            self._running = False
 
     def start(self) -> bool:
         if self._running:
@@ -486,6 +511,8 @@ class DirectStreamSource:
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
+        self._last_fresh_frame_ts = 0.0
+        self._last_frame_is_stale = False
         with self._lock:
             self._latest_frame = None
             self._latest_frame_ts = 0.0
